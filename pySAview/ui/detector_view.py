@@ -483,10 +483,18 @@ class DetectorView(QWidget):
         self.scan_data = scan_data
 
         if not scan_data.has_detector_2d or scan_data.detector_shape is None:
+            self._play_timer.stop()
             self._frame_data = None
             self._frame_dirty = False
             self._frame_total_counts = None
-            self.lbl_frame_info.setText("No 2D detector data found in this NeXus file.")
+            self.img_item.clear()
+            self.plot_x_cut.clear()
+            self.plot_y_cut.clear()
+            self.lbl_frame_info.setText(
+                "No 2D detector data (pre-reduced pySAred file)."
+                if getattr(scan_data, "is_reduced", False)
+                else "No 2D detector data found in this NeXus file."
+            )
             self.slider_step.setEnabled(False)
             self.spin_step.setEnabled(False)
             self.btn_play.setEnabled(False)
@@ -497,6 +505,9 @@ class DetectorView(QWidget):
             for sp in (self.spin_bkg_x0, self.spin_bkg_x1, self.spin_bkg_y0, self.spin_bkg_y1):
                 sp.setEnabled(False)
             self.btn_bkg_auto.setEnabled(False)
+            if self._roi_rect_item is not None:
+                self.plot_2d.removeItem(self._roi_rect_item)
+                self._roi_rect_item = None
             if self._bkg_roi_rect_item is not None:
                 self.plot_2d.removeItem(self._bkg_roi_rect_item)
                 self._bkg_roi_rect_item = None

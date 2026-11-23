@@ -92,10 +92,10 @@ class MetadataView(QWidget):
         bottom_layout.setSpacing(6)
 
         header_row = QHBoxLayout()
-        lbl_motors = QLabel("<b>SUPERADAM Motors & Positioners:</b>")
-        lbl_motors.setMinimumWidth(0)
-        lbl_motors.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        header_row.addWidget(lbl_motors, 1)
+        self.lbl_motors_header = QLabel("<b>SUPERADAM Motors & Positioners:</b>")
+        self.lbl_motors_header.setMinimumWidth(0)
+        self.lbl_motors_header.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        header_row.addWidget(self.lbl_motors_header, 1)
 
         self.filter_motor = QLineEdit()
         self.filter_motor.setMinimumWidth(0)
@@ -124,9 +124,60 @@ class MetadataView(QWidget):
         main_layout.addWidget(splitter, 1)
 
     def set_data(self, scan_data: ScanData) -> None:
-        """Assign scan data and render metadata cards and motor table."""
+        """Assign scan data and render metadata cards and motor / reduction parameter table."""
         self.scan_data = scan_data
         meta = scan_data.metadata
+
+        if scan_data.is_reduced and scan_data.reduced_info is not None:
+            info = scan_data.reduced_info
+            summary = info.summary
+            ch_names = [c.channel or "unpolarized" for c in info.channels.values()]
+            exp_lines = [
+                f"<b>Run Number:</b> #{meta.run_number or 'N/A'}",
+                f"<b>Base Name:</b> {info.base_name}",
+                f"<b>Format / Mode:</b> {meta.mode or info.mode}",
+                f"<b>Loaded Channels:</b> {', '.join(ch_names) or 'N/A'}",
+                f"<b>Angle Coordinate:</b> {info.angle_mode} ({info.angle_mode_source})",
+                f"<b>Wavelength:</b> {info.wavelength:g} Å" if info.wavelength else "<b>Wavelength:</b> N/A (using chart λ)",
+                f"<b>Generated:</b> {meta.start_time or 'N/A'}",
+                f"<b>Source Input File:</b> {(summary.input_file if summary and summary.input_file else 'N/A')}",
+            ]
+            self.lbl_exp_details.setText("<br>".join(exp_lines))
+
+            sample_lines = []
+            if summary is not None:
+                if summary.corrections:
+                    sample_lines.append("<b>Applied Reduction Corrections:</b>")
+                    for k, v in summary.corrections.items():
+                        sample_lines.append(f"  • {k}: {v or '(empty)'}")
+                if summary.roi_settings:
+                    sample_lines.append("<b>ROI Settings:</b>")
+                    for k, v in summary.roi_settings.items():
+                        sample_lines.append(f"  • {k}: {v}")
+                if summary.slit_values:
+                    sample_lines.append("<b>Slit Values:</b>")
+                    for k, v in summary.slit_values.items():
+                        sample_lines.append(f"  • {k}: {v}")
+            if not sample_lines:
+                sample_lines = ["No companion pySAred reduction summary file found."]
+            self.lbl_sample_details.setText("<br>".join(sample_lines))
+
+            self.lbl_motors_header.setText("<b>pySAred Reduction Parameters & Channel Details:</b>")
+            self.filter_motor.setPlaceholderText("Filter parameters by name...")
+            self._populate_reduced_table(scan_data)
+            return
+
+        self.lbl_motors_header.setText("<b>SUPERADAM Motors & Positioners:</b>")
+        self.filter_motor.setPlaceholderText("Filter motors by name...")
+        self.table_motors.setColumnCount(5)
+        self.table_motors.setHorizontalHeaderLabels([
+            "Motor Name", "Current Value", "Target Value", "Offset Value", "Units"
+        ])
+        self.table_motors.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_motors.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table_motors.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table_motors.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table_motors.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
 
         # Format experiment card
         exp_lines = [
@@ -159,6 +210,59 @@ class MetadataView(QWidget):
         # Motor table
         self._all_motors = scan_data.motors
         self._populate_motor_table(self._all_motors)
+
+    def _populate_reduced_table(self, scan_data: ScanData) -> None:
+        from pathlib import Path
+
+        info = scan_data.reduced_info
+        rows: list[tuple[str, str, str]] = []
+        if info is not None:
+            for ch_key, ch in info.channels.items():
+                ch_lbl = ch.channel or "unpolarized"
+                n_cols = 4 if ch.resolution is not None else 3
+                rows.append((
+                    f"Channel {ch_lbl}",
+                    f"{len(ch.intensity)} pts ({n_cols} cols, {ch.angle_mode})",
+                    Path(ch.source_path).name,
+                ))
+            summary = info.summary
+            if summary is not None:
+                if summary.unpack_mode:
+                    rows.append(("Nomad unpacking mode", summary.unpack_mode, "Summary"))
+                if summary.component_order:
+                    rows.append(("Component order", ", ".join(summary.component_order), "Summary"))
+                if summary.monitor_source:
+                    rows.append(("Monitor source", summary.monitor_source, "Summary"))
+                for label, val, unit in (
+                    ("Wavelength", summary.wavelength, "Å"),
+                    ("Wavelength resolution", summary.wavelength_resolution, "Δλ/λ"),
+                    ("Distance S1-sample", summary.distance_s1_mm, "mm"),
+                    ("Distance S2-sample", summary.distance_s2_mm, "mm"),
+                    ("Distance sample-detector", summary.distance_sample_detector_mm, "mm"),
+                    ("Full angular offset", summary.theta_offset_deg, "deg"),
+                ):
+                    if val is not None:
+                        rows.append((label, f"{val:g}", unit))
+                for k, v in summary.corrections.items():
+                    rows.append((k, v or "--", "Correction"))
+                for k, v in summary.roi_settings.items():
+                    rows.append((k, v, "ROI"))
+                for k, v in summary.slit_values.items():
+                    rows.append((f"Slit {k}", v, "Slits"))
+                for comp, stats in summary.component_stats.items():
+                    for sk, sv in stats.items():
+                        rows.append((f"{comp}: {sk}", sv, "Points"))
+
+        self.table_motors.setColumnCount(3)
+        self.table_motors.setHorizontalHeaderLabels(["Parameter", "Value", "Section / File"])
+        self.table_motors.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_motors.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table_motors.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_motors.setRowCount(len(rows))
+        for r, (param, val, sec) in enumerate(rows):
+            self.table_motors.setItem(r, 0, QTableWidgetItem(param))
+            self.table_motors.setItem(r, 1, QTableWidgetItem(val))
+            self.table_motors.setItem(r, 2, QTableWidgetItem(sec))
 
     def _populate_motor_table(self, motors: dict[str, MotorInfo]) -> None:
         self.table_motors.setRowCount(len(motors))

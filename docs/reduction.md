@@ -123,16 +123,42 @@ range assumes the background is uniform vertically across the detector. Adjustin
 toggling the Background ROI updates **Scan Charts** and draws matching dashed cyan bounds
 on **2D Map**. Overlapping the Signal and Background ROIs displays an explicit warning.
 
-## Exporting pySAred `.dat` files
+## Exporting and reading pySAred `.dat` and summary `.txt` files
+
+### Exporting
 
 **File ▸ Export ▸ pySAred Reflectivity (.dat)…** (or **Export pySAred .dat…** in the
-**Scan Charts ▸ Reduction** tab) writes space-delimited, headerless `.dat` files matching
-pySAred 1.5.3:
+**Scan Charts ▸ Reduction** tab) writes space-delimited, headerless `.dat` files and a
+companion `*_SFM_Data_reduction_summary.txt` file matching **pySAred 1.5.3 / pySAred_EH v1.1.0**:
 
 - 4 columns when **Include resolution σ column** is enabled: `angle  I  dI  Resolution_sigma`
 - 3 columns when disabled: `angle  I  dI`
 - Selectable angle coordinate: **Qz (Å⁻¹)**, **Degrees (°)**, or **Radians (rad)**
-- Negative intensities are omitted (matching pySAred 1.5.3); when multiple spin states or
-  scans are plotted, one `.dat` file is written per curve with a sanitized suffix.
-- Every output path is checked by `validate_output_path` so no loaded `.nxs`/`.h5` source
-  file can ever be overwritten.
+- Polarized outputs follow the pySAred SFM filename convention `{stem}_{pol} () SFM.dat` in
+  canonical order (`uu`, `dd` for 2-channel NSF measurements where `u` → `uu` and `d` → `dd`;
+  `uu`, `ud`, `dd`, `du` for 4-channel analyzer measurements), accompanied by
+  `{stem}_SFM_Data_reduction_summary.txt` recording wavelength, export angle, corrections,
+  ROI bounds, slit openings, and exported/skipped point counts.
+- Negative intensities are omitted (matching pySAred SFM).
+- Every output `.dat` and summary `.txt` path is checked by `validate_output_path` so no
+  loaded `.nxs`/`.h5`, `.dat`, or `.txt` source file can ever be overwritten.
+
+### Reading pySAred reduced data
+
+`pySAview/core/pysared_reader.py` opens reduced pySAred / pySAred_EH reflectivity outputs
+read-only via **File ▸ Open**, **File ▸ Add**, drag-and-drop, or the command line:
+
+- Supports Single File Mode (`{base}_{pol} ({db}) SFM.dat`), Batch mode
+  (`{base}_psd_{pol} ({db}).dat`, `{base}_psd ({db}).dat`), generic 3- or 4-column `.dat`
+  files, and companion summary files (`*_SFM_Data_reduction_summary.txt` /
+  `*_Data_reduction_summary.txt`).
+- Automatically groups sibling polarization channels (`uu`, `dd`, `ud`, `du`, including
+  unequal channel point counts) from the same scan into one logical `ScanData` so all
+  channels share a single session entry, symbol, shade position, and waterfall offset.
+- Reads exact `Export angle` (`Qz`, `Degrees`, `Radians`), `Wavelength`, `Component order`,
+  corrections, ROI, and slit metadata from companion summary files (resolving moved folders
+  by sibling filename); standalone `.dat` files without a summary default to `Qz` with an
+  explicit note.
+- Pre-reduced scans are plotted as-is (with selectable `1σ`–`6σ` display error bars around
+  the stored 1σ `dI`), never double-normalized or re-reduced, and can be overlaid directly
+  against raw `.nxs` scans reduced live in **Scan Charts**.

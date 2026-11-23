@@ -223,7 +223,10 @@ class NexusReader:
         self.path = Path(path)
         if not self.path.exists():
             raise FileNotFoundError(f"File not found: {self.path}")
-        self._file: h5py.File | None = h5py.File(self.path, "r")
+        try:
+            self._file: h5py.File | None = h5py.File(self.path, "r", locking=False)
+        except TypeError:
+            self._file = h5py.File(self.path, "r")
         self._detector_ds: h5py.Dataset | None = None
         self._detector_ds_checked: bool = False
 

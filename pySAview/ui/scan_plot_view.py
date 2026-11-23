@@ -38,13 +38,24 @@ from PyQt6.QtWidgets import (
 )
 
 from pySAview.ui.colormap_range import ColormapRange
+from pySAview.core.curve_colors import DATASET_SYMBOLS, spin_palette
 from pySAview.core.waterfall import waterfall_order, display_values
-from pySAview.core.export_tables import reflectivity_table, write_pysared_dat, write_table
+from pySAview.core.export_tables import (
+    reflectivity_table,
+    write_pysared_dat,
+    write_pysared_summary,
+    write_table,
+)
 from pySAview.core.models import ScanData
 from pySAview.core.reduction.background import default_bkg_x_bounds, resolve_bkg_roi, roi_area_ratio
 from pySAview.core.reduction.curvature import apply_curvature_by_spin
 from pySAview.core.reduction.overillumination import extract_slit_widths
 from pySAview.core.reduction.plateau import estimate_multi_curve_plateau_scale
+from pySAview.core.reduction.polarization import (
+    has_four_channel_flippers,
+    select_reduced_channels,
+    spin_style_family,
+)
 from pySAview.core.reduction.pysared import reduce_counts_pysared, trim_curve_mask
 from pySAview.core.reduction.roi_extraction import pixel_bounds
 from pySAview.core.scan_calculations import (
@@ -213,10 +224,14 @@ class ScanPlotView(QWidget):
 
         proc_layout.addWidget(QLabel("Polarization (Spin State):"))
         self.combo_spin = configure_compact_combo(QComboBox(), min_chars=10)
-        self.combo_spin.addItem("Split by Flipper1 (d / u)", "split")
+        self.combo_spin.addItem("Split by Spin State (d/u or uu/ud/dd/du)", "split")
         self.combo_spin.addItem("Combined (All points)", "all")
-        self.combo_spin.addItem("d — Down only (Flipper ON / 0)", "flipper0")
-        self.combo_spin.addItem("u — Up only (Flipper OFF / 1)", "flipper1")
+        self.combo_spin.addItem("d / dd — Down only (Flipper ON / 0)", "flipper0")
+        self.combo_spin.addItem("u / uu — Up only (Flipper OFF / 1)", "flipper1")
+        self.combo_spin.addItem("ud — Spin-Flip (Up → Down)", "ud")
+        self.combo_spin.addItem("du — Spin-Flip (Down → Up)", "du")
+        self.combo_spin.addItem("NSF only (uu / dd)", "nsf")
+        self.combo_spin.addItem("SF only (ud / du)", "sf")
         fit_combo_popup(self.combo_spin)
         self.combo_spin.currentIndexChanged.connect(self._on_axis_or_setting_changed)
         proc_layout.addWidget(self.combo_spin)
@@ -234,8 +249,12 @@ class ScanPlotView(QWidget):
 
         self.shade_range = (0.0, 1.0)
         self.spin_style_controls = {}
-        for spin, title, default_map in (("d", "d / Down — Flipper ON (0)", "Blues"),
-                                          ("u", "u / Up — Flipper OFF (1)", "Reds")):
+        for spin, title, default_map in (
+            ("d", "d / dd — Down (Flipper ON / 0)", "Blues"),
+            ("u", "u / uu — Up (Flipper OFF / 1)", "Reds"),
+            ("ud", "ud — Spin-Flip (↑↓)", "Greens"),
+            ("du", "du — Spin-Flip (↓↑)", "Purples"),
+        ):
             group = QGroupBox(title)
             form = QFormLayout(group)
             palette = QComboBox()
@@ -272,6 +291,8 @@ class ScanPlotView(QWidget):
             disp_layout.addWidget(group)
         self.combo_down_colormap = self.spin_style_controls["d"]["colormap"]
         self.combo_up_colormap = self.spin_style_controls["u"]["colormap"]
+        self.combo_ud_colormap = self.spin_style_controls["ud"]["colormap"]
+        self.combo_du_colormap = self.spin_style_controls["du"]["colormap"]
         for controls in self.spin_style_controls.values():
             controls["colormap"].currentTextChanged.connect(self._on_axis_or_setting_changed)
             controls["line_style"].currentIndexChanged.connect(self._on_axis_or_setting_changed)
@@ -728,17 +749,19 @@ class ScanPlotView(QWidget):
         self._set_reduction_controls_enabled(False)
         return panel
 
-    def _set_reduction_controls_enabled(self, enabled: bool) -> None:
+    def _set_reduction_controls_enabled(self, enabled: bool, *, export_enabled: bool | None = None) -> None:
         for w in (self.btn_copy_reduction, self.chk_overillumination, self.spin_sample_length,
                   self.chk_show_overill_curve, self.chk_subtract_bkg, self.spin_bkg_skip_qz,
                   self.btn_jump_detector, self.spin_red_curvature, self.btn_jump_offspec,
                   self.chk_scale_factor, self.btn_auto_scale, self.spin_theta_offset,
                   self.spin_wavelength_res, self.spin_d1, self.spin_d2,
                   self.combo_resolution_mode, self.chk_include_resolution,
-                  self.spin_skip_left, self.spin_skip_right, self.chk_remove_zeros,
-                  self.combo_dat_angle, self.btn_export_dat):
+                  self.spin_skip_left, self.spin_skip_right, self.chk_remove_zeros):
             w.setEnabled(enabled)
         self.spin_scale_factor.setEnabled(enabled and self.chk_scale_factor.isChecked())
+        exp_on = enabled if export_enabled is None else bool(export_enabled)
+        self.combo_dat_angle.setEnabled(exp_on)
+        self.btn_export_dat.setEnabled(exp_on)
 
     def set_active_scan(self, scan_data: ScanData | None) -> None:
         """Select which scan the Reduction sub-tab edits (per-scan ownership)."""
@@ -766,6 +789,22 @@ class ScanPlotView(QWidget):
             self._last_synced_scan_path = scan.file_path
             self.lbl_plateau_info.setText("")
             self.lbl_plateau_info.setVisible(False)
+
+        if scan.is_reduced:
+            self._syncing_reduction_ui = True
+            try:
+                self.lbl_red_scan.setText(self._format_scan_label(scan))
+                info = scan.reduced_info
+                ang_txt = f"{info.angle_mode}" if info is not None else "Qz"
+                lam_txt = f", λ={info.wavelength:g} Å" if (info is not None and info.wavelength) else ""
+                self.lbl_red_slits.setText(
+                    f"Pre-reduced pySAred data ({ang_txt}{lam_txt}) — detector reductions already applied."
+                )
+                self.lbl_red_bkg_bounds.setText("BKG ROI: N/A (pre-reduced)")
+            finally:
+                self._syncing_reduction_ui = False
+            self._set_reduction_controls_enabled(False, export_enabled=True)
+            return
 
         p = scan.reduction_params
         self._syncing_reduction_ui = True
@@ -880,6 +919,11 @@ class ScanPlotView(QWidget):
         scan = self.scan_data
         if scan is None:
             return
+        if scan.is_reduced:
+            self.lbl_plateau_info.setStyleSheet("color: #64748b; font-size: 11px;")
+            self.lbl_plateau_info.setText("Pre-reduced pySAred data is already scaled.")
+            self.lbl_plateau_info.setVisible(True)
+            return
         p = scan.reduction_params
         y_key = self.combo_y.currentData()
         if not y_key or y_key not in scan.variables:
@@ -943,17 +987,41 @@ class ScanPlotView(QWidget):
         valid = result.valid & np.isfinite(q_vals) & np.isfinite(result.values) & (result.values > 0.0)
         spin_mode = self.combo_spin.currentData() or "split"
         f_var = scan.variables.get("Flipper1")
+        f2_var = scan.variables.get("Flipper2")
         curves: list[tuple[np.ndarray, np.ndarray]] = []
         if f_var is not None and len(f_var.data) == len(raw_y) and spin_mode != "all":
             f_data = np.asarray(f_var.data, dtype=float)
-            states = (0, 1) if spin_mode == "split" else ((0,) if spin_mode == "flipper0" else (1,))
-            for st in states:
-                m = valid & (f_data == st)
-                if np.any(m):
-                    cq, cy = q_vals[m], result.values[m]
-                    keep = trim_curve_mask(len(cq), cy, skip_left=p.skip_left, skip_right=p.skip_right, remove_zeros=True)
-                    if np.any(keep):
-                        curves.append((cq[keep], cy[keep]))
+            f2_data = (
+                np.asarray(f2_var.data, dtype=float)
+                if (f2_var is not None and len(f2_var.data) == len(raw_y))
+                else None
+            )
+            if has_four_channel_flippers(f_data, f2_data):
+                # Only NSF channels (uu, dd) exhibit the R = 1 total-reflection plateau
+                nsf_masks = []
+                if spin_mode in ("split", "nsf", "flipper1", "uu"):
+                    nsf_masks.append(valid & (f_data == 1) & (f2_data == 1))
+                if spin_mode in ("split", "nsf", "flipper0", "dd"):
+                    nsf_masks.append(valid & (f_data == 0) & (f2_data == 0))
+                for m in nsf_masks:
+                    if np.any(m):
+                        cq, cy = q_vals[m], result.values[m]
+                        keep = trim_curve_mask(len(cq), cy, skip_left=p.skip_left, skip_right=p.skip_right, remove_zeros=True)
+                        if np.any(keep):
+                            curves.append((cq[keep], cy[keep]))
+            else:
+                states = (
+                    (0, 1)
+                    if spin_mode in ("split", "nsf")
+                    else ((0,) if spin_mode in ("flipper0", "dd") else ((1,) if spin_mode in ("flipper1", "uu") else ()))
+                )
+                for st in states:
+                    m = valid & (f_data == st)
+                    if np.any(m):
+                        cq, cy = q_vals[m], result.values[m]
+                        keep = trim_curve_mask(len(cq), cy, skip_left=p.skip_left, skip_right=p.skip_right, remove_zeros=True)
+                        if np.any(keep):
+                            curves.append((cq[keep], cy[keep]))
         elif np.any(valid):
             cq, cy = q_vals[valid], result.values[valid]
             keep = trim_curve_mask(len(cq), cy, skip_left=p.skip_left, skip_right=p.skip_right, remove_zeros=True)
@@ -1059,12 +1127,14 @@ class ScanPlotView(QWidget):
                     notes.append("Sample curvature unavailable: detector volume could not be read.")
                 else:
                     flipper = scan.variables["Flipper1"].data if "Flipper1" in scan.variables else None
+                    flipper2 = scan.variables["Flipper2"].data if "Flipper2" in scan.variables else None
                     bkg_in_same_pass = bool(p.subtract_background and same_y and x_disjoint)
                     try:
                         warped = apply_curvature_by_spin(
                             y_map.counts, flipper, y_map.written,
                             p.curvature_rad, (sx0, sx1),
                             bkg_x_bounds=(bx0, bx1) if bkg_in_same_pass else None,
+                            flipper2=flipper2,
                         )
                         curv_y = np.sum(warped[:, sx0:sx1], axis=1, dtype=float)
                         curv_bkg = None
@@ -1075,6 +1145,7 @@ class ScanPlotView(QWidget):
                                 warped_bkg = apply_curvature_by_spin(
                                     y_map.counts, flipper, y_map.written,
                                     p.curvature_rad, (bx0, bx1), bkg_x_bounds=None,
+                                    flipper2=flipper2,
                                 )
                                 curv_bkg = np.sum(warped_bkg[:, bx0:bx1], axis=1, dtype=float)
                             elif reader is not None:
@@ -1083,6 +1154,7 @@ class ScanPlotView(QWidget):
                                     warped_bkg = apply_curvature_by_spin(
                                         bkg_y_map.counts, flipper, bkg_y_map.written,
                                         p.curvature_rad, (bx0, bx1), bkg_x_bounds=None,
+                                        flipper2=flipper2,
                                     )
                                     curv_bkg = np.sum(warped_bkg[:, bx0:bx1], axis=1, dtype=float)
                         return curv_y, curv_bkg, area_ratio, notes
@@ -1106,7 +1178,7 @@ class ScanPlotView(QWidget):
         return raw_y, bkg_counts, area_ratio, notes
 
     def _format_scan_label(self, scan: ScanData) -> str:
-        name = Path(scan.file_path).name if scan.file_path else "Scan"
+        name = scan.display_name or (Path(scan.file_path).name if scan.file_path else "Scan")
         run_str = f"#{scan.metadata.run_number}" if scan.metadata.run_number else ""
         sub_str = f" - {scan.metadata.subtitle}" if scan.metadata.subtitle else ""
         if run_str:
@@ -1255,6 +1327,7 @@ class ScanPlotView(QWidget):
         has_th = False
         has_tth = False
         has_flipper = False
+        all_reduced = bool(self.loaded_scans) and all(s.is_reduced for s in self.loaded_scans.values())
 
         for scan in self.loaded_scans.values():
             if "th" in scan.variables:
@@ -1263,11 +1336,14 @@ class ScanPlotView(QWidget):
                 has_tth = True
             if "Flipper1" in scan.variables:
                 has_flipper = True
+            if scan.is_reduced and scan.reduced_info is not None:
+                if any(c.channel for c in scan.reduced_info.channels.values()):
+                    has_flipper = True
             for k, v in scan.variables.items():
                 if k not in all_vars:
                     all_vars[k] = v
 
-        if has_th:
+        if has_th or any(s.is_reduced for s in self.loaded_scans.values()):
             self.combo_x.addItem("th (Incident Angle, deg)", "th")
             self.combo_x.addItem("Q (Momentum Transfer, Å⁻¹)", "Q")
         if has_tth:
@@ -1275,16 +1351,17 @@ class ScanPlotView(QWidget):
         self.combo_x.addItem("Point Index", "index")
 
         for name, var in all_vars.items():
-            if name not in ("th", "tth"):
+            if name not in ("th", "tth", "Qz"):
                 lbl = f"{name} ({var.label})" if var.label and var.label != name else name
                 if var.unit:
                     lbl += f" [{var.unit}]"
                 self.combo_x.addItem(lbl, name)
 
         y_keys = list(all_vars.keys())
-        if "ROI_Counts" in y_keys:
-            y_keys.remove("ROI_Counts")
-            y_keys.insert(0, "ROI_Counts")
+        for priority_key in ("Reflectivity", "ROI_Counts"):
+            if priority_key in y_keys:
+                y_keys.remove(priority_key)
+                y_keys.insert(0, priority_key)
 
         for name in y_keys:
             var = all_vars[name]
@@ -1293,17 +1370,28 @@ class ScanPlotView(QWidget):
                 lbl += f" [{var.unit}]"
             self.combo_y.addItem(lbl, name)
 
+        prefer_q = False
+        if all_reduced:
+            ref_scan = self.scan_data if (self.scan_data and self.scan_data.is_reduced) else next(iter(self.loaded_scans.values()))
+            prefer_q = bool(ref_scan.reduced_info is not None and ref_scan.reduced_info.angle_mode == "Qz")
+
         if prev_x and self.combo_x.findData(prev_x) >= 0:
             self.combo_x.setCurrentIndex(self.combo_x.findData(prev_x))
+        elif prefer_q and self.combo_x.findData("Q") >= 0:
+            self.combo_x.setCurrentIndex(self.combo_x.findData("Q"))
         elif has_th:
             self.combo_x.setCurrentIndex(self.combo_x.findData("th"))
 
         if prev_y and self.combo_y.findData(prev_y) >= 0:
             self.combo_y.setCurrentIndex(self.combo_y.findData(prev_y))
+        elif all_reduced and "Reflectivity" in all_vars:
+            self.combo_y.setCurrentIndex(self.combo_y.findData("Reflectivity"))
         elif "ROI_Counts" in all_vars:
             self.combo_y.setCurrentIndex(self.combo_y.findData("ROI_Counts"))
         elif "Detector1" in all_vars:
             self.combo_y.setCurrentIndex(self.combo_y.findData("Detector1"))
+        elif "Reflectivity" in all_vars:
+            self.combo_y.setCurrentIndex(self.combo_y.findData("Reflectivity"))
 
         self.combo_spin.setEnabled(has_flipper)
 
@@ -1311,6 +1399,15 @@ class ScanPlotView(QWidget):
         fit_combo_popup(self.combo_y)
         self.combo_x.blockSignals(False)
         self.combo_y.blockSignals(False)
+
+        # Keep toolbar Q/θ symbol and wavelength widget synced after programmatic selection
+        is_q = self.combo_x.currentData() == "Q"
+        self.lbl_wavelength.setVisible(is_q)
+        self.spin_wavelength.setVisible(is_q)
+        self.btn_toggle_q.blockSignals(True)
+        self.btn_toggle_q.setChecked(is_q)
+        self._set_x_symbol("Q" if is_q else "θ")
+        self.btn_toggle_q.blockSignals(False)
 
     def update_roi_counts(
         self,
@@ -1638,6 +1735,9 @@ class ScanPlotView(QWidget):
         y_label = y_key
         y_units = ""
         expected_units = None
+        any_reduced = any(s.is_reduced for _, s in checked_scans)
+        any_raw = any(not s.is_reduced for _, s in checked_scans)
+        is_mixed_reduced = any_reduced and any_raw
 
         def canonical_unit(unit):
             key = unit.strip()
@@ -1645,14 +1745,42 @@ class ScanPlotView(QWidget):
                     "count": "counts", "cts": "counts", "sec": "s",
                     "seconds": "s", "second": "s"}.get(key.lower(), key)
 
+        all_scan_paths = [s.file_path for s in self.loaded_scans.values()]
+        palette_order = waterfall_order(all_scan_paths)
+
         for idx, (k, scan) in enumerate(checked_scans):
-            name = Path(scan.file_path).name
+            name = scan.display_name or Path(scan.file_path).name
             try:
-                if y_key not in scan.variables:
-                    raise ValueError(f"missing selected Y channel {y_key}")
-                y_var = scan.variables[y_key]
+                if scan.is_reduced:
+                    red_curves, cur_x_lbl, cur_x_u, cur_y_lbl, cur_y_u, red_method = self._build_reduced_curves(
+                        scan,
+                        x_key=x_key,
+                        y_key=y_key,
+                        spin_mode=spin_mode,
+                        is_multi=is_multi,
+                        palette_index=palette_order.index(scan.file_path),
+                        warnings=warnings,
+                    )
+                    if red_curves:
+                        x_label, x_units = cur_x_lbl, cur_x_u
+                        if not any_raw:
+                            y_label, y_units = cur_y_lbl, cur_y_u
+                        elif not y_units:
+                            y_label, y_units = cur_y_lbl, cur_y_u
+                        methods.add(red_method)
+                        all_curves.extend(red_curves)
+                    continue
+
+                eff_y_key = y_key
+                if eff_y_key not in scan.variables:
+                    if is_mixed_reduced and eff_y_key == "Reflectivity" and "ROI_Counts" in scan.variables:
+                        eff_y_key = "ROI_Counts"
+                        warnings.append(f"{name}: plotting ROI_Counts alongside pre-reduced Reflectivity")
+                    else:
+                        raise ValueError(f"missing selected Y channel {y_key}")
+                y_var = scan.variables[eff_y_key]
                 params = scan.reduction_params
-                raw_y, bkg_counts, bkg_area_ratio, roi_notes = self._effective_roi_and_bkg_counts(scan, y_key)
+                raw_y, bkg_counts, bkg_area_ratio, roi_notes = self._effective_roi_and_bkg_counts(scan, eff_y_key)
                 for rn in roi_notes:
                     warnings.append(f"{name}: {rn}")
 
@@ -1709,7 +1837,7 @@ class ScanPlotView(QWidget):
                     monitor_variance=mon_var.variance if mon_var is not None else None,
                     sigma_level=self.combo_sigma.currentData(),
                     reference_monitor_rate=self.spin_reference_rate.value(),
-                    numerator_is_monitor=y_key == "Monitor1",
+                    numerator_is_monitor=eff_y_key == "Monitor1",
                     input_units=y_var.unit,
                     theta_deg=th_raw if (th_raw is not None and len(th_raw) == len(raw_y)) else None,
                     wavelength_angstrom=self.spin_wavelength.value(),
@@ -1725,9 +1853,11 @@ class ScanPlotView(QWidget):
 
                 valid = result.valid & np.isfinite(x_data)
                 f_var = scan.variables.get("Flipper1")
+                f2_var = scan.variables.get("Flipper2")
                 effective_spin = spin_mode
+                f2_data = None
                 if f_var is None:
-                    if spin_mode in ("flipper0", "flipper1"):
+                    if spin_mode in ("flipper0", "flipper1", "uu", "dd", "ud", "du", "nsf", "sf"):
                         raise ValueError("selected spin state requires Flipper1")
                     effective_spin = "all"
                     f_data = np.zeros(len(raw_y))
@@ -1735,8 +1865,14 @@ class ScanPlotView(QWidget):
                     f_data = np.asarray(f_var.data, dtype=float)
                     if f_data.shape != raw_y.shape:
                         raise ValueError("Flipper1 length differs from the scan")
+                    if f2_var is not None and len(f2_var.data) == len(raw_y):
+                        f2_cand = np.asarray(f2_var.data, dtype=float)
+                        if has_four_channel_flippers(f_data, f2_cand):
+                            f2_data = f2_cand
                     if spin_mode != "all":
                         valid &= np.isin(f_data, [0, 1])
+                        if f2_data is not None:
+                            valid &= np.isin(f2_data, [0, 1])
                 dropped = len(raw_y) - int(np.count_nonzero(valid))
                 excluded += dropped
                 if dropped:
@@ -1756,13 +1892,16 @@ class ScanPlotView(QWidget):
                     x_data[valid], result.values[valid],
                     result.sigma[valid] if result.sigma is not None else None,
                     f_data[valid], spin_mode=effective_spin,
-                    palette_index=waterfall_order([s.file_path for s in self.loaded_scans.values()]).index(scan.file_path),
+                    palette_index=palette_order.index(scan.file_path),
                     dataset_count=len(self.loaded_scans),
                     down_colormap=self.combo_down_colormap.currentText(),
                     up_colormap=self.combo_up_colormap.currentText(),
+                    ud_colormap=self.combo_ud_colormap.currentText(),
+                    du_colormap=self.combo_du_colormap.currentText(),
                     shade_range=self.shade_range,
                     dark=self.is_dark_mode,
                     dataset_name=f"#{scan.metadata.run_number}" if is_multi and scan.metadata.run_number else (name if is_multi else ""),
+                    flipper2_data=f2_data[valid] if f2_data is not None else None,
                 )
                 for curve in curves:
                     source_indices = original_indices[curve.indices]
@@ -1802,10 +1941,28 @@ class ScanPlotView(QWidget):
         self._current_curves = all_curves
         formulas = {"raw": "Y", "monitor": "N / Monitor1", "time": "N / dwell time",
                     "monitor_time": f"(N / Monitor1) × {self.spin_reference_rate.value():g} monitor counts/s (fixed reference)"}
-        status = f"Processing (pySAred 1.5.3): {formulas.get(norm_mode, norm_mode)}; {'; '.join(sorted(methods)) or 'no compatible data'}; {excluded} invalid points excluded."
+        if any_reduced and not any_raw:
+            status = (
+                f"Pre-reduced pySAred reflectivity (plotted as-is): "
+                f"{'; '.join(sorted(methods)) or 'no compatible data'}; {excluded} invalid points excluded."
+            )
+            red_lams = sorted({
+                c.wavelength for c in all_curves
+                if c.is_reduced and c.wavelength is not None
+            })
+            if x_key == "Q" and red_lams:
+                lam_str = ", ".join(f"{w:g} Å" for w in red_lams)
+                status += f" Wavelength: {lam_str}."
+            for _, s in checked_scans:
+                if s.is_reduced and s.reduced_info and s.reduced_info.angle_mode_source.startswith("default"):
+                    assumptions.add(f"{s.display_name or Path(s.file_path).name}: {s.reduced_info.angle_mode_source}")
+        else:
+            status = f"Processing (pySAred 1.5.3): {formulas.get(norm_mode, norm_mode)}; {'; '.join(sorted(methods)) or 'no compatible data'}; {excluded} invalid points excluded."
+            if is_mixed_reduced:
+                status += " Pre-reduced pySAred scans plotted as-is."
+            if x_key == "Q":
+                status += f" Wavelength: {self.spin_wavelength.value():g} Å."
         notes = []  # shown under the title; the method description is not repeated there
-        if x_key == "Q":
-            status += f" Wavelength: {self.spin_wavelength.value():g} Å."
         hidden = sum(np.count_nonzero((c.x <= 0) if self.chk_log_x.isChecked() else np.zeros(len(c.x), dtype=bool))
                      + np.count_nonzero((c.y <= 0) if self.chk_log_y.isChecked() else np.zeros(len(c.y), dtype=bool)) for c in all_curves)
         if hidden:
@@ -1883,7 +2040,7 @@ class ScanPlotView(QWidget):
             cy = py[valid]
             cerr = perr[valid] if perr is not None else None
 
-            controls = self.spin_style_controls.get(curve.spin)
+            controls = self.spin_style_controls.get(spin_style_family(curve.spin))
             line_width = controls["line_width"].value() if controls else 2
             marker_size = controls["marker_size"].value() if controls else 5
             dashed = controls is not None and controls["line_style"].currentData() == "dashed"
@@ -1988,8 +2145,194 @@ class ScanPlotView(QWidget):
         self.lbl_processing.setText(" ".join(notes))
         self.lbl_processing.setVisible(bool(notes))
 
+    def _build_reduced_curves(
+        self,
+        scan: ScanData,
+        *,
+        x_key: str,
+        y_key: str,
+        spin_mode: str,
+        is_multi: bool,
+        palette_index: int,
+        warnings: list[str],
+    ) -> tuple[list[PlottedCurve], str, str, str, str, str]:
+        """Build PlottedCurve list for a pre-reduced pySAred scan without double-reducing it."""
+        info = scan.reduced_info
+        name = scan.display_name or Path(scan.file_path).name
+        if info is None or not info.channels:
+            raise ValueError("reduced scan contains no channel data")
+
+        if y_key == "ROI_Counts":
+            eff_y = "Reflectivity"
+            warnings.append(f"{name}: pre-reduced pySAred reflectivity plotted as-is alongside ROI_Counts")
+        elif y_key in ("Reflectivity", "Resolution", "Qz", "th"):
+            eff_y = y_key
+        else:
+            raise ValueError(f"missing selected Y channel {y_key}")
+
+        selected_keys = select_reduced_channels(list(info.channels.keys()), spin_mode)
+        if not selected_keys:
+            return [], x_key, "", eff_y, "", ""
+
+        sigma_level = float(self.combo_sigma.currentData() or 1)
+        eff_lam = float(info.wavelength) if (info.wavelength is not None and info.wavelength > 0) else float(self.spin_wavelength.value())
+        pal = spin_palette(
+            palette_index,
+            len(self.loaded_scans),
+            down=self.combo_down_colormap.currentText(),
+            up=self.combo_up_colormap.currentText(),
+            ud=self.combo_ud_colormap.currentText(),
+            du=self.combo_du_colormap.currentText(),
+            dark=self.is_dark_mode,
+            shade_range=self.shade_range,
+        )
+        symbol = DATASET_SYMBOLS[palette_index % len(DATASET_SYMBOLS)]
+        color_map = {
+            "uu": pal["uu"],
+            "dd": pal["dd"],
+            "ud": pal["ud"],
+            "du": pal["du"],
+            None: pal["all"],
+        }
+        dataset_name = (
+            f"#{scan.metadata.run_number}"
+            if (is_multi and scan.metadata.run_number)
+            else (name if is_multi else "")
+        )
+        prefix = f"[{dataset_name}] " if dataset_name else ""
+        res_units_map = {"Qz": "Å⁻¹", "Degrees": "°", "Radians": "rad"}
+
+        curves: list[PlottedCurve] = []
+        x_label, x_units = x_key, ""
+        y_label, y_units = eff_y, ""
+        method = f"pySAred reduced uncertainty (1σ; displayed at {sigma_level:g}σ)"
+
+        for ch_key in selected_keys:
+            ch = info.channels[ch_key]
+            # Derive Qz and th preserving the native coordinate exactly
+            if ch.angle_mode == "Qz":
+                qz_arr = np.asarray(ch.angle, dtype=float)
+                arg = qz_arr * eff_lam / (4.0 * np.pi)
+                ok_sin = np.isfinite(arg) & (np.abs(arg) <= 1.0)
+                th_arr = np.full_like(qz_arr, np.nan)
+                th_arr[ok_sin] = np.degrees(np.arcsin(arg[ok_sin]))
+            elif ch.angle_mode == "Degrees":
+                th_arr = np.asarray(ch.angle, dtype=float)
+                qz_arr = compute_q(th_arr, eff_lam)
+            else:  # Radians
+                th_arr = np.degrees(np.asarray(ch.angle, dtype=float))
+                qz_arr = compute_q(th_arr, eff_lam)
+
+            if x_key in ("Q", "Qz"):
+                x_arr = qz_arr
+                x_label = "Q (Momentum Transfer)"
+                x_units = "Å⁻¹"
+            elif x_key == "th":
+                x_arr = th_arr
+                x_label = "th"
+                x_units = "deg"
+            elif x_key == "index":
+                x_arr = np.arange(len(ch.intensity), dtype=float)
+                x_label = "Point Index"
+                x_units = ""
+            elif x_key == "Resolution":
+                if ch.resolution is None:
+                    raise ValueError("selected X channel Resolution is absent in this 3-column .dat file")
+                x_arr = np.asarray(ch.resolution, dtype=float)
+                x_label = "Resolution"
+                x_units = res_units_map.get(ch.angle_mode, "")
+            elif x_key == "Reflectivity":
+                x_arr = np.asarray(ch.intensity, dtype=float)
+                x_label = "Reflectivity"
+                x_units = ""
+            else:
+                raise ValueError(f"missing selected X channel {x_key}")
+
+            if eff_y == "Reflectivity":
+                y_arr = np.asarray(ch.intensity, dtype=float)
+                y_err = np.asarray(ch.uncertainty, dtype=float)
+                y_lower = y_arr - sigma_level * y_err
+                y_upper = y_arr + sigma_level * y_err
+                y_label = "Reflectivity"
+                y_units = ""
+            elif eff_y == "Resolution":
+                if ch.resolution is None:
+                    warnings.append(f"{name} ({ch.channel or 'NR'}): no resolution column in .dat file")
+                    continue
+                y_arr = np.asarray(ch.resolution, dtype=float)
+                y_err = None
+                y_lower = None
+                y_upper = None
+                y_label = "Resolution σ"
+                y_units = res_units_map.get(ch.angle_mode, "")
+                method = "pre-reduced resolution column (no uncertainty)"
+            elif eff_y == "Qz":
+                y_arr = qz_arr
+                y_err = y_lower = y_upper = None
+                y_label = "Qz"
+                y_units = "Å⁻¹"
+                method = "pre-reduced coordinate"
+            else:  # th
+                y_arr = th_arr
+                y_err = y_lower = y_upper = None
+                y_label = "th"
+                y_units = "deg"
+                method = "pre-reduced coordinate"
+
+            valid = np.isfinite(x_arr) & np.isfinite(y_arr)
+            if y_err is not None:
+                valid &= np.isfinite(y_err)
+            if not np.any(valid):
+                continue
+
+            idx_arr = np.flatnonzero(valid)
+            order = np.argsort(x_arr[idx_arr])
+            idx_arr = idx_arr[order]
+            ch_label = ch.channel if ch.channel else "Reduced"
+            res_arr = ch.resolution[idx_arr] if ch.resolution is not None else None
+            red_desc = (
+                f"pre-reduced pySAred ({info.mode}, {info.angle_mode}"
+                + (f", λ={info.wavelength:g} Å" if info.wavelength else "")
+                + ")"
+            )
+            curves.append(
+                PlottedCurve(
+                    label=f"{prefix}{ch_label}",
+                    spin=ch.channel,
+                    x=x_arr[idx_arr],
+                    y=y_arr[idx_arr],
+                    y_err=y_err[idx_arr] if y_err is not None else None,
+                    y_lower=y_lower[idx_arr] if y_lower is not None else None,
+                    y_upper=y_upper[idx_arr] if y_upper is not None else None,
+                    color=color_map.get(ch.channel, pal["all"]),
+                    indices=idx_arr,
+                    dataset_name=dataset_name,
+                    uncertainty_method=method,
+                    source_path=scan.file_path,
+                    normalization="reduced",
+                    reference_monitor_rate=None,
+                    x_units=x_units,
+                    y_units=y_units,
+                    wavelength=eff_lam,
+                    symbol=symbol,
+                    resolution=res_arr,
+                    resolution_units=res_units_map.get(ch.angle_mode, "") if res_arr is not None else "",
+                    theta_deg=th_arr[idx_arr],
+                    native_qz=qz_arr[idx_arr],
+                    reduction_summary=red_desc,
+                    is_reduced=True,
+                )
+            )
+
+        return curves, x_label, x_units, y_label, y_units, method
+
     def _source_paths(self) -> list[str]:
-        return [scan.file_path for scan in self.loaded_scans.values()]
+        paths: list[str] = []
+        for scan in self.loaded_scans.values():
+            for p in scan.all_source_paths():
+                if p not in paths:
+                    paths.append(p)
+        return paths
 
     def _default_export_name(self, kind: str, suffix: str):
         def name() -> str:
@@ -1997,6 +2340,15 @@ class ScanPlotView(QWidget):
             stem = stems[0] if len(stems) == 1 else ("overlay" if stems else "scan")
             return f"{stem}_{kind}{suffix}"
         return name
+
+    def _default_pysared_dat_name(self) -> str:
+        sources = list(dict.fromkeys(c.source_path for c in self._current_curves if c.source_path))
+        if len(sources) == 1:
+            scan = self.loaded_scans.get(sources[0])
+            if scan is not None and scan.is_reduced and scan.reduced_info is not None:
+                return f"{scan.reduced_info.base_name}_export.dat"
+            return f"{Path(sources[0]).stem}.dat"
+        return "overlay.dat" if sources else "reduced.dat"
 
     def has_export_data(self) -> bool:
         return bool(self._current_curves)
@@ -2031,18 +2383,19 @@ class ScanPlotView(QWidget):
         return target
 
     def export_pysared_dat(self) -> list[tuple[Path, int]] | None:
-        """Save plotted curves as pySAred 1.5.3 space-delimited 3- or 4-column ``.dat`` file(s)."""
+        """Save plotted curves as pySAred / pySAred_EH ``.dat`` file(s) and companion summary ``.txt``."""
         if not self._current_curves:
             QMessageBox.information(self, "No Data", "No curves currently plotted to export.")
             return None
         angle_mode = self.combo_dat_angle.currentData() or "Qz"
+        source_paths = self._source_paths()
         try:
             target = ask_output_path(
                 self,
                 "Export pySAred Reflectivity (.dat)",
-                self._default_export_name("reduced", ".dat")(),
+                self._default_pysared_dat_name(),
                 "pySAred Data Files (*.dat);;All Files (*.*)",
-                self._source_paths(),
+                source_paths,
             )
             if target is None:
                 return None
@@ -2056,7 +2409,7 @@ class ScanPlotView(QWidget):
             for curve in self._current_curves:
                 c = shallow_copy(curve)
                 scan = self.loaded_scans.get(curve.source_path)
-                if scan is not None:
+                if scan is not None and not scan.is_reduced:
                     p = scan.reduction_params
                     if p.include_resolution and c.theta_deg is not None:
                         th_var = scan.variables.get("th")
@@ -2085,7 +2438,13 @@ class ScanPlotView(QWidget):
                             )
                     elif not p.include_resolution:
                         c.resolution = None
+                elif scan is not None and scan.is_reduced and scan.reduced_info is not None:
+                    # Keep pre-reduced resolution only when exporting in its native angle unit
+                    if scan.reduced_info.angle_mode != angle_mode:
+                        c.resolution = None
                 export_curves.append(c)
+
+            scan_records: list[dict] = []
             written = write_pysared_dat(
                 target,
                 export_curves,
@@ -2093,12 +2452,38 @@ class ScanPlotView(QWidget):
                 include_resolution=True,
                 remove_zeros=False,
                 wavelength=lam,
-                source_paths=self._source_paths(),
+                source_paths=source_paths,
+                scan_records=scan_records,
             )
+
+            summary_files: list[Path] = []
+            norm_mode = self.combo_norm.currentData() or "raw"
+            for rec in scan_records:
+                scan = self.loaded_scans.get(rec["source_path"])
+                rec_lam = (
+                    float(scan.reduced_info.wavelength)
+                    if (scan is not None and scan.is_reduced and scan.reduced_info and scan.reduced_info.wavelength)
+                    else lam
+                )
+                sum_target = rec["directory"] / f"{rec['scan_stem']}_SFM_Data_reduction_summary.txt"
+                sum_path = write_pysared_summary(
+                    sum_target,
+                    input_file=rec["source_path"] or str(target),
+                    output_files=rec["output_files"],
+                    components=rec["components"],
+                    angle_mode=angle_mode,
+                    wavelength=rec_lam,
+                    scan=scan,
+                    norm_mode=norm_mode,
+                    source_paths=source_paths,
+                )
+                summary_files.append(sum_path)
         except Exception as error:  # noqa: BLE001 - shown to the user
             QMessageBox.critical(self, "Export Failed", f"Failed to save pySAred .dat file:\n{error}")
             return None
-        names = ", ".join(p.name for p, _ in written)
+        all_names = [p.name for p, _ in written] + [s.name for s in summary_files]
         total_pts = sum(cnt for _, cnt in written)
-        QMessageBox.information(self, "Export Succeeded", f"Exported {total_pts} points to {names}.")
+        QMessageBox.information(
+            self, "Export Succeeded", f"Exported {total_pts} points to {', '.join(all_names)}."
+        )
         return written

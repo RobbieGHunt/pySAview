@@ -54,6 +54,8 @@ class PlottedCurve:
     theta_offset_deg: float = 0.0
     reduction_summary: str = ""
     show_overillumination_curve: bool = False
+    native_qz: np.ndarray | None = None
+    is_reduced: bool = False
 
 
 @dataclass
@@ -105,31 +107,48 @@ def split_by_flipper(
     dataset_count: int = 1,
     down_colormap: str = "Blues",
     up_colormap: str = "Reds",
+    ud_colormap: str = "Greens",
+    du_colormap: str = "Purples",
     shade_range: tuple[float, float] | None = None,
     dark: bool = False,
+    flipper2_data: np.ndarray | None = None,
 ) -> list[PlottedCurve]:
-    """Split X and Y curves by spin state (Flipper 0 or 1).
+    """Split X and Y curves by spin state (2-channel Flipper1 or 4-channel Flipper1+Flipper2).
 
     spin_mode:
       - 'all': Single curve with all points
-      - 'split': Two curves (d / Flipper ON=0 and u / Flipper OFF=1)
-      - 'flipper0': Only Flipper=0
-      - 'flipper1': Only Flipper=1
+      - 'split': Separate curves for each present polarization channel
+      - 'flipper0' / 'dd': Only d / dd
+      - 'flipper1' / 'uu': Only u / uu
+      - 'ud' / 'du': Only the selected 4-channel spin-flip state
+      - 'nsf' / 'sf': Non-spin-flip or spin-flip channels
     """
     pal = spin_palette(
         palette_index,
         dataset_count,
         down=down_colormap,
         up=up_colormap,
+        ud=ud_colormap,
+        du=du_colormap,
         dark=dark,
         shade_range=shade_range,
     )
     symbol = DATASET_SYMBOLS[palette_index % len(DATASET_SYMBOLS)]
-    color_map = {"d": pal["down"], "u": pal["up"], None: pal["all"]}
+    color_map = {
+        "d": pal["down"],
+        "dd": pal["dd"],
+        "u": pal["up"],
+        "uu": pal["uu"],
+        "ud": pal["ud"],
+        "du": pal["du"],
+        None: pal["all"],
+    }
     prefix = f"[{dataset_name}] " if dataset_name else ""
 
     curves: list[PlottedCurve] = []
-    for spin_key, label, idx in split_indices_by_flipper(x_data, flipper_data, spin_mode=spin_mode):
+    for spin_key, label, idx in split_indices_by_flipper(
+        x_data, flipper_data, spin_mode=spin_mode, flipper2_data=flipper2_data
+    ):
         is_all = spin_key is None
         curves.append(
             PlottedCurve(
@@ -138,7 +157,7 @@ def split_by_flipper(
                 x=x_data if is_all else x_data[idx],
                 y=y_data if is_all else y_data[idx],
                 y_err=(y_err if is_all else y_err[idx]) if y_err is not None else None,
-                color=color_map[spin_key],
+                color=color_map.get(spin_key, pal["all"]),
                 indices=idx,
                 dataset_name=dataset_name,
                 symbol=symbol,

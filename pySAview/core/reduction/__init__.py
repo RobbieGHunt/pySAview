@@ -113,10 +113,16 @@ from pySAview.core.reduction.plateau import (
 )
 from pySAview.core.reduction.polarization import (
     AsymmetryMap,
+    CANONICAL_POLARIZATION_ORDER,
+    POLARIZATION_ALIASES,
     SummedSpinMap,
+    canonical_pol_tag,
+    has_four_channel_flippers,
     pair_spin_frames,
     select_frames,
+    select_reduced_channels,
     spin_asymmetry,
+    spin_style_family,
     split_indices_by_flipper,
     sum_spin_frames,
 )
@@ -191,10 +197,16 @@ __all__ = [
     "poisson_ratio_interval",
     # polarization
     "AsymmetryMap",
+    "CANONICAL_POLARIZATION_ORDER",
+    "POLARIZATION_ALIASES",
     "SummedSpinMap",
+    "canonical_pol_tag",
+    "has_four_channel_flippers",
     "pair_spin_frames",
     "select_frames",
+    "select_reduced_channels",
     "spin_asymmetry",
+    "spin_style_family",
     "split_indices_by_flipper",
     "sum_spin_frames",
     # overillumination

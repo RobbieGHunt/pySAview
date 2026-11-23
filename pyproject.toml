@@ -20,7 +20,7 @@ include = ["pySAview*"]
 exclude = ["pySAview.tests*"]
 
 [tool.setuptools.package-data]
-pySAview = ["resources/*.svg", "resources/*.npz", "example_data/*.nxs"]
+pySAview = ["resources/*.svg", "resources/*.npz", "example_data/*.nxs", "example_data/*.dat", "example_data/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["pySAview/tests"]

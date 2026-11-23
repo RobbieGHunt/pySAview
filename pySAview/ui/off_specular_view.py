@@ -1615,8 +1615,11 @@ class OffSpecularView(QWidget):
                        and len(scan_data.detector_shape) == 3)
         self._set_enabled(has_det)
         if not has_det:
-            self._set_notice("No 2D detector data found in this NeXus file." if scan_data and scan_data.file_path
-                             else "")
+            if scan_data and getattr(scan_data, "is_reduced", False):
+                self._set_notice("No 2D detector data (pre-reduced pySAred file).")
+            else:
+                self._set_notice("No 2D detector data found in this NeXus file." if scan_data and scan_data.file_path
+                                 else "")
             self._dirty = False
             return
         self._sync_row_spins()
@@ -1751,10 +1754,11 @@ class OffSpecularView(QWidget):
     def _cache_key(self, y_bounds):
         path = self.scan_data.file_path
         try:
-            mtime = os.stat(path).st_mtime_ns
+            st = os.stat(path)
+            stamp = (int(st.st_size), int(st.st_mtime_ns))
         except OSError:
-            mtime = None
-        return (str(Path(path).resolve()), mtime, y_bounds)
+            stamp = None
+        return (str(Path(path).resolve()), stamp, y_bounds)
 
     def _cancel_jobs(self) -> None:
         for job in self._jobs.values():

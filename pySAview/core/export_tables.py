@@ -17,6 +17,11 @@ from pathlib import Path
 
 import numpy as np
 
+from pySAview.core.reduction.overillumination import extract_slit_widths
+from pySAview.core.reduction.polarization import (
+    CANONICAL_POLARIZATION_ORDER,
+    canonical_pol_tag,
+)
 from pySAview.core.source_safety import validate_output_path
 
 
@@ -111,6 +116,9 @@ def _safe_dat_stem(label: str) -> str:
 
 def _curve_export_angle(curve, angle_mode: str, wavelength: float) -> np.ndarray:
     """Return angle column for pySAred .dat export in Qz, Degrees, or Radians."""
+    native_qz = getattr(curve, "native_qz", None)
+    if angle_mode == "Qz" and native_qz is not None and len(native_qz) == len(curve.x):
+        return np.asarray(native_qz, dtype=float)
     theta = getattr(curve, "theta_deg", None)
     if theta is not None and len(theta) == len(curve.x):
         th_deg = np.asarray(theta, dtype=float)
@@ -136,6 +144,59 @@ def _curve_export_angle(curve, angle_mode: str, wavelength: float) -> np.ndarray
     raise ValueError(f"Unsupported angle mode: {angle_mode!r}")
 
 
+def _format_number_compact(val: float, digits: int = 8) -> str:
+    v = float(val)
+    if not np.isfinite(v):
+        return str(v)
+    rounded = round(v, digits)
+    if rounded == 0.0:
+        return "0"
+    if abs(rounded - round(rounded)) < 1e-12:
+        return str(int(round(rounded)))
+    return f"{rounded:.{digits}f}".rstrip("0").rstrip(".")
+
+
+def _format_slit_series_summary(name: str, values) -> str:
+    if values is None:
+        return f"{name}: unavailable"
+    arr = np.asarray(values, dtype=float).reshape(-1)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return f"{name}: no finite values"
+    if float(np.nanmax(arr)) == float(np.nanmin(arr)):
+        return f"{name}: {_format_number_compact(arr[0])} (constant, n={arr.size})"
+    return (
+        f"{name}: n={arr.size}, "
+        f"min={_format_number_compact(np.nanmin(arr))}, "
+        f"max={_format_number_compact(np.nanmax(arr))}, "
+        f"first={_format_number_compact(arr[0])}, "
+        f"last={_format_number_compact(arr[-1])}"
+    )
+
+
+def _pol_sort_key(curve) -> tuple[int, str]:
+    tag = canonical_pol_tag(getattr(curve, "spin", None), getattr(curve, "label", ""))
+    if tag in CANONICAL_POLARIZATION_ORDER:
+        return (CANONICAL_POLARIZATION_ORDER.index(tag), tag)
+    return (len(CANONICAL_POLARIZATION_ORDER), getattr(curve, "label", ""))
+
+
+def _scan_group_key(curve) -> str:
+    src = getattr(curve, "source_path", "") or ""
+    if src:
+        return str(src)
+    return str(getattr(curve, "dataset_name", "") or "")
+
+
+def _clean_export_stem(stem: str) -> str:
+    cleaned = stem.strip()
+    if cleaned.lower().endswith(" sfm"):
+        cleaned = cleaned[:-4].strip()
+    if cleaned.endswith("()"):
+        cleaned = cleaned[:-2].strip()
+    return cleaned or "reduced"
+
+
 def write_pysared_dat(
     path,
     curves,
@@ -146,18 +207,25 @@ def write_pysared_dat(
     exclude_negative: bool = True,
     wavelength: float = 5.21,
     source_paths: Iterable[str] = (),
+    db_tag: str = "",
+    scan_records: list[dict] | None = None,
 ) -> list[tuple[Path, int]]:
-    """Write pySAred 1.5.3 space-delimited 3- or 4-column ``.dat`` file(s).
+    """Write pySAred / pySAred_EH space-delimited 3- or 4-column ``.dat`` file(s).
 
-    Columns (no header, matching pySAred 1.5.3 ``f_button_reduceSFM``)::
+    Columns (no header, matching pySAred / pySAred_EH ``f_button_reduceSFM``)::
 
         angle  Intensity  dIntensity  [Resolution_sigma]
 
-    When ``curves`` has a single curve, writes directly to ``path``; when
-    multiple curves (e.g. spin states ``u`` and ``d`` or multiple overlaid
-    scans) are exported, writes one ``.dat`` file per curve suffixed with a
-    sanitized curve tag. Every output file is validated by
-    ``validate_output_path`` before opening.
+    Polarized curves use canonical pySAred SFM filenames matching
+    ``pySAred_EH v1.1.0`` (``{stem}_{pol} ({db_tag}) SFM.dat`` with ``pol`` in
+    ``uu``, ``ud``, ``dd``, ``du`` — 2-channel ``u``/``d`` map to ``uu``/``dd``
+    and 4-channel analyzer measurements map to ``uu``/``ud``/``dd``/``du``).
+    Unpolarized single-curve exports write directly to ``path``. Every output
+    path is validated by ``validate_output_path`` before opening.
+
+    If ``scan_records`` is passed as an empty list, it is populated with one
+    per-scan metadata dictionary (stem, source_path, exported files, component
+    counts) for writing companion ``*_SFM_Data_reduction_summary.txt`` files.
     """
     if angle_mode not in ("Qz", "Degrees", "Radians"):
         raise ValueError(f"Unsupported angle mode: {angle_mode!r}")
@@ -168,55 +236,361 @@ def write_pysared_dat(
     if not base.suffix:
         base = base.with_suffix(".dat")
     sources = [p for p in source_paths if p]
+    validate_output_path(base, sources)
+    base_stem = _clean_export_stem(base.stem)
     written: list[tuple[Path, int]] = []
     used_targets: set[Path] = set()
 
-    for idx, curve in enumerate(curves):
-        if len(curves) == 1:
-            candidate = base
+    # Group curves by scan so multi-scan overlays produce clean per-scan outputs
+    groups: list[tuple[str, list]] = []
+    group_map: dict[str, list] = {}
+    for curve in curves:
+        gkey = _scan_group_key(curve)
+        if gkey not in group_map:
+            bucket: list = []
+            group_map[gkey] = bucket
+            groups.append((gkey, bucket))
+        group_map[gkey].append(curve)
+
+    multi_scan = len(groups) > 1
+    db_clean = str(db_tag or "").strip()
+
+    # Pre-resolve and validate every target path before writing any file
+    planned: list[tuple[str, str, list[tuple[Path, str | None, object]]]] = []
+    for scan_idx, (gkey, scan_curves) in enumerate(groups):
+        ordered_curves = sorted(scan_curves, key=_pol_sort_key)
+        if multi_scan:
+            per_scan_name = Path(gkey).stem if gkey else f"scan_{scan_idx + 1}"
+            scan_stem = f"{base_stem}_{_safe_dat_stem(per_scan_name)}"
         else:
-            tag = _safe_dat_stem(curve.label)
-            candidate = base.with_name(f"{base.stem}_{tag}{base.suffix}")
-            if candidate in used_targets:
-                candidate = base.with_name(f"{base.stem}_{tag}_{idx + 1}{base.suffix}")
-        used_targets.add(candidate)
-        target = validate_output_path(candidate, sources)
+            scan_stem = base_stem
 
-        lam = float(curve.wavelength) if getattr(curve, "wavelength", None) else float(wavelength)
-        angles = _curve_export_angle(curve, angle_mode, lam)
-        ys = np.asarray(curve.y, dtype=float)
-        errs = np.asarray(curve.y_err, dtype=float) if curve.y_err is not None else np.zeros_like(ys)
-        res = getattr(curve, "resolution", None)
-        write_res = bool(include_resolution and res is not None and len(res) == len(ys))
-
-        lines: list[str] = []
-        for i in range(len(ys)):
-            ang = float(angles[i])
-            val = float(ys[i])
-            err = float(errs[i])
-            r_val = float(res[i]) if write_res else 0.0
-            if not (np.isfinite(ang) and np.isfinite(val) and np.isfinite(err)):
-                continue
-            if write_res and not np.isfinite(r_val):
-                continue
-            if exclude_negative and val < 0.0:
-                continue
-            if remove_zeros and val == 0.0:
-                continue
-            ang_str = repr(round(ang, 10))
-            if write_res:
-                lines.append(f"{ang_str} {repr(val)} {repr(err)} {repr(r_val)}\n")
+        entries: list[tuple[Path, str | None, object]] = []
+        for idx, curve in enumerate(ordered_curves):
+            pol_tag = canonical_pol_tag(getattr(curve, "spin", None), getattr(curve, "label", ""))
+            if pol_tag is not None:
+                candidate = base.with_name(f"{scan_stem}_{pol_tag} ({db_clean}) SFM{base.suffix}")
+                if candidate in used_targets:
+                    candidate = base.with_name(
+                        f"{scan_stem}_{pol_tag}_{idx + 1} ({db_clean}) SFM{base.suffix}"
+                    )
+            elif len(ordered_curves) == 1 and not multi_scan:
+                candidate = base
+            elif len(ordered_curves) == 1:
+                candidate = base.with_name(f"{scan_stem}{base.suffix}")
             else:
-                lines.append(f"{ang_str} {repr(val)} {repr(err)}\n")
+                tag = _safe_dat_stem(curve.label)
+                candidate = base.with_name(f"{scan_stem}_{tag}{base.suffix}")
+                if candidate in used_targets:
+                    candidate = base.with_name(f"{scan_stem}_{tag}_{idx + 1}{base.suffix}")
 
-        with open(target, "w", encoding="utf-8", newline="\n") as handle:
-            if lines:
-                handle.writelines(lines)
-            else:
-                handle.write("All points are either zeros or negatives.\n")
-        written.append((target, len(lines)))
+            used_targets.add(candidate)
+            target = validate_output_path(candidate, sources)
+            entries.append((target, pol_tag, curve))
+        planned.append((gkey, scan_stem, entries))
+
+    for gkey, scan_stem, entries in planned:
+        scan_output_files: list[Path] = []
+        component_entries: list[dict] = []
+
+        for target, pol_tag, curve in entries:
+
+            lam = float(curve.wavelength) if getattr(curve, "wavelength", None) else float(wavelength)
+            angles = _curve_export_angle(curve, angle_mode, lam)
+            ys = np.asarray(curve.y, dtype=float)
+            errs = np.asarray(curve.y_err, dtype=float) if curve.y_err is not None else np.zeros_like(ys)
+            res = getattr(curve, "resolution", None)
+            write_res = bool(include_resolution and res is not None and len(res) == len(ys))
+
+            lines: list[str] = []
+            skipped_reasons: list[tuple[int, str]] = []
+            curve_indices = getattr(curve, "indices", None)
+            for i in range(len(ys)):
+                orig_idx = int(curve_indices[i]) if (curve_indices is not None and i < len(curve_indices)) else i
+                ang = float(angles[i])
+                val = float(ys[i])
+                err = float(errs[i])
+                r_val = float(res[i]) if write_res else 0.0
+                if not (np.isfinite(ang) and np.isfinite(val) and np.isfinite(err)):
+                    skipped_reasons.append((orig_idx, "non-finite output value"))
+                    continue
+                if write_res and not np.isfinite(r_val):
+                    skipped_reasons.append((orig_idx, "non-finite resolution value"))
+                    continue
+                if exclude_negative and val < 0.0:
+                    skipped_reasons.append((orig_idx, "negative intensity excluded from SFM export"))
+                    continue
+                if remove_zeros and val == 0.0:
+                    skipped_reasons.append((orig_idx, "zero intensity removed at SFM export"))
+                    continue
+                ang_str = repr(round(ang, 10))
+                if write_res:
+                    lines.append(f"{ang_str} {repr(val)} {repr(err)} {repr(r_val)}\n")
+                else:
+                    lines.append(f"{ang_str} {repr(val)} {repr(err)}\n")
+
+            with open(target, "w", encoding="utf-8", newline="\n") as handle:
+                if lines:
+                    handle.writelines(lines)
+                else:
+                    handle.write("All points are either zeros or negatives.\n")
+            written.append((target, len(lines)))
+            scan_output_files.append(target)
+            component_entries.append({
+                "pol": pol_tag or "nr",
+                "is_polarized": pol_tag is not None,
+                "candidate_points": int(len(ys)),
+                "exported_points": int(len(lines)),
+                "skipped": skipped_reasons,
+                "wrote_resolution": write_res,
+                "wavelength": lam,
+                "normalization": getattr(curve, "normalization", "raw"),
+                "theta_offset_deg": float(getattr(curve, "theta_offset_deg", 0.0) or 0.0),
+            })
+
+        if scan_records is not None:
+            scan_records.append({
+                "scan_stem": scan_stem,
+                "directory": base.parent,
+                "source_path": gkey,
+                "output_files": scan_output_files,
+                "components": component_entries,
+            })
 
     return written
+
+
+def _format_skip_list(skipped: list[tuple[int, str]]) -> str:
+    if not skipped:
+        return "none"
+    counts: dict[str, int] = {}
+    for _idx, reason in skipped:
+        counts[reason] = counts.get(reason, 0) + 1
+    parts = [f"{reason}: {count}" for reason, count in sorted(counts.items())]
+    sample = ", ".join(f"{idx} ({reason})" for idx, reason in skipped[:40])
+    if len(skipped) > 40:
+        sample += f", ... +{len(skipped) - 40} more"
+    return "; ".join(parts) + f". Indices: {sample}"
+
+
+def write_pysared_summary(
+    summary_path,
+    *,
+    input_file: str,
+    output_files: Sequence[Path | str],
+    components: Sequence[dict],
+    angle_mode: str = "Qz",
+    wavelength: float = 5.21,
+    scan=None,
+    norm_mode: str | None = None,
+    source_paths: Iterable[str] = (),
+) -> Path:
+    """Write a pySAred_EH-compatible ``*_SFM_Data_reduction_summary.txt`` file.
+
+    Always validates ``summary_path`` via :func:`validate_output_path` before
+    opening so no loaded source file can ever be overwritten.
+    """
+    sources = [p for p in source_paths if p]
+    target = validate_output_path(summary_path, sources)
+
+    pol_order = [c["pol"] for c in components if c.get("is_polarized")]
+    if any(p in ("ud", "du") for p in pol_order) or len(pol_order) > 2:
+        unpack_mode = "4-state PNR unpacking"
+    elif len(pol_order) >= 2:
+        unpack_mode = "2-state NSF unpacking"
+    elif len(pol_order) == 1:
+        unpack_mode = "2-state NSF unpacking"
+    else:
+        unpack_mode = "No unpacking / NR"
+
+    reduced_summary = (
+        scan.reduced_info.summary
+        if (scan is not None and getattr(scan, "is_reduced", False) and scan.reduced_info is not None)
+        else None
+    )
+    params = getattr(scan, "reduction_params", None) if scan is not None else None
+    effective_norm = norm_mode or (components[0].get("normalization") if components else "raw") or "raw"
+    wrote_res = any(bool(c.get("wrote_resolution")) for c in components)
+
+    lines: list[str] = [
+        "pySAred Data reduction Summary",
+        f"Generated: {datetime.now().isoformat(timespec='seconds')}",
+        f"Input file: {(reduced_summary.input_file if (reduced_summary and reduced_summary.input_file) else str(input_file)).replace(chr(92), '/')}",
+        "Reduction mode: Single File Mode reduction (pySAview)",
+        "",
+    ]
+
+    lines.append("Nomad unpacking:")
+    lines.append(f"  Mode: {unpack_mode}")
+    lines.append("  User confirmed: True")
+    order_str = ", ".join(pol_order) if pol_order else "uu"
+    lines.append(f"  Component order: {order_str}")
+    if scan is not None and getattr(scan, "detector_shape", None):
+        n_frames = int(scan.detector_shape[0])
+        lines.append(f"  Raw detector frames: {n_frames}")
+    elif reduced_summary is not None and reduced_summary.raw_detector_frames is not None:
+        lines.append(f"  Raw detector frames: {reduced_summary.raw_detector_frames}")
+    if components:
+        pts_desc = ", ".join(f"{c['pol']}={c['candidate_points']}" for c in components)
+        lines.append(f"  Points per component: {pts_desc}")
+    if scan is not None and "Monitor1" in getattr(scan, "variables", {}):
+        lines.append("  Monitor source: Monitor1 (monitor)")
+    elif reduced_summary is not None and reduced_summary.monitor_source:
+        lines.append(f"  Monitor source: {reduced_summary.monitor_source}")
+    lines.append("")
+
+    lines.append("Output data files:")
+    if output_files:
+        for out in output_files:
+            lines.append("  " + str(out).replace("\\", "/"))
+    else:
+        lines.append("  none")
+    lines.append("")
+
+    # Instrument & export values
+    lam_val = float(wavelength)
+    if reduced_summary is not None and reduced_summary.wavelength_resolution is not None:
+        dlam = reduced_summary.wavelength_resolution
+    elif params is not None:
+        dlam = params.wavelength_resolution
+    else:
+        dlam = 0.004
+    d1 = (
+        reduced_summary.distance_s1_mm
+        if (reduced_summary is not None and reduced_summary.distance_s1_mm is not None)
+        else (params.distance_s1_mm if params is not None else 2300.0)
+    )
+    d2 = (
+        reduced_summary.distance_s2_mm
+        if (reduced_summary is not None and reduced_summary.distance_s2_mm is not None)
+        else (params.distance_s2_mm if params is not None else 290.0)
+    )
+    th_off = (
+        reduced_summary.theta_offset_deg
+        if (reduced_summary is not None and reduced_summary.theta_offset_deg is not None)
+        else (params.theta_offset_deg if params is not None else 0.0)
+    )
+    orig_sared = (
+        bool(reduced_summary.original_sared_resolution)
+        if (reduced_summary is not None and reduced_summary.original_sared_resolution is not None)
+        else bool(params is not None and params.resolution_mode == "sared")
+    )
+    rem_zeros = (
+        bool(reduced_summary.remove_zeros)
+        if (reduced_summary is not None and reduced_summary.remove_zeros is not None)
+        else bool(params is not None and params.remove_zeros)
+    )
+
+    lines.append("Instrument and export values:")
+    lines.append(f"  Wavelength: {_format_number_compact(lam_val)}")
+    lines.append(f"  Wavelength resolution: {_format_number_compact(dlam)}")
+    lines.append(f"  Distance S1-sample: {_format_number_compact(d1)}")
+    lines.append(f"  Distance S2-sample: {_format_number_compact(d2)}")
+    if reduced_summary is not None and reduced_summary.distance_sample_detector_mm is not None:
+        lines.append(
+            f"  Distance sample-detector: {_format_number_compact(reduced_summary.distance_sample_detector_mm)}"
+        )
+    lines.append(f"  Full angular offset: {_format_number_compact(th_off)}")
+    lines.append(f"  Export angle: {angle_mode}")
+    lines.append(f"  Add resolution column: {bool(wrote_res)}")
+    lines.append(f"  Original Sared resolution mode: {bool(orig_sared)}")
+    lines.append(f"  Remove zero intensities: {bool(rem_zeros)}")
+    lines.append("")
+
+    lines.append("Corrections:")
+    if reduced_summary is not None and reduced_summary.corrections:
+        for k, v in reduced_summary.corrections.items():
+            lines.append(f"  {k}: {v}")
+    else:
+        divided = effective_norm != "raw"
+        lines.append(f"  Divide by monitor/time: {bool(divided)}")
+        if divided:
+            norm_label = "time" if effective_norm == "time" else "monitor"
+            lines.append(f"  Normalization channel: {norm_label}")
+        lines.append(f"  Background subtraction: {bool(params.subtract_background) if params is not None else False}")
+        lines.append(
+            f"  Background skip threshold: {_format_number_compact(params.bkg_skip_qz) if params is not None else '0'}"
+        )
+        lines.append(f"  Overillumination correction: {bool(params.overillumination) if params is not None else False}")
+        lines.append("  Sample shape: Segment / Rectangle / Square")
+        lines.append(
+            f"  Sample length: {_format_number_compact(params.sample_length_mm) if params is not None else '50'}"
+        )
+        lines.append(
+            f"  Sample curvature: {_format_number_compact(params.curvature_rad) if params is not None else '0'}"
+        )
+        lines.append("  Direct-beam normalization: False")
+        lines.append("  Direct-beam attenuator correction: not applied")
+        scale_str = (
+            _format_number_compact(params.scale_factor)
+            if (params is not None and params.use_scale_factor)
+            else "not applied"
+        )
+        lines.append(f"  Scale factor: {scale_str}")
+    lines.append("")
+
+    lines.append("ROI settings:")
+    if reduced_summary is not None and reduced_summary.roi_settings:
+        for k, v in reduced_summary.roi_settings.items():
+            lines.append(f"  {k}: {v}")
+    elif scan is not None:
+        roi = getattr(scan, "working_detector_roi", None) or getattr(scan, "detector_roi", None)
+        if roi is not None:
+            x0, x1, y0, y1 = roi
+            lines.append(
+                f"  Main ROI: y_top={int(round(y0))}, y_bottom={int(round(y1))}, "
+                f"x_left={int(round(x0))}, x_right={int(round(x1))}"
+            )
+        if params is not None and params.subtract_background:
+            if params.bkg_roi_bounds is not None:
+                bx0, bx1, by0, by1 = params.bkg_roi_bounds
+                lines.append(
+                    f"  Background ROI: y_top={int(round(by0))}, y_bottom={int(round(by1))}, "
+                    f"x_left={int(round(bx0))}, x_right={int(round(bx1))}"
+                )
+            elif params.bkg_x_bounds is not None:
+                bx0, bx1 = params.bkg_x_bounds
+                lines.append(f"  Background ROI: x_left={int(round(bx0))}, x_right={int(round(bx1))}")
+    lines.append("")
+
+    lines.append("Slit values:")
+    if reduced_summary is not None and reduced_summary.slit_values:
+        for k, v in reduced_summary.slit_values.items():
+            lines.append(f"  {k}: {v}")
+    elif scan is not None and getattr(scan, "variables", None):
+        n_pts = len(next(iter(scan.variables.values())).data)
+        s1_arr, s2_arr, _ = extract_slit_widths(scan, n_pts)
+        lines.append("  " + _format_slit_series_summary("s1", s1_arr))
+        lines.append("  " + _format_slit_series_summary("s2", s2_arr))
+    else:
+        lines.append("  s1: unavailable")
+        lines.append("  s2: unavailable")
+    lines.append("")
+
+    lines.append("Skipped/exported points:")
+    if components:
+        for comp in components:
+            skipped_list = list(comp.get("skipped", []))
+            cand_pts = int(comp["candidate_points"])
+            if params is not None and not (scan is not None and getattr(scan, "is_reduced", False)):
+                extra_left = max(0, int(params.skip_left))
+                extra_right = max(0, int(params.skip_right))
+                if extra_left or extra_right:
+                    cand_pts += extra_left + extra_right
+                    for i in range(extra_left):
+                        skipped_list.append((i, "left skip-points setting"))
+                    for i in range(extra_right):
+                        skipped_list.append((cand_pts - extra_right + i, "right skip-points setting"))
+            lines.append(f"  Component {comp['pol']}:")
+            lines.append(f"    Total candidate points: {cand_pts}")
+            lines.append(f"    Exported points: {comp['exported_points']}")
+            lines.append(f"    Skipped points: {_format_skip_list(skipped_list)}")
+    else:
+        lines.append("  none")
+
+    with open(target, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return target
 
 
 def map_table(frame_indices: np.ndarray, values: np.ndarray, uncertainty: np.ndarray,

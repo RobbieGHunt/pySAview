@@ -8,7 +8,9 @@ from threading import Event, Lock, Thread
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from pySAview.core.import_folder import FileSnapshot, normalize_path_key, stat_file
 from pySAview.core.nexus_reader import NexusReader
+from pySAview.core.pysared_reader import group_input_paths, load_pysared_scan
 
 _SCIPY_WARM_LOCK = Lock()
 _SCIPY_WARM_THREAD: Thread | None = None
@@ -55,31 +57,64 @@ class FileLoadThread(QThread):
     parsed = pyqtSignal(int, object)
     progress = pyqtSignal(int, int, str)
 
-    def __init__(self, token, paths, parent=None):
+    def __init__(self, token, paths, parent=None, *, local_summary_only: bool = False):
         super().__init__(parent)
         self.token = token
-        self.paths = paths
+        self.paths = list(paths)
+        self.specs = group_input_paths(self.paths, local_summary_only=local_summary_only)
         self.cancelled = Event()
         self.errors = []
+        self.read_snapshots: dict[str, FileSnapshot] = {}
+
+    def _capture_snapshot(self, path: Path | str | None) -> None:
+        if path is None:
+            return
+        snap = stat_file(path)
+        if snap is not None:
+            self.read_snapshots[normalize_path_key(path)] = snap
 
     def run(self):
         any_parsed = False
-        for index, path in enumerate(self.paths):
+        for index, (kind, payload) in enumerate(self.specs):
             if self.cancelled.is_set():
                 break
-            self.progress.emit(self.token, index, Path(path).name)
+            if kind == "reduced":
+                label = (
+                    payload.summary_path.name
+                    if (payload.opened_via_summary and payload.summary_path is not None)
+                    else (payload.dat_paths[0].name if payload.dat_paths else "reduced data")
+                )
+            else:
+                label = Path(payload).name
+            self.progress.emit(self.token, index, label)
             reader = None
             try:
-                reader = NexusReader(path, cancelled=self.cancelled.is_set)
-                scan = reader.parse_scan()
+                if kind == "reduced":
+                    for dp in payload.dat_paths:
+                        self._capture_snapshot(dp)
+                    self._capture_snapshot(payload.summary_path)
+                    scan = load_pysared_scan(
+                        payload.dat_paths,
+                        summary_path=payload.summary_path,
+                        opened_via_summary=payload.opened_via_summary,
+                    )
+                else:
+                    self._capture_snapshot(payload)
+                    reader = NexusReader(payload, cancelled=self.cancelled.is_set)
+                    scan = reader.parse_scan()
                 if not self.cancelled.is_set():
                     any_parsed = True
                     self.parsed.emit(self.token, scan)
             except InterruptedError:
                 if not self.cancelled.is_set():
-                    self.errors.append((str(path), "Read interrupted"))
+                    self.errors.append((label, "Read interrupted"))
             except Exception as error:
-                self.errors.append((str(path), str(error)))
+                err_target = (
+                    str(payload.summary_path or (payload.dat_paths[0] if payload.dat_paths else label))
+                    if kind == "reduced"
+                    else str(payload)
+                )
+                self.errors.append((err_target, str(error)))
             finally:
                 if reader is not None:
                     reader.close()

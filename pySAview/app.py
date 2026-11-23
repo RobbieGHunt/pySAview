@@ -180,12 +180,12 @@ def _run_smoke_test(report_path: str) -> int:
 
 def main() -> int:
     """Main function parsing arguments and starting event loop."""
-    parser = argparse.ArgumentParser(description="SuperADAM NeXus Scan File Explorer")
+    parser = argparse.ArgumentParser(description="SuperADAM NeXus & pySAred Reduced Data Explorer")
     parser.add_argument(
-        "file",
-        nargs="?",
-        default=None,
-        help="Optional path to a .nxs NeXus scan file to open upon launch.",
+        "files",
+        nargs="*",
+        default=[],
+        help="Optional path(s) to .nxs NeXus scans or pySAred reduced (.dat / summary .txt) files to open upon launch.",
     )
     parser.add_argument(
         "--smoke-test",
@@ -204,13 +204,14 @@ def main() -> int:
         from pySAview.ui.main_window import MainWindow as window_cls
     window = window_cls()
 
-    # Determine file to open
-    target_file: Path | None = None
-    if args.file:
-        target_file = Path(args.file).resolve()
-
-    if target_file and target_file.exists():
-        window.start_load_files([target_file])
+    # Determine file(s) or import directory to open
+    target_paths = [Path(f).resolve() for f in args.files if Path(f).exists()]
+    if len(target_paths) == 1 and target_paths[0].is_dir():
+        window.set_import_directory(target_paths[0])
+    elif target_paths:
+        target_files = [p for p in target_paths if p.is_file()]
+        if target_files:
+            window.start_load_files(target_files)
 
     window.show()
     return app.exec()

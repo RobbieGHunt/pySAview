@@ -45,6 +45,7 @@ class FileStructureView(QWidget):
         self.reader: NexusReader | None = None
         self._owns_reader: bool = False
         self._pending_root_expand: bool = False
+        self._reduced_previews: dict[str, tuple[NodeInfo, DatasetPreview]] = {}
         self.session_source_paths = lambda: []  # every loaded file; set by the main window
         self.is_dark_mode: bool = False
         self._current_node: NodeInfo | None = None
@@ -303,8 +304,121 @@ class FileStructureView(QWidget):
             self.reader.close()
         self.reader = reader
         self._owns_reader = bool(owned and reader is not None)
+        self._reduced_previews.clear()
         self._current_node = None
         self._populate_root()
+
+    def set_reduced_scan(self, scan_data) -> None:
+        """Show a read-only tree of channels and summary text for a pre-reduced pySAred scan."""
+        self.close()
+        self.tree.clear()
+        self._reduced_previews.clear()
+        self._current_node = None
+        self.plot_widget.clear()
+        self.lbl_stats.setText("")
+        self.data_table.clear()
+        self.data_table.setRowCount(0)
+        self.data_table.setColumnCount(0)
+        self.attr_table.setRowCount(0)
+
+        info = getattr(scan_data, "reduced_info", None)
+        if info is None:
+            self.lbl_path.setText("No file hierarchy available.")
+            self.lbl_summary.setText("")
+            return
+
+        root_node = NodeInfo(
+            path="/reduced",
+            name=scan_data.display_name or info.base_name,
+            kind="group",
+            n_children=len(info.channels) + (1 if info.summary is not None else 0),
+            attrs={
+                "format": f"pySAred {info.mode}",
+                "angle_mode": info.angle_mode,
+                "wavelength": f"{info.wavelength:g} Å" if info.wavelength else "unspecified",
+            },
+        )
+        root_item = self._create_tree_item(root_node)
+
+        for ch_key, ch in info.channels.items():
+            ch_name = ch.channel or "unpolarized"
+            cols = [ch.angle, ch.intensity, ch.uncertainty]
+            col_names = [info.angle_mode, "I", "dI"]
+            if ch.resolution is not None:
+                cols.append(ch.resolution)
+                col_names.append("Resolution_sigma")
+            table = np.column_stack(cols)
+            node_path = f"/reduced/channels/{ch_name}"
+            attrs = {
+                "channel": ch_name,
+                "file": Path(ch.source_path).name,
+                "columns": ", ".join(col_names),
+                "angle_mode": ch.angle_mode,
+                "points": str(len(ch.intensity)),
+            }
+            node = NodeInfo(
+                path=node_path,
+                name=f"{ch_name} ({Path(ch.source_path).name})",
+                kind="dataset",
+                shape=table.shape,
+                dtype=str(table.dtype),
+                attrs=attrs,
+            )
+            stats = {}
+            if ch.intensity.size > 0:
+                stats = {
+                    "min": float(np.nanmin(ch.intensity)),
+                    "max": float(np.nanmax(ch.intensity)),
+                    "mean": float(np.nanmean(ch.intensity)),
+                }
+            prev = DatasetPreview(
+                path=node_path,
+                shape=table.shape,
+                dtype=str(table.dtype),
+                data=table,
+                text=None,
+                truncated=False,
+                stats=stats,
+                attrs=attrs,
+            )
+            self._reduced_previews[node_path] = (node, prev)
+            root_item.addChild(self._create_tree_item(node))
+
+        if info.summary is not None:
+            sum_path = "/reduced/summary"
+            sum_attrs = {
+                "file": Path(info.summary.summary_path).name,
+                "reduction_mode": info.summary.reduction_mode or info.mode,
+                "export_angle": info.summary.export_angle or info.angle_mode,
+            }
+            sum_node = NodeInfo(
+                path=sum_path,
+                name=Path(info.summary.summary_path).name,
+                kind="dataset",
+                shape=(len(info.summary.raw_text.splitlines()),),
+                dtype="text",
+                attrs=sum_attrs,
+            )
+            sum_prev = DatasetPreview(
+                path=sum_path,
+                shape=sum_node.shape or (),
+                dtype="text",
+                data=None,
+                text=info.summary.raw_text,
+                truncated=False,
+                stats={},
+                attrs=sum_attrs,
+            )
+            self._reduced_previews[sum_path] = (sum_node, sum_prev)
+            root_item.addChild(self._create_tree_item(sum_node))
+
+        self.tree.addTopLevelItem(root_item)
+        root_item.setExpanded(True)
+        self.lbl_path.setText(f"pySAred Reduced Scan: {scan_data.display_name or info.base_name}")
+        self.lbl_summary.setText(
+            f"Pre-reduced text data ({len(info.channels)} channel{'s' if len(info.channels) != 1 else ''}, "
+            f"{info.angle_mode}). Select a channel or summary node to inspect."
+        )
 
     def set_file(self, path: Path | str) -> None:
         """Load a new NeXus file into the hierarchy viewer."""
@@ -416,7 +530,7 @@ class FileStructureView(QWidget):
 
     def _on_item_clicked(self, item: QTreeWidgetItem, column: int) -> None:
         node: NodeInfo = item.data(0, Qt.ItemDataRole.UserRole)
-        if node is None or self.reader is None:
+        if node is None or (self.reader is None and not self._reduced_previews):
             return
         self._current_node = node
         self._display_node(node)
@@ -465,7 +579,7 @@ class FileStructureView(QWidget):
         return visible
 
     def _display_node(self, node: NodeInfo) -> None:
-        if self.reader is None:
+        if self.reader is None and not self._reduced_previews:
             return
 
         self.lbl_path.setText(f"Path: {node.path}")
@@ -478,7 +592,10 @@ class FileStructureView(QWidget):
         self.lbl_summary.setText(summary)
 
         # Populate Attributes Table
-        attrs = self.reader.get_attributes(node.path)
+        if self.reader is not None:
+            attrs = self.reader.get_attributes(node.path)
+        else:
+            attrs = dict(node.attrs)
         self.attr_table.setRowCount(len(attrs))
         for row, (k, v) in enumerate(attrs.items()):
             self.attr_table.setItem(row, 0, QTableWidgetItem(k))
@@ -501,7 +618,13 @@ class FileStructureView(QWidget):
             return
 
         # It's a Dataset
-        prev: DatasetPreview = self.reader.read_preview(node.path)
+        if self.reader is not None:
+            prev: DatasetPreview = self.reader.read_preview(node.path)
+        else:
+            entry = self._reduced_previews.get(node.path)
+            if entry is None:
+                return
+            _, prev = entry
 
         if prev.stats:
             stats_str = f"Min: {prev.stats.get('min', 0):.4g}  |  Max: {prev.stats.get('max', 0):.4g}  |  Mean: {prev.stats.get('mean', 0):.4g}"
@@ -519,7 +642,27 @@ class FileStructureView(QWidget):
             text_color = "#f1f5f9" if self.is_dark_mode else "#0f172a"
             pen_color = "#38bdf8" if self.is_dark_mode else "#0284c7"
 
-            if prev.data.ndim == 1:
+            if self.reader is None and prev.data.ndim == 2 and prev.data.shape[1] in (3, 4):
+                # 1D reduced reflectivity channel preview (angle vs intensity)
+                x_col = prev.data[:, 0]
+                y_col = prev.data[:, 1]
+                self.plot_widget.setLabel("bottom", attrs.get("angle_mode", "Angle"), color=text_color)
+                self.plot_widget.setLabel("left", "Reflectivity", color=text_color)
+                if self.chk_log_y.isChecked():
+                    y_plot = np.where(y_col > 0, y_col, np.nan)
+                    self.plot_widget.setLogMode(y=True)
+                else:
+                    y_plot = y_col
+                    self.plot_widget.setLogMode(y=False)
+                self.plot_widget.plot(
+                    x_col,
+                    y_plot,
+                    pen=pg.mkPen(pen_color, width=2),
+                    symbol="o",
+                    symbolSize=4,
+                    symbolBrush=pen_color,
+                )
+            elif prev.data.ndim == 1:
                 self.plot_widget.setLabel("bottom", "Point Index", color=text_color)
                 self.plot_widget.setLabel("left", node.name, color=text_color)
                 y_plot = prev.data
@@ -554,6 +697,10 @@ class FileStructureView(QWidget):
         # Tabular data preview
         if prev.data is not None and prev.data.size > 0:
             self._populate_table_preview(prev.data)
+            if self.reader is None and "columns" in attrs:
+                col_headers = [c.strip() for c in attrs["columns"].split(",") if c.strip()]
+                if len(col_headers) == self.data_table.columnCount():
+                    self.data_table.setHorizontalHeaderLabels(col_headers)
 
     def _on_log_toggled(self) -> None:
         if self._current_node is not None:

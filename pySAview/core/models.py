@@ -91,6 +91,72 @@ class ScanMetadata:
 
 
 @dataclass
+class ReducedChannelData:
+    """One polarization channel of a pre-reduced pySAred reflectivity ``.dat`` file."""
+
+    channel: str | None  # "uu", "dd", "ud", "du", or None for unpolarized
+    source_path: str
+    angle: np.ndarray
+    intensity: np.ndarray
+    uncertainty: np.ndarray
+    resolution: np.ndarray | None = None
+    angle_mode: str = "Qz"  # "Qz", "Degrees", or "Radians"
+    qz: np.ndarray | None = None
+    theta_deg: np.ndarray | None = None
+
+
+@dataclass
+class PySAredSummary:
+    """Parsed metadata from a pySAred_EH ``*_Data_reduction_summary.txt`` file."""
+
+    summary_path: str
+    generated: str = ""
+    input_file: str = ""
+    reduction_mode: str = ""
+    unpack_mode: str = ""
+    user_confirmed: bool | None = None
+    component_order: list[str] = field(default_factory=list)
+    raw_detector_frames: int | None = None
+    nomad_total_steps: int | None = None
+    detected_components: int | None = None
+    detection_reason: str = ""
+    points_per_component: dict[str, int] = field(default_factory=dict)
+    monitor_source: str = ""
+    output_files: list[str] = field(default_factory=list)
+    wavelength: float | None = None
+    wavelength_resolution: float | None = None
+    distance_s1_mm: float | None = None
+    distance_s2_mm: float | None = None
+    distance_sample_detector_mm: float | None = None
+    theta_offset_deg: float | None = None
+    export_angle: str | None = None
+    add_resolution_column: bool | None = None
+    original_sared_resolution: bool | None = None
+    remove_zeros: bool | None = None
+    corrections: dict[str, str] = field(default_factory=dict)
+    roi_settings: dict[str, str] = field(default_factory=dict)
+    slit_values: dict[str, str] = field(default_factory=dict)
+    component_stats: dict[str, dict[str, str]] = field(default_factory=dict)
+    raw_text: str = ""
+
+
+@dataclass
+class ReducedScanInfo:
+    """Container for one logical pre-reduced pySAred scan (1-, 2-, or 4-channel)."""
+
+    base_name: str
+    mode: str = "SFM"  # "SFM", "Batch", or "dat"
+    db_tag: str = ""
+    angle_mode: str = "Qz"  # "Qz", "Degrees", or "Radians"
+    angle_mode_source: str = "default (Qz)"
+    wavelength: float | None = None
+    channels: dict[str, ReducedChannelData] = field(default_factory=dict)
+    summary: PySAredSummary | None = None
+    summary_path: str = ""
+    group_key: tuple[str, str, str, str] | None = None
+
+
+@dataclass
 class ScanData:
     """Full parsed scan container for quick charting and analysis."""
 
@@ -117,3 +183,18 @@ class ScanData:
     roi_y_map_bounds: tuple[int, int] | None = None
     # In-memory integrated counts for this scan's background ROI (same Y as signal ROI).
     working_bkg_counts: np.ndarray | None = None
+    # Pre-reduced pySAred data support (read-only; never double-reduced).
+    is_reduced: bool = False
+    reduced_info: ReducedScanInfo | None = None
+    source_files: list[str] = field(default_factory=list)
+    display_name: str = ""
+
+    def all_source_paths(self) -> list[str]:
+        """Return every backing read-only source file path for this scan."""
+        paths: list[str] = []
+        if self.file_path:
+            paths.append(self.file_path)
+        for p in self.source_files:
+            if p and p not in paths:
+                paths.append(p)
+        return paths

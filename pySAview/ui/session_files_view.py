@@ -33,6 +33,9 @@ class SessionFilesView(QWidget):
     open_requested = pyqtSignal()
     add_requested = pyqtSignal()
     close_requested = pyqtSignal()
+    set_import_folder_requested = pyqtSignal()
+    refresh_import_folder_requested = pyqtSignal()
+    clear_import_folder_requested = pyqtSignal()
     minimized_changed = pyqtSignal(bool)           # Emits True when minimized, False when expanded
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -42,6 +45,7 @@ class SessionFilesView(QWidget):
         self._last_expanded_width: int = 280
         self._scans: dict[str, ScanData] = {}
         self._active_key: str | None = None
+        self._import_folder: Path | None = None
 
         self._init_ui()
 
@@ -110,6 +114,57 @@ class SessionFilesView(QWidget):
         act_row.addWidget(self.btn_close)
 
         exp_layout.addLayout(act_row)
+
+        # 2b. Import Folder watch & incremental refresh controls
+        self.import_folder_frame = QFrame()
+        self.import_folder_frame.setObjectName("importFolderFrame")
+        self.import_folder_frame.setFrameShape(QFrame.Shape.StyledPanel)
+        self.import_folder_frame.setMinimumSize(0, 0)
+        folder_layout = QVBoxLayout(self.import_folder_frame)
+        folder_layout.setContentsMargins(6, 5, 6, 5)
+        folder_layout.setSpacing(4)
+
+        folder_hdr = QHBoxLayout()
+        folder_hdr.setContentsMargins(0, 0, 0, 0)
+        folder_hdr.setSpacing(4)
+        self.lbl_import_folder_title = QLabel("Import Folder:")
+        self.lbl_import_folder_title.setStyleSheet("font-weight: 700; font-size: 11px; color: #0369a1;")
+        folder_hdr.addWidget(self.lbl_import_folder_title, 0)
+
+        self.lbl_import_folder = QLabel("Not set")
+        self.lbl_import_folder.setMinimumWidth(0)
+        self.lbl_import_folder.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_import_folder.setToolTip("No import folder set. Click 'Set Folder…' to import and track a directory.")
+        self.lbl_import_folder.setStyleSheet("color: #64748b; font-size: 11px;")
+        folder_hdr.addWidget(self.lbl_import_folder, 1)
+        folder_layout.addLayout(folder_hdr)
+
+        folder_btn_row = FlowLayout(margin=0, h_spacing=4, v_spacing=4)
+
+        self.btn_set_import_folder = QPushButton("Set Folder…")
+        self.btn_set_import_folder.setToolTip(
+            "Choose a folder as the import directory and import all supported scan files in it (Ctrl+Shift+I)"
+        )
+        self.btn_set_import_folder.clicked.connect(self.set_import_folder_requested.emit)
+        folder_btn_row.addWidget(self.btn_set_import_folder)
+
+        self.btn_refresh_import_folder = QPushButton("Refresh")
+        self.btn_refresh_import_folder.setToolTip(
+            "Refresh the import folder: load new files, re-import changed/resized files, and remove deleted ones (Shift+F5)"
+        )
+        self.btn_refresh_import_folder.setEnabled(False)
+        self.btn_refresh_import_folder.clicked.connect(self.refresh_import_folder_requested.emit)
+        folder_btn_row.addWidget(self.btn_refresh_import_folder)
+
+        self.btn_clear_import_folder = QPushButton()
+        self.btn_clear_import_folder.setFixedSize(26, 24)
+        self.btn_clear_import_folder.setToolTip("Clear import folder link (keeps currently loaded scans)")
+        self.btn_clear_import_folder.setEnabled(False)
+        self.btn_clear_import_folder.clicked.connect(self.clear_import_folder_requested.emit)
+        folder_btn_row.addWidget(self.btn_clear_import_folder)
+
+        folder_layout.addLayout(folder_btn_row)
+        exp_layout.addWidget(self.import_folder_frame)
 
         # 3. List of loaded scans with checkboxes for chart overlay
         self.list_files = QListWidget()
@@ -246,8 +301,91 @@ class SessionFilesView(QWidget):
 
         self.minimized_changed.emit(self.is_minimized)
 
+    def set_import_folder(self, folder: Path | str | None) -> None:
+        """Update the displayed import directory and refresh button enabled states."""
+        self._import_folder = Path(folder).resolve() if folder else None
+        if self._import_folder is not None:
+            short = self._import_folder.name or str(self._import_folder)
+            self.lbl_import_folder.setText(short)
+            self.lbl_import_folder.setToolTip(f"Import folder:\n{self._import_folder}")
+            self.btn_refresh_import_folder.setEnabled(True)
+            self.btn_clear_import_folder.setEnabled(True)
+        else:
+            self.lbl_import_folder.setText("Not set")
+            self.lbl_import_folder.setToolTip(
+                "No import folder set. Click 'Set Folder…' to import and track a directory."
+            )
+            self.btn_refresh_import_folder.setEnabled(False)
+            self.btn_clear_import_folder.setEnabled(False)
+        self._apply_import_folder_label_style()
+
+    def _apply_import_folder_label_style(self) -> None:
+        if self._import_folder is not None:
+            color = "#e2e8f0" if self.is_dark_mode else "#1e293b"
+            self.lbl_import_folder.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 600;")
+        else:
+            color = "#94a3b8" if self.is_dark_mode else "#64748b"
+            self.lbl_import_folder.setStyleSheet(f"color: {color}; font-size: 11px;")
+
+    def get_check_state(self, key: str) -> bool | None:
+        """Return True/False for ``key``'s overlay checkbox, or None if not in the list."""
+        for i in range(self.list_files.count()):
+            it = self.list_files.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == key:
+                return it.checkState() == Qt.CheckState.Checked
+        return None
+
+    def replace_file(
+        self,
+        old_key: str,
+        scan_data: ScanData,
+        is_checked: bool = True,
+        make_active: bool = False,
+    ) -> None:
+        """Replace ``old_key`` in-place with ``scan_data`` (preserving list position)."""
+        new_key = str(scan_data.file_path) if scan_data.file_path else old_key
+        if old_key != new_key and old_key in self._scans:
+            del self._scans[old_key]
+        self._scans[new_key] = scan_data
+
+        self.list_files.blockSignals(True)
+        replaced = False
+        for i in range(self.list_files.count()):
+            it = self.list_files.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == old_key:
+                it.setData(Qt.ItemDataRole.UserRole, new_key)
+                it.setText(self._format_scan_text(scan_data))
+                it.setToolTip(f"{scan_data.metadata.title}\n{scan_data.file_path}")
+                it.setCheckState(Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
+                replaced = True
+                break
+        if not replaced:
+            item = QListWidgetItem(self._format_scan_text(scan_data))
+            item.setData(Qt.ItemDataRole.UserRole, new_key)
+            item.setToolTip(f"{scan_data.metadata.title}\n{scan_data.file_path}")
+            item.setFlags(
+                item.flags()
+                | Qt.ItemFlag.ItemIsUserCheckable
+                | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsEnabled
+            )
+            item.setCheckState(Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
+            self.list_files.addItem(item)
+
+        self.lbl_header.setText(f"Loaded Scans ({len(self._scans)})")
+        self.lbl_mini_count.setText(str(len(self._scans)))
+        self.list_files.blockSignals(False)
+
+        if self._active_key == old_key:
+            self._active_key = new_key
+            self._update_info_card(scan_data)
+        if make_active or self._active_key is None:
+            self.set_active_key(new_key)
+
+        self._emit_checked_list()
+
     def _format_scan_text(self, scan: ScanData) -> str:
-        name = Path(scan.file_path).name if scan.file_path else "Scan"
+        name = scan.display_name or (Path(scan.file_path).name if scan.file_path else "Scan")
         run_str = f"#{scan.metadata.run_number}" if scan.metadata.run_number else ""
         sub_str = f" - {scan.metadata.subtitle}" if scan.metadata.subtitle else ""
         if run_str:
@@ -277,6 +415,7 @@ class SessionFilesView(QWidget):
             target_item = item
         else:
             found_item.setText(self._format_scan_text(scan_data))
+            found_item.setToolTip(f"{scan_data.metadata.title}\n{scan_data.file_path}")
             if is_checked:
                 found_item.setCheckState(Qt.CheckState.Checked)
             target_item = found_item
@@ -389,7 +528,7 @@ class SessionFilesView(QWidget):
             self.lbl_info_desc.setText("No file active")
             return
 
-        name = Path(scan.file_path).name if scan.file_path else "Scan"
+        name = scan.display_name or (Path(scan.file_path).name if scan.file_path else "Scan")
         run_str = f"Run #{scan.metadata.run_number}" if scan.metadata.run_number else ""
         n_steps = len(next(iter(scan.variables.values())).data) if scan.variables else 0
         title = scan.metadata.title or "(untitled)"
@@ -397,11 +536,20 @@ class SessionFilesView(QWidget):
 
         self.lbl_info_title.setText(f"Active: {name} {f'({run_str})' if run_str else ''}")
         sub_html = f"<b>Subtitle:</b> {sub[:60]}<br>" if sub else ""
-        self.lbl_info_desc.setText(
-            f"<b>Title:</b> {title[:50]}<br>"
-            f"{sub_html}"
-            f"<b>Scan steps:</b> {n_steps} &bull; <b>Motors:</b> {len(scan.motors)}"
-        )
+        if scan.is_reduced and scan.reduced_info is not None:
+            info = scan.reduced_info
+            ch_list = [c.channel or "NR" for c in info.channels.values()]
+            self.lbl_info_desc.setText(
+                f"<b>Title:</b> {title[:50]}<br>"
+                f"{sub_html}"
+                f"<b>Channels:</b> {', '.join(ch_list)} &bull; <b>Points:</b> {n_steps}"
+            )
+        else:
+            self.lbl_info_desc.setText(
+                f"<b>Title:</b> {title[:50]}<br>"
+                f"{sub_html}"
+                f"<b>Scan steps:</b> {n_steps} &bull; <b>Motors:</b> {len(scan.motors)}"
+            )
 
     def set_theme(self, is_dark: bool) -> None:
         """Update vector icons and theme colors."""
@@ -409,6 +557,9 @@ class SessionFilesView(QWidget):
         self.btn_open.setIcon(icons.get_icon("folder_open", is_dark=is_dark))
         self.btn_add.setIcon(icons.get_icon("file_plus", is_dark=is_dark))
         self.btn_close.setIcon(icons.get_icon("x_circle", is_dark=is_dark))
+        self.btn_set_import_folder.setIcon(icons.get_icon("folder", is_dark=is_dark))
+        self.btn_refresh_import_folder.setIcon(icons.get_icon("refresh_cw", is_dark=is_dark))
+        self.btn_clear_import_folder.setIcon(icons.get_icon("x_circle", is_dark=is_dark))
         self.btn_minimize.setIcon(icons.get_icon("panel_left_close", is_dark=is_dark))
         self.btn_expand.setIcon(icons.get_icon("panel_left_open", is_dark=is_dark))
 
@@ -419,6 +570,14 @@ class SessionFilesView(QWidget):
                 "background-color: #38bdf8; color: #0f172a; border-radius: 9px; "
                 "font-size: 10px; font-weight: 700; min-width: 18px; max-width: 18px; min-height: 18px;"
             )
+            self.import_folder_frame.setStyleSheet("""
+                QFrame#importFolderFrame {
+                    background-color: #0f172a;
+                    border: 1px solid #334155;
+                    border-radius: 6px;
+                }
+            """)
+            self.lbl_import_folder_title.setStyleSheet("font-weight: 700; font-size: 11px; color: #38bdf8;")
             self.info_frame.setStyleSheet("""
                 QFrame {
                     background-color: #0f172a;
@@ -436,6 +595,14 @@ class SessionFilesView(QWidget):
                 "background-color: #0284c7; color: #ffffff; border-radius: 9px; "
                 "font-size: 10px; font-weight: 700; min-width: 18px; max-width: 18px; min-height: 18px;"
             )
+            self.import_folder_frame.setStyleSheet("""
+                QFrame#importFolderFrame {
+                    background-color: #f8fafc;
+                    border: 1px solid #cbd5e1;
+                    border-radius: 6px;
+                }
+            """)
+            self.lbl_import_folder_title.setStyleSheet("font-weight: 700; font-size: 11px; color: #0369a1;")
             self.info_frame.setStyleSheet("""
                 QFrame {
                     background-color: #f1f5f9;
@@ -446,3 +613,4 @@ class SessionFilesView(QWidget):
             """)
             self.lbl_info_title.setStyleSheet("font-weight: 700; font-size: 11px; color: #0369a1;")
             self.lbl_info_desc.setStyleSheet("color: #334155; font-size: 11px;")
+        self._apply_import_folder_label_style()

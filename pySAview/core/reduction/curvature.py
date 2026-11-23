@@ -133,13 +133,17 @@ def apply_curvature_by_spin(
     curvature_rad: float,
     roi_x_bounds: tuple[int, int],
     bkg_x_bounds: tuple[int, int] | None = None,
+    *,
+    flipper2: np.ndarray | None = None,
 ) -> np.ndarray:
     """Apply curvature correction independently to each spin state on written frames only.
 
     Nomad NeXus files interleave spin-up (``Flipper1 == 1``) and spin-down
-    (``Flipper1 == 0``) frames in one detector stack.  This helper extracts each
-    spin state's written frames in scan order, applies ``apply_curvature_to_map``,
-    and returns a new ``(n_frames, nx)`` array without mutating ``counts_2d``.
+    (``Flipper1 == 0``) frames (or 4-channel ``(Flipper1, Flipper2)`` frames
+    when the analyzer is active) in one detector stack.  This helper extracts
+    each spin state's written frames in scan order, applies
+    ``apply_curvature_to_map``, and returns a new ``(n_frames, nx)`` array
+    without mutating ``counts_2d``.
     """
     arr = np.asarray(counts_2d, dtype=float)
     if arr.ndim != 2:
@@ -160,11 +164,27 @@ def apply_curvature_by_spin(
     if flipper is None:
         groups = [np.flatnonzero(usable)]
     else:
-        f = np.asarray(flipper, dtype=float)[:n_frames]
-        down = np.flatnonzero(usable & (f == 0))
-        up = np.flatnonzero(usable & (f == 1))
-        other = np.flatnonzero(usable & (f != 0) & (f != 1))
-        groups = [g for g in (down, up, other) if g.size > 0]
+        f1 = np.asarray(flipper, dtype=float)[:n_frames]
+        f2 = np.asarray(flipper2, dtype=float)[:n_frames] if flipper2 is not None and len(flipper2) >= n_frames else None
+        is_four_ch = (
+            f2 is not None
+            and np.any(usable & (f1 == 0))
+            and np.any(usable & (f1 == 1))
+            and np.any(usable & (f2 == 0))
+            and np.any(usable & (f2 == 1))
+        )
+        if is_four_ch:
+            uu = np.flatnonzero(usable & (f1 == 1) & (f2 == 1))
+            ud = np.flatnonzero(usable & (f1 == 1) & (f2 == 0))
+            dd = np.flatnonzero(usable & (f1 == 0) & (f2 == 0))
+            du = np.flatnonzero(usable & (f1 == 0) & (f2 == 1))
+            other = np.flatnonzero(usable & (~np.isin(f1, [0, 1]) | ~np.isin(f2, [0, 1])))
+            groups = [g for g in (uu, ud, dd, du, other) if g.size > 0]
+        else:
+            down = np.flatnonzero(usable & (f1 == 0))
+            up = np.flatnonzero(usable & (f1 == 1))
+            other = np.flatnonzero(usable & (f1 != 0) & (f1 != 1))
+            groups = [g for g in (down, up, other) if g.size > 0]
 
     for idx in groups:
         if idx.size == 0:

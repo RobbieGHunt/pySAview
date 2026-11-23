@@ -1,0 +1,64 @@
+pySAred Data reduction Summary
+Generated: 2026-10-20T17:06:24
+Input file: C:/Users/robhu413/OneDrive - Uppsala universitet/UU/TbCo Multilayers/PNR Atmosphere/PNR_5-72-70/in-plane/rawdata_full scans/005560.nxs
+Reduction mode: Single File Mode reduction
+
+Nomad unpacking:
+  Mode: 2-state NSF unpacking
+  User confirmed: True
+  Component order: uu, dd
+  Raw detector frames: 302
+  Nomad total_steps: 151
+  Detected components: 2
+  Detection reason: Detector frames (302) equal 2 x Nomad total_steps (151).
+  Points per component: uu=151, dd=151
+  Frame count divisible by selected components: True
+  Scanned variables unpacked with same mode: th, tth, Width, Width, TotalCount, Monitor1, Monitor2, Time, State1, State2, sample_temperature, H2Pressure_Full, H2Pressure_Low
+  Monitor source: Monitor1 (monitor)
+
+Output data files:
+  C:/Users/robhu413/OneDrive - Uppsala universitet/UU/TbCo Multilayers/PNR Atmosphere/PNR_5-72-70/in-plane/reduced/005560_uu () SFM.dat
+  C:/Users/robhu413/OneDrive - Uppsala universitet/UU/TbCo Multilayers/PNR Atmosphere/PNR_5-72-70/in-plane/reduced/005560_dd () SFM.dat
+
+Instrument and export values:
+  Wavelength: 5.183
+  Wavelength resolution: 0.004
+  Distance S1-sample: 2300
+  Distance S2-sample: 290
+  Distance sample-detector: 2500
+  Full angular offset: 0
+  Export angle: Qz
+  Add resolution column: True
+  Original Sared resolution mode: False
+  Remove zero intensities: False
+
+Corrections:
+  Divide by monitor/time: True
+  Normalization channel: monitor
+  Background subtraction: False
+  Background skip threshold: 0
+  Overillumination correction: True
+  Sample shape: Segment / Rectangle / Square
+  Sample length: 20
+  Sample transverse size: 50
+  Sample curvature: 0
+  Direct-beam normalization: False
+  Direct-beam attenuator correction: 
+  Scale factor: 12.25
+
+ROI settings:
+  Main ROI: y_top=286, y_bottom=743, x_left=351, x_right=388
+
+Slit values:
+  s1: 1 (constant, n=151)
+  s2: 1 (constant, n=151)
+
+Skipped/exported points:
+  Component uu:
+    Total candidate points: 151
+    Exported points: 138
+    Skipped points: left skip-points setting: 13. Indices: 0 (left skip-points setting), 1 (left skip-points setting), 2 (left skip-points setting), 3 (left skip-points setting), 4 (left skip-points setting), 5 (left skip-points setting), 6 (left skip-points setting), 7 (left skip-points setting), 8 (left skip-points setting), 9 (left skip-points setting), 10 (left skip-points setting), 11 (left skip-points setting), 12 (left skip-points setting)
+  Component dd:
+    Total candidate points: 151
+    Exported points: 138
+    Skipped points: left skip-points setting: 13. Indices: 0 (left skip-points setting), 1 (left skip-points setting), 2 (left skip-points setting), 3 (left skip-points setting), 4 (left skip-points setting), 5 (left skip-points setting), 6 (left skip-points setting), 7 (left skip-points setting), 8 (left skip-points setting), 9 (left skip-points setting), 10 (left skip-points setting), 11 (left skip-points setting), 12 (left skip-points setting)
