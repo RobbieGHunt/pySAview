@@ -28,7 +28,7 @@ a file directly:
 
 ## Using pySAview
 
-Use **Open**, **Add**, **Set Folder…**, or drag-and-drop (files or a folder) to load scans.
+Use **Open File(s)…** (appends selected files by default without unloading existing scans), **Set Folder…**, or drag-and-drop (files or a folder) to load scans, and **Unload** (`Ctrl+W` / `Delete`) to remove scans.
 Setting an **Import Folder** (**File ▸ Set Import Folder…**, `Ctrl+Shift+I`, or the sidebar **Set Folder…**
 button) imports all supported `.nxs` and pySAred reduced files in that directory; clicking **Refresh**
 (`Shift+F5`) checks for new files, file-size or modification-time changes (including growing scans

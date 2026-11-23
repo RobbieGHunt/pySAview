@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PyQt6.QtCore import Qt, QSettings, QTimer, pyqtSlot
+from PyQt6.QtCore import QSize, Qt, QSettings, QTimer, pyqtSlot
 from PyQt6.QtGui import QAction, QDragEnterEvent, QDropEvent, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -170,15 +170,11 @@ class MainWindow(QMainWindow):
         # File Menu
         menu_file = menubar.addMenu("&File")
 
-        self.act_open = QAction("&Open Scan / Reduced File(s)...", self)
+        self.act_open = QAction("&Open / Add File(s)…", self)
         self.act_open.setShortcut(QKeySequence.StandardKey.Open)
+        self.act_open.setToolTip("Open and add scan or reduced file(s) to the current session")
         self.act_open.triggered.connect(self._on_action_open)
         menu_file.addAction(self.act_open)
-
-        self.act_add = QAction("&Add File(s) to Session...", self)
-        self.act_add.setShortcut(QKeySequence("Ctrl+Shift+O"))
-        self.act_add.triggered.connect(self._on_action_add)
-        menu_file.addAction(self.act_add)
 
         menu_file.addSeparator()
 
@@ -211,6 +207,7 @@ class MainWindow(QMainWindow):
 
         self.act_open_example = QAction("Open &Example Scans (5572 & 5594)", self)
         self.act_open_example.setShortcut(QKeySequence("Ctrl+E"))
+        self.act_open_example.setToolTip("Load bundled example NeXus scans (005572 & 005594) for quick testing")
         self.act_open_example.triggered.connect(self._on_action_open_example)
         menu_file.addAction(self.act_open_example)
 
@@ -218,13 +215,22 @@ class MainWindow(QMainWindow):
         self.act_open_example_reduced.triggered.connect(self._on_action_open_example_reduced)
         menu_file.addAction(self.act_open_example_reduced)
 
-        self.act_close_file = QAction("&Close Active File", self)
+        menu_file.addSeparator()
+
+        self.act_close_file = QAction("&Unload Active File", self)
         self.act_close_file.setShortcut(QKeySequence.StandardKey.Close)
+        self.act_close_file.setToolTip("Unload the active scan from the session")
         self.act_close_file.triggered.connect(self.close_active_file)
         menu_file.addAction(self.act_close_file)
 
+        self.act_unload_all = QAction("Unload &All Files", self)
+        self.act_unload_all.setToolTip("Unload every scan from the current session")
+        self.act_unload_all.triggered.connect(lambda _checked=False: self.unload_all_files())
+        menu_file.addAction(self.act_unload_all)
+
         self.act_reload = QAction("&Reload Active File", self)
         self.act_reload.setShortcut(QKeySequence.StandardKey.Refresh)
+        self.act_reload.setToolTip("Reload the active scan from disk (F5)")
         self.act_reload.triggered.connect(self._on_action_reload)
         menu_file.addAction(self.act_reload)
 
@@ -354,22 +360,12 @@ class MainWindow(QMainWindow):
 
     def _create_toolbar(self) -> None:
         toolbar = QToolBar("Main Controls")
+        self.main_toolbar = toolbar
         toolbar.setMovable(False)
+        toolbar.setIconSize(QSize(18, 18))
         toolbar.setMinimumSize(0, 0)
         toolbar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.addToolBar(toolbar)
-
-        toolbar.addAction(self.act_toggle_sidebar)
-        toolbar.addSeparator()
-
-        toolbar.addAction(self.act_open)
-        toolbar.addAction(self.act_add)
-        toolbar.addAction(self.act_set_import_dir)
-        toolbar.addAction(self.act_refresh_import_dir)
-        toolbar.addAction(self.act_open_example)
-        toolbar.addAction(self.act_close_file)
-        toolbar.addAction(self.act_reload)
-        toolbar.addSeparator()
 
         lbl_active = QLabel(" Active File: ")
         toolbar.addWidget(lbl_active)
@@ -382,6 +378,9 @@ class MainWindow(QMainWindow):
         self.combo_active_file.currentIndexChanged.connect(self._on_active_file_combo_changed)
         toolbar.addWidget(self.combo_active_file)
 
+        toolbar.addAction(self.act_reload)
+        toolbar.addSeparator()
+        toolbar.addAction(self.act_open_example)
         toolbar.addSeparator()
         toolbar.addAction(self.act_dark_mode)
 
@@ -402,14 +401,14 @@ class MainWindow(QMainWindow):
 
         # Action vector icons
         self.act_toggle_sidebar.setIcon(icons.get_icon("panel_left", is_dark=is_d))
-        self.act_open.setIcon(icons.get_icon("folder_open", is_dark=is_d))
-        self.act_add.setIcon(icons.get_icon("file_plus", is_dark=is_d))
+        self.act_open.setIcon(icons.get_icon("file_plus", is_dark=is_d))
         self.act_set_import_dir.setIcon(icons.get_icon("folder", is_dark=is_d))
         self.act_refresh_import_dir.setIcon(icons.get_icon("refresh_cw", is_dark=is_d))
         self.act_clear_import_dir.setIcon(icons.get_icon("x_circle", is_dark=is_d))
         self.act_open_example.setIcon(icons.get_icon("sparkles", is_dark=is_d))
         self.act_open_example_reduced.setIcon(icons.get_icon("sparkles", is_dark=is_d))
         self.act_close_file.setIcon(icons.get_icon("x_circle", is_dark=is_d))
+        self.act_unload_all.setIcon(icons.get_icon("x_circle", is_dark=is_d))
         self.act_reload.setIcon(icons.get_icon("rotate_cw", is_dark=is_d))
         self.menu_export.setIcon(icons.get_icon("download", is_dark=is_d))
         dark_icon_name = "sun" if is_d else "moon"
@@ -447,26 +446,26 @@ class MainWindow(QMainWindow):
         start_dir = self.last_load_directory if Path(self.last_load_directory).is_dir() else str(Path.home())
         file_paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "Open Scan or Reduced Reflectivity File(s)",
+            "Open / Add Scan or Reduced Reflectivity File(s)",
             start_dir,
             self._OPEN_FILE_FILTER,
         )
         if file_paths:
             self.last_load_directory = str(Path(file_paths[0]).resolve().parent)
-            self.start_load_files([Path(p) for p in file_paths], clear_existing=True)
+            # Opening individual or multi-selected files appends by default without unloading existing scans.
+            self.start_load_files([Path(p) for p in file_paths], clear_existing=False)
 
     def _on_action_add(self) -> None:
-        warm_scipy_special_async()
-        start_dir = self.last_load_directory if Path(self.last_load_directory).is_dir() else str(Path.home())
-        file_paths, _ = QFileDialog.getOpenFileNames(
-            self,
-            "Add Scan or Reduced Reflectivity File(s) to Session",
-            start_dir,
-            self._OPEN_FILE_FILTER,
-        )
-        if file_paths:
-            self.last_load_directory = str(Path(file_paths[0]).resolve().parent)
-            self.start_load_files([Path(p) for p in file_paths], clear_existing=False)
+        """Backward-compatible alias: Open now appends selected files by default."""
+        self._on_action_open()
+
+    def unload_all_files(self) -> None:
+        """Unload every scan from the current session."""
+        self.cancel_loading()
+        self._clear_workspace()
+        self._update_file_combo()
+        self.setWindowTitle("pySAview")
+        self.status_bar.showMessage("Unloaded all scans.")
 
     def _on_action_open_example(self) -> None:
         # Locate example_data/005572.nxs and 005594.nxs

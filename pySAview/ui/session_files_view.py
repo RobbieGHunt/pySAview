@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QFrame,
     QGroupBox,
@@ -95,21 +96,16 @@ class SessionFilesView(QWidget):
 
         exp_layout.addLayout(header_row)
 
-        # 2. File actions row: Open, Add, Close
+        # 2. File actions row: Open File(s)… (appends by default) and Unload
         act_row = FlowLayout(margin=0, h_spacing=4, v_spacing=4)
 
-        self.btn_open = QPushButton("Open")
-        self.btn_open.setToolTip("Open new scan file(s) (Ctrl+O)")
+        self.btn_open = QPushButton("Open File(s)…")
+        self.btn_open.setToolTip("Open and add scan file(s) to the current session (Ctrl+O)")
         self.btn_open.clicked.connect(self.open_requested.emit)
         act_row.addWidget(self.btn_open)
 
-        self.btn_add = QPushButton("Add")
-        self.btn_add.setToolTip("Add scan file(s) to current session (Ctrl+Shift+O)")
-        self.btn_add.clicked.connect(self.add_requested.emit)
-        act_row.addWidget(self.btn_add)
-
-        self.btn_close = QPushButton("Close")
-        self.btn_close.setToolTip("Close currently active file (Ctrl+W)")
+        self.btn_close = QPushButton("Unload")
+        self.btn_close.setToolTip("Unload currently active scan from session (Ctrl+W or Delete)")
         self.btn_close.clicked.connect(self.close_requested.emit)
         act_row.addWidget(self.btn_close)
 
@@ -137,6 +133,13 @@ class SessionFilesView(QWidget):
         self.lbl_import_folder.setToolTip("No import folder set. Click 'Set Folder…' to import and track a directory.")
         self.lbl_import_folder.setStyleSheet("color: #64748b; font-size: 11px;")
         folder_hdr.addWidget(self.lbl_import_folder, 1)
+
+        self.btn_clear_import_folder = QPushButton()
+        self.btn_clear_import_folder.setFixedSize(22, 20)
+        self.btn_clear_import_folder.setToolTip("Clear import folder link (keeps currently loaded scans)")
+        self.btn_clear_import_folder.setEnabled(False)
+        self.btn_clear_import_folder.clicked.connect(self.clear_import_folder_requested.emit)
+        folder_hdr.addWidget(self.btn_clear_import_folder, 0)
         folder_layout.addLayout(folder_hdr)
 
         folder_btn_row = FlowLayout(margin=0, h_spacing=4, v_spacing=4)
@@ -156,13 +159,6 @@ class SessionFilesView(QWidget):
         self.btn_refresh_import_folder.clicked.connect(self.refresh_import_folder_requested.emit)
         folder_btn_row.addWidget(self.btn_refresh_import_folder)
 
-        self.btn_clear_import_folder = QPushButton()
-        self.btn_clear_import_folder.setFixedSize(26, 24)
-        self.btn_clear_import_folder.setToolTip("Clear import folder link (keeps currently loaded scans)")
-        self.btn_clear_import_folder.setEnabled(False)
-        self.btn_clear_import_folder.clicked.connect(self.clear_import_folder_requested.emit)
-        folder_btn_row.addWidget(self.btn_clear_import_folder)
-
         folder_layout.addLayout(folder_btn_row)
         exp_layout.addWidget(self.import_folder_frame)
 
@@ -172,6 +168,9 @@ class SessionFilesView(QWidget):
         self.list_files.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
         self.list_files.currentItemChanged.connect(self._on_current_item_changed)
         self.list_files.itemChanged.connect(self._on_item_check_changed)
+        self._shortcut_unload = QShortcut(QKeySequence.StandardKey.Delete, self.list_files)
+        self._shortcut_unload.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._shortcut_unload.activated.connect(self.close_requested.emit)
         exp_layout.addWidget(self.list_files, 1)
 
         # 4. Chart Overlay Selection Controls
@@ -554,8 +553,7 @@ class SessionFilesView(QWidget):
     def set_theme(self, is_dark: bool) -> None:
         """Update vector icons and theme colors."""
         self.is_dark_mode = is_dark
-        self.btn_open.setIcon(icons.get_icon("folder_open", is_dark=is_dark))
-        self.btn_add.setIcon(icons.get_icon("file_plus", is_dark=is_dark))
+        self.btn_open.setIcon(icons.get_icon("file_plus", is_dark=is_dark))
         self.btn_close.setIcon(icons.get_icon("x_circle", is_dark=is_dark))
         self.btn_set_import_folder.setIcon(icons.get_icon("folder", is_dark=is_dark))
         self.btn_refresh_import_folder.setIcon(icons.get_icon("refresh_cw", is_dark=is_dark))

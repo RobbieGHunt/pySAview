@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QByteArray, QSize
+from PyQt6.QtCore import QByteArray, QRectF, QSize
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
 
@@ -53,6 +53,21 @@ LUCIDE_PATHS: dict[str, str] = {
 }
 
 _ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
+_ICON_LOGICAL_SIZES: tuple[int, ...] = (16, 18, 20, 24, 32)
+_ICON_DPRS: tuple[int, ...] = (1, 2)
+
+
+def _render_svg_pixmap(renderer: QSvgRenderer, logical_size: int, dpr: int = 1) -> QPixmap:
+    px = max(1, int(logical_size * dpr))
+    pixmap = QPixmap(px, px)
+    pixmap.fill(QColor(0, 0, 0, 0))
+    pixmap.setDevicePixelRatio(float(dpr))
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    renderer.render(painter, QRectF(0.0, 0.0, float(logical_size), float(logical_size)))
+    painter.end()
+    return pixmap
 
 
 def get_text_icon(text: str, is_dark: bool = False, size: int = 40) -> QIcon:
@@ -65,28 +80,32 @@ def get_text_icon(text: str, is_dark: bool = False, size: int = 40) -> QIcon:
     cache_key = ("text:" + text, color, size)
     if cache_key in _ICON_CACHE:
         return _ICON_CACHE[cache_key]
-    from PyQt6.QtCore import Qt
+    from PyQt6.QtCore import QRect, Qt
     from PyQt6.QtGui import QFont
 
-    pixmap = QPixmap(size, size)
-    pixmap.fill(QColor(0, 0, 0, 0))
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-    font = QFont()
-    font.setPixelSize(int(size * 0.8))
-    font.setBold(True)
-    painter.setFont(font)
-    painter.setPen(QColor(color))
-    painter.drawText(pixmap.rect(), int(Qt.AlignmentFlag.AlignCenter), text)
-    painter.end()
-    icon = QIcon(pixmap)
+    icon = QIcon()
+    for dpr in _ICON_DPRS:
+        px = max(1, int(size * dpr))
+        pixmap = QPixmap(px, px)
+        pixmap.fill(QColor(0, 0, 0, 0))
+        pixmap.setDevicePixelRatio(float(dpr))
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        font = QFont()
+        font.setPixelSize(int(size * 0.8))
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor(color))
+        painter.drawText(QRect(0, 0, size, size), int(Qt.AlignmentFlag.AlignCenter), text)
+        painter.end()
+        icon.addPixmap(pixmap)
     _ICON_CACHE[cache_key] = icon
     return icon
 
 
 def get_icon(name: str, color: str | None = None, is_dark: bool = False, size: int = 20) -> QIcon:
-    """Render a clean Lucide vector icon to a QIcon."""
+    """Render a crisp multi-resolution HiDPI Lucide vector icon to a QIcon."""
     if color is None:
         color = "#38bdf8" if is_dark else "#0284c7"
 
@@ -96,19 +115,17 @@ def get_icon(name: str, color: str | None = None, is_dark: bool = False, size: i
 
     path_data = LUCIDE_PATHS.get(name, LUCIDE_PATHS["folder"])
     svg_xml = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
         f'viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" '
         f'stroke-linecap="round" stroke-linejoin="round">{path_data}</svg>'
     )
 
     renderer = QSvgRenderer(QByteArray(svg_xml.encode("utf-8")))
-    pixmap = QPixmap(size, size)
-    pixmap.fill(QColor(0, 0, 0, 0))
+    icon = QIcon()
+    sizes = tuple(sorted(set(_ICON_LOGICAL_SIZES) | {int(size)}))
+    for logical in sizes:
+        for dpr in _ICON_DPRS:
+            icon.addPixmap(_render_svg_pixmap(renderer, logical, dpr=dpr))
 
-    painter = QPainter(pixmap)
-    renderer.render(painter)
-    painter.end()
-
-    icon = QIcon(pixmap)
     _ICON_CACHE[cache_key] = icon
     return icon

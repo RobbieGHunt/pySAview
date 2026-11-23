@@ -391,3 +391,110 @@ def test_window_title_transmitted_beam_label_and_pysared_smooth_switch(qtbot):
             assert win.loaded_scans[str(EXAMPLE_5572)].angle_calibration.mode == "direct_beam"
     finally:
         win.view_offspec.shutdown()
+
+
+# ----------------------------------------------------------------- 9. HiDPI icons, toolbar cleanup, append-by-default Open, Reduction tab order
+def test_hidpi_vector_icons_provide_crisp_2x_pixmaps(qapp):
+    from PyQt6.QtCore import QSize
+    from pySAview.ui import icons
+
+    for name in ("sparkles", "rotate_cw", "folder", "refresh_cw", "file_plus"):
+        icon = icons.get_icon(name)
+        assert not icon.isNull()
+        pm_1x = icon.pixmap(QSize(18, 18), 1.0)
+        pm_2x = icon.pixmap(QSize(24, 24), 2.0)
+        assert pm_1x.width() == 18 and pm_1x.height() == 18
+        assert pm_2x.width() == 48 and pm_2x.height() == 48
+        assert pm_2x.devicePixelRatio() == pytest.approx(2.0)
+        img = pm_2x.toImage()
+        # Non-empty pixels exist near both halves (verifies full logical bounds, not 2x clipped)
+        has_lower_right = any(
+            img.pixelColor(x, y).alpha() > 20
+            for y in range(28, 46)
+            for x in range(28, 46)
+        )
+        assert has_lower_right
+
+
+def test_toolbar_deduplication_and_open_appends_by_default(qtbot, monkeypatch):
+    from PyQt6.QtWidgets import QFileDialog, QHBoxLayout
+
+    example_5594 = EXAMPLE_5572.parent / "005594.nxs"
+    win = MainWindow()
+    qtbot.addWidget(win)
+    try:
+        # Top toolbar contains no duplicate sidebar/file/folder actions, while keeping Example Scans, Reload & Dark Mode
+        tb_actions = set(win.main_toolbar.actions())
+        assert win.act_reload in tb_actions
+        assert win.act_open_example in tb_actions
+        assert win.act_dark_mode in tb_actions
+        for removed in (
+            win.act_toggle_sidebar,
+            win.act_open,
+            win.act_set_import_dir,
+            win.act_refresh_import_dir,
+            win.act_close_file,
+        ):
+            assert removed not in tb_actions
+
+        # Sidebar has unified Open File(s)… and Unload (no duplicate btn_add)
+        sfv = win.session_files_view
+        assert sfv.btn_open.text() == "Open File(s)…"
+        assert sfv.btn_close.text() == "Unload"
+        assert not hasattr(sfv, "btn_add")
+
+        # Import Folder clear button sits in the header QHBoxLayout beside lbl_import_folder
+        hdr_layout = sfv.import_folder_frame.layout().itemAt(0).layout()
+        assert isinstance(hdr_layout, QHBoxLayout)
+        hdr_widgets = [hdr_layout.itemAt(i).widget() for i in range(hdr_layout.count())]
+        assert sfv.lbl_import_folder in hdr_widgets
+        assert sfv.btn_clear_import_folder in hdr_widgets
+
+        # Open appends by default without unloading existing files
+        assert win.load_file(EXAMPLE_5572)
+        assert len(win.loaded_scans) == 1
+        monkeypatch.setattr(
+            QFileDialog,
+            "getOpenFileNames",
+            lambda *_a, **_kw: ([str(example_5594)], ""),
+        )
+        win._on_action_open()
+        qtbot.waitUntil(lambda: not win._load_jobs, timeout=30000)
+        assert str(EXAMPLE_5572.resolve()) in win.loaded_scans
+        assert str(example_5594.resolve()) in win.loaded_scans
+        assert len(win.loaded_scans) == 2
+
+        # Unload removes only the active scan; Unload All clears remaining scans
+        win.close_active_file()
+        assert len(win.loaded_scans) == 1
+        win.unload_all_files()
+        assert len(win.loaded_scans) == 0
+    finally:
+        win.close()
+
+
+def test_reduction_tab_section_order(qtbot):
+    from PyQt6.QtWidgets import QGroupBox
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    try:
+        red_tab = win.view_charts.control_tabs.widget(1)
+        red_layout = red_tab.layout()
+        titles = [
+            red_layout.itemAt(i).widget().title()
+            for i in range(red_layout.count())
+            if isinstance(red_layout.itemAt(i).widget(), QGroupBox)
+        ]
+        assert titles == [
+            "Active Scan (per-scan reduction)",
+            "Overillumination (Footprint)",
+            "Skip Points & Trimming",
+            "Scale Factor",
+            "Angle Offset & Resolution",
+            "pySAred .dat Export",
+            "Background Subtraction (2nd ROI)",
+            "Sample Curvature (in ROI)",
+        ]
+    finally:
+        win.close()
