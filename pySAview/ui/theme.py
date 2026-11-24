@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtGui import QColor
+from PyQt6.QtGui import QColor, QFont
 
 from pySAview.core.paths import resources_dir
 
@@ -863,6 +863,30 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
 """
 
 
+DEFAULT_UI_FONT_SIZE: int = 13
+MIN_UI_FONT_SIZE: int = 9
+MAX_UI_FONT_SIZE: int = 24
+DEFAULT_PLOT_FONT_SIZE: int = 11
+
+
+def build_theme(is_dark: bool, font_size_px: int = DEFAULT_UI_FONT_SIZE) -> str:
+    """Return the Light or Dark Qt stylesheet scaled around ``font_size_px``."""
+    base = max(MIN_UI_FONT_SIZE, min(MAX_UI_FONT_SIZE, int(round(font_size_px))))
+    qss = DARK_THEME if is_dark else LIGHT_THEME
+    if base == DEFAULT_UI_FONT_SIZE:
+        return qss
+    small = max(8, base - 2)
+    status = max(9, base - 1)
+    row_h = max(22, int(round(base * 2.15)))
+    combo_min_h = max(16, int(round(base * 1.54)))
+    qss = qss.replace("font-size: 13px;", f"font-size: {base}px;")
+    qss = qss.replace("font-size: 11px;", f"font-size: {small}px;")
+    qss = qss.replace("font-size: 12px;", f"font-size: {status}px;")
+    qss = qss.replace("height: 28px;", f"height: {row_h}px;")
+    qss = qss.replace("min-height: 20px;", f"min-height: {combo_min_h}px;")
+    return qss
+
+
 def get_safe_colormap(name: str) -> pg.ColorMap:
     """Return a valid pyqtgraph ColorMap, supporting 'turbo', 'viridis', 'inferno', 'plasma', and custom 'gray'.
 
@@ -880,7 +904,30 @@ def get_safe_colormap(name: str) -> pg.ColorMap:
         return pg.colormap.get("turbo")
 
 
-def apply_plot_theme(plot_widget: pg.PlotWidget, is_dark: bool) -> None:
+def apply_plot_font_size(plot_widget: pg.PlotWidget, is_dark: bool, font_size_pt: float) -> None:
+    """Apply consistent tick and axis-label font size to a pyqtgraph PlotWidget."""
+    size = max(6.0, min(32.0, float(font_size_pt)))
+    text_color = "#f1f5f9" if is_dark else "#0f172a"
+    font = QFont()
+    font.setPointSizeF(size)
+    plot_item = plot_widget.getPlotItem()
+    for ax_name in ("left", "bottom", "right", "top"):
+        ax = plot_item.getAxis(ax_name)
+        if ax is None:
+            continue
+        ax.setTickFont(font)
+        if hasattr(ax, "labelText") and ax.labelText:
+            units = getattr(ax, "labelUnits", None) or ""
+            ax.setLabel(ax.labelText, units=units, color=text_color, **{"font-size": f"{size:g}pt"})
+        ax.picture = None
+        ax.update()
+
+
+def apply_plot_theme(
+    plot_widget: pg.PlotWidget,
+    is_dark: bool,
+    font_size_pt: float | None = None,
+) -> None:
     """Style pyqtgraph PlotWidget canvas, axes, grid, and legend for light or dark mode.
 
     Includes a closed border box on top and right side for consistency without tick labels,
@@ -904,16 +951,26 @@ def apply_plot_theme(plot_widget: pg.PlotWidget, is_dark: bool) -> None:
     if right_ax is not None:
         right_ax.setStyle(showValues=False)
 
+    tick_font: QFont | None = None
+    label_style: dict[str, str] = {}
+    if font_size_pt is not None and np.isfinite(font_size_pt) and float(font_size_pt) > 0:
+        size = max(6.0, min(32.0, float(font_size_pt)))
+        tick_font = QFont()
+        tick_font.setPointSizeF(size)
+        label_style = {"font-size": f"{size:g}pt"}
+
     for ax_name in ("left", "bottom", "right", "top"):
         ax = plot_item.getAxis(ax_name)
         if ax is not None:
             ax.setPen(pg.mkPen(axis_color, width=1))
             ax.setTextPen(pg.mkPen(axis_color))
+            if tick_font is not None:
+                ax.setTickFont(tick_font)
             # Never prepend milli or SI prefixes to Q or other custom units
             ax.enableAutoSIPrefix(False)
             if hasattr(ax, "labelText") and ax.labelText:
                 units = getattr(ax, "labelUnits", None) or ""
-                ax.setLabel(ax.labelText, units=units, color=text_color)
+                ax.setLabel(ax.labelText, units=units, color=text_color, **label_style)
             # Disabling prefixes does not clear a previously computed scale
             # in every pyqtgraph version, especially after a theme/log change.
             if hasattr(ax, "setSIPrefixEnableRanges"):

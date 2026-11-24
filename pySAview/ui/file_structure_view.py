@@ -34,7 +34,7 @@ from pySAview.core.models import DatasetPreview, NodeInfo
 from pySAview.core.nexus_reader import NexusReader
 from pySAview.ui import icons
 from pySAview.ui.plot_tools import install_context_export
-from pySAview.ui.theme import apply_plot_theme, get_safe_colormap
+from pySAview.ui.theme import apply_plot_font_size, apply_plot_theme, get_safe_colormap
 
 
 class FileStructureView(QWidget):
@@ -435,10 +435,15 @@ class FileStructureView(QWidget):
             self.tree_minimized_container.setStyleSheet("background-color: #0f172a; border-right: 1px solid #334155;")
         else:
             self.tree_minimized_container.setStyleSheet("background-color: #f1f5f9; border-right: 1px solid #cbd5e1;")
-        apply_plot_theme(self.plot_widget, is_dark)
+        apply_plot_theme(self.plot_widget, is_dark, font_size_pt=getattr(self, "_plot_font_size", None))
         self._update_tree_icons()
         if self._current_node is not None:
             self._display_node(self._current_node)
+
+    def set_plot_font_size(self, size_pt: float) -> None:
+        """Apply consistent axis & tick font size to the preview plot."""
+        self._plot_font_size = float(size_pt)
+        apply_plot_font_size(self.plot_widget, self.is_dark_mode, self._plot_font_size)
 
     def close(self) -> None:
         """Detach (and close if owned) the underlying HDF5 file handle."""

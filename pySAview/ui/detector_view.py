@@ -50,7 +50,7 @@ from pySAview.ui.flow_layout import (
     make_flow_group,
 )
 from pySAview.ui.plot_tools import export_plot_image, install_context_export, tool_button
-from pySAview.ui.theme import apply_plot_theme, get_safe_colormap
+from pySAview.ui.theme import apply_plot_font_size, apply_plot_theme, get_safe_colormap
 from pySAview.ui.wheel_guard import install_wheel_focus_guard
 
 
@@ -761,10 +761,17 @@ class DetectorView(QWidget):
         self.btn_img_reset.setIcon(icons.get_icon("maximize", is_dark=is_dark))
         self.btn_img_export.setIcon(icons.get_icon("download", is_dark=is_dark))
 
-        apply_plot_theme(self.plot_2d, is_dark)
-        apply_plot_theme(self.plot_x_cut, is_dark)
-        apply_plot_theme(self.plot_y_cut, is_dark)
+        font_pt = getattr(self, "_plot_font_size", None)
+        apply_plot_theme(self.plot_2d, is_dark, font_size_pt=font_pt)
+        apply_plot_theme(self.plot_x_cut, is_dark, font_size_pt=font_pt)
+        apply_plot_theme(self.plot_y_cut, is_dark, font_size_pt=font_pt)
         self._refresh_current_frame()
+
+    def set_plot_font_size(self, size_pt: float) -> None:
+        """Apply consistent axis & tick font size to detector plots."""
+        self._plot_font_size = float(size_pt)
+        for p in (self.plot_2d, self.plot_x_cut, self.plot_y_cut):
+            apply_plot_font_size(p, self.is_dark_mode, self._plot_font_size)
 
     def _set_img_mouse_mode_pan(self) -> None:
         self.btn_img_pan.setChecked(True)

@@ -79,8 +79,11 @@ blanking) are never applied to exported values. Right-click any plot and choose
 measurement file.
 
 ROI definitions can be saved and loaded as JSON files. File loading supports
-progress and cancellation. The last load folder and display preferences are
-remembered between launches.
+progress and cancellation. Persistent user preferences (**File ▸ Preferences…**, `Ctrl+,`)
+let you configure theme, live UI font size, HiDPI UI scaling, default plot font size,
+window size memory, automatic import-folder refresh, export defaults (light-background
+figures, PNG scale, default `.dat` angle unit, resolution column, and export folder),
+and one-click **Reset to Defaults**.
 
 See [Normalization and uncertainty](docs/normalization.md) and
 [Data reduction (pySAred 1.5.3)](docs/reduction.md) for calculation methods,

@@ -317,6 +317,28 @@ class SessionFilesView(QWidget):
             self.btn_refresh_import_folder.setEnabled(False)
             self.btn_clear_import_folder.setEnabled(False)
         self._apply_import_folder_label_style()
+        self._refresh_auto_status_label()
+
+    def set_auto_refresh_status(self, enabled: bool, interval_s: int) -> None:
+        """Show a subtle indicator when import folder auto-refresh is enabled."""
+        self._auto_refresh_enabled = bool(enabled)
+        self._auto_refresh_interval_s = max(5, int(interval_s))
+        self._refresh_auto_status_label()
+
+    def _refresh_auto_status_label(self) -> None:
+        enabled = getattr(self, "_auto_refresh_enabled", False)
+        interval_s = getattr(self, "_auto_refresh_interval_s", 30)
+        if enabled and self._import_folder is not None:
+            label_int = f"{interval_s // 60}m" if interval_s >= 60 and interval_s % 60 == 0 else f"{interval_s}s"
+            self.lbl_import_folder_title.setText(f"Import Folder (Auto {label_int}):")
+            self.btn_refresh_import_folder.setToolTip(
+                f"Auto-refresh active every {label_int}. Click to refresh immediately (Shift+F5)"
+            )
+        else:
+            self.lbl_import_folder_title.setText("Import Folder:")
+            self.btn_refresh_import_folder.setToolTip(
+                "Refresh the import folder: load new files, re-import changed/resized files, and remove deleted ones (Shift+F5)"
+            )
 
     def _apply_import_folder_label_style(self) -> None:
         if self._import_folder is not None:

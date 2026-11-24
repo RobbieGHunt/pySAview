@@ -46,14 +46,24 @@ from pySAview.core.pysared_reader import (
 )
 from pySAview.ui.file_loading import FileLoadThread, warm_scipy_special_async
 from pySAview.ui import icons
-from pySAview.ui.preferences import restore_preferences, save_preferences
+from pySAview.ui.plot_tools import ExportPreferences, set_export_preferences
+from pySAview.ui.preferences import (
+    DEFAULT_AUTO_REFRESH_INTERVAL_S,
+    capture_control_values,
+    restore_preferences,
+    save_preferences,
+)
 from pySAview.ui.detector_view import DetectorView
 from pySAview.ui.file_structure_view import FileStructureView
 from pySAview.ui.metadata_view import MetadataView
 from pySAview.ui.off_specular_view import OffSpecularView
 from pySAview.ui.scan_plot_view import ScanPlotView
 from pySAview.ui.session_files_view import SessionFilesView
-from pySAview.ui.theme import DARK_THEME, LIGHT_THEME
+from pySAview.ui.theme import (
+    DEFAULT_PLOT_FONT_SIZE,
+    DEFAULT_UI_FONT_SIZE,
+    build_theme,
+)
 from pySAview.ui.wheel_guard import install_wheel_focus_guard
 
 
@@ -77,11 +87,22 @@ class MainWindow(QMainWindow):
         self.import_directory: Path | None = None
         self._file_snapshots: dict[str, FileSnapshot] = {}
         self.is_dark_mode: bool = False
+        self.ui_font_size: int = DEFAULT_UI_FONT_SIZE
+        self.ui_scale_factor: str = "auto"
+        self.plot_font_size: int = DEFAULT_PLOT_FONT_SIZE
+        self.remember_window_size: bool = True
+        self.auto_refresh_enabled: bool = False
+        self.auto_refresh_interval_s: int = DEFAULT_AUTO_REFRESH_INTERVAL_S
+        self.export_prefs: ExportPreferences = ExportPreferences()
+
+        self._auto_refresh_timer = QTimer(self)
+        self._auto_refresh_timer.timeout.connect(self._on_auto_refresh_tick)
 
         self.settings = settings if settings is not None else QSettings("ILL SuperADAM", "pySAview")
         self.last_load_directory = str(Path.home())
         self._init_ui()
         install_wheel_focus_guard(self)
+        self._default_control_values = capture_control_values(self)
         self._apply_app_theme()
         restore_preferences(self)
 
@@ -150,6 +171,8 @@ class MainWindow(QMainWindow):
         self.view_charts.background_toggled.connect(self._on_charts_background_toggled)
         self.view_charts.jump_to_detector_requested.connect(lambda: self.tabs.setCurrentWidget(self.view_detector))
         self.view_charts.jump_to_offspec_requested.connect(lambda: self.tabs.setCurrentWidget(self.view_offspec))
+        self.view_charts.spin_axis_font_size.valueChanged.connect(self._on_chart_axis_font_changed)
+        self.view_charts.combo_dat_angle.currentIndexChanged.connect(self._on_chart_dat_angle_changed)
 
         # Menu Bar & Actions
         self._create_actions_and_menus()
@@ -236,6 +259,14 @@ class MainWindow(QMainWindow):
 
         menu_file.addSeparator()
         self._create_export_menu(menu_file)
+        menu_file.addSeparator()
+
+        self.act_preferences = QAction("&Preferences…", self)
+        self.act_preferences.setShortcut(QKeySequence("Ctrl+,"))
+        self.act_preferences.setToolTip("Configure theme, font sizes, UI scaling, auto-refresh, and export defaults (Ctrl+,)")
+        self.act_preferences.triggered.connect(lambda _checked=False: self.open_preferences_dialog())
+        menu_file.addAction(self.act_preferences)
+
         menu_file.addSeparator()
 
         self.act_exit = QAction("E&xit", self)
@@ -387,7 +418,7 @@ class MainWindow(QMainWindow):
     def _apply_app_theme(self) -> None:
         app = QApplication.instance()
         if app is not None:
-            theme_qss = DARK_THEME if self.is_dark_mode else LIGHT_THEME
+            theme_qss = build_theme(self.is_dark_mode, self.ui_font_size)
             if app.styleSheet() != theme_qss:
                 app.setStyleSheet(theme_qss)
 
@@ -410,6 +441,7 @@ class MainWindow(QMainWindow):
         self.act_close_file.setIcon(icons.get_icon("x_circle", is_dark=is_d))
         self.act_unload_all.setIcon(icons.get_icon("x_circle", is_dark=is_d))
         self.act_reload.setIcon(icons.get_icon("rotate_cw", is_dark=is_d))
+        self.act_preferences.setIcon(icons.get_icon("sliders", is_dark=is_d))
         self.menu_export.setIcon(icons.get_icon("download", is_dark=is_d))
         dark_icon_name = "sun" if is_d else "moon"
         self.act_dark_mode.setIcon(icons.get_icon(dark_icon_name, is_dark=is_d))
@@ -419,6 +451,77 @@ class MainWindow(QMainWindow):
         self.view_charts.set_theme(is_d)
         self.view_detector.set_theme(is_d)
         self.view_offspec.set_theme(is_d)
+
+    def _on_chart_axis_font_changed(self, value: float) -> None:
+        self.plot_font_size = max(6, min(32, int(round(value))))
+        self._apply_plot_font_size(update_chart_spin=False)
+
+    def _on_chart_dat_angle_changed(self, _index: int) -> None:
+        unit = self.view_charts.combo_dat_angle.currentData()
+        if unit in ("Qz", "Degrees", "Radians"):
+            self.export_prefs.dat_angle_unit = str(unit)
+            set_export_preferences(self.export_prefs)
+
+    def _apply_plot_font_size(self, *, update_chart_spin: bool = True) -> None:
+        size = max(6, min(32, int(round(self.plot_font_size))))
+        self.plot_font_size = size
+        if update_chart_spin and int(round(self.view_charts.spin_axis_font_size.value())) != size:
+            self.view_charts.spin_axis_font_size.blockSignals(True)
+            self.view_charts.spin_axis_font_size.setValue(size)
+            self.view_charts.spin_axis_font_size.blockSignals(False)
+            self.view_charts._apply_chart_display()
+        self.view_detector.set_plot_font_size(size)
+        self.view_offspec.set_plot_font_size(size)
+        self.view_hierarchy.set_plot_font_size(size)
+
+    def _update_auto_refresh_timer(self) -> None:
+        interval_s = max(5, int(self.auto_refresh_interval_s))
+        self.auto_refresh_interval_s = interval_s
+        should_run = bool(
+            self.auto_refresh_enabled
+            and self.import_directory is not None
+            and not self._closing
+        )
+        if should_run:
+            self._auto_refresh_timer.start(interval_s * 1000)
+        else:
+            self._auto_refresh_timer.stop()
+        self.session_files_view.set_auto_refresh_status(self.auto_refresh_enabled, interval_s)
+
+    def _on_auto_refresh_tick(self) -> None:
+        if self._closing or self.import_directory is None or self._load_jobs:
+            return
+        if not self.import_directory.is_dir():
+            return
+        self.refresh_import_directory(quiet_if_unchanged=True)
+
+    def _apply_user_preferences(self, *, save: bool = True) -> None:
+        """Apply theme, UI font size, plot font size, export defaults, and auto-refresh timer."""
+        self._apply_app_theme()
+        self._apply_plot_font_size(update_chart_spin=True)
+
+        # Sync export defaults globally and with Scan Charts export controls
+        set_export_preferences(self.export_prefs)
+        idx = self.view_charts.combo_dat_angle.findData(self.export_prefs.dat_angle_unit)
+        if idx >= 0 and self.view_charts.combo_dat_angle.currentIndex() != idx:
+            self.view_charts.combo_dat_angle.blockSignals(True)
+            self.view_charts.combo_dat_angle.setCurrentIndex(idx)
+            self.view_charts.combo_dat_angle.blockSignals(False)
+        if not self.loaded_scans:
+            self.view_charts.chk_include_resolution.blockSignals(True)
+            self.view_charts.chk_include_resolution.setChecked(bool(self.export_prefs.include_resolution))
+            self.view_charts.chk_include_resolution.blockSignals(False)
+
+        self._update_auto_refresh_timer()
+        if save:
+            save_preferences(self)
+
+    def open_preferences_dialog(self) -> None:
+        """Show the modal File ▸ Preferences… dialog."""
+        from pySAview.ui.preferences_dialog import PreferencesDialog
+
+        dlg = PreferencesDialog(self, self)
+        dlg.exec()
 
     def _toggle_dark_mode(self, checked: bool) -> None:
         self.is_dark_mode = checked
@@ -513,6 +616,7 @@ class MainWindow(QMainWindow):
         self.act_refresh_import_dir.setEnabled(has_dir)
         self.act_clear_import_dir.setEnabled(has_dir)
         self.session_files_view.set_import_folder(self.import_directory)
+        self._update_auto_refresh_timer()
 
     def _on_action_set_import_folder(self) -> None:
         warm_scipy_special_async()
@@ -592,17 +696,20 @@ class MainWindow(QMainWindow):
         *,
         sync: bool = False,
         initial_import: bool = False,
+        quiet_if_unchanged: bool = False,
     ) -> FolderRefreshPlan | None:
         """Check the import directory for new, resized/modified, or removed files and update."""
         if self.import_directory is None:
-            self.status_bar.showMessage("No import folder is set. Choose 'Set Folder…' first.")
+            if not quiet_if_unchanged:
+                self.status_bar.showMessage("No import folder is set. Choose 'Set Folder…' first.")
             return None
         if not self.import_directory.is_dir():
-            QMessageBox.warning(
-                self,
-                "Import Folder Unavailable",
-                f"The import directory is no longer accessible:\n{self.import_directory}",
-            )
+            if not quiet_if_unchanged:
+                QMessageBox.warning(
+                    self,
+                    "Import Folder Unavailable",
+                    f"The import directory is no longer accessible:\n{self.import_directory}",
+                )
             return None
 
         self.cancel_loading()
@@ -610,15 +717,16 @@ class MainWindow(QMainWindow):
         folder_label = self.import_directory.name or str(self.import_directory)
 
         if not plan.has_changes:
-            if initial_import and plan.unchanged_count == 0:
-                self.status_bar.showMessage(
-                    f"Import folder set: {folder_label} (0 supported scan files found — click Refresh when files arrive)."
-                )
-            else:
-                n = plan.unchanged_count
-                self.status_bar.showMessage(
-                    f"Import folder up to date: {folder_label} ({n} scan{'s' if n != 1 else ''} unchanged)."
-                )
+            if not quiet_if_unchanged:
+                if initial_import and plan.unchanged_count == 0:
+                    self.status_bar.showMessage(
+                        f"Import folder set: {folder_label} (0 supported scan files found — click Refresh when files arrive)."
+                    )
+                else:
+                    n = plan.unchanged_count
+                    self.status_bar.showMessage(
+                        f"Import folder up to date: {folder_label} ({n} scan{'s' if n != 1 else ''} unchanged)."
+                    )
             return plan
 
         if plan.removed_scan_keys:
@@ -914,6 +1022,8 @@ class MainWindow(QMainWindow):
             key = scan.file_path
             if old_scan is not None:
                 self._preserve_scan_state_on_reload(old_scan, scan, reader)
+            else:
+                scan.reduction_params.include_resolution = bool(self.export_prefs.include_resolution)
             if old_key is not None and old_key != key:
                 self._release_reader_for_reload(old_key)
                 self.loaded_scans.pop(old_key, None)
@@ -1542,6 +1652,7 @@ class MainWindow(QMainWindow):
             self.start_load_files(valid_paths, clear_existing=False)
 
     def closeEvent(self, event) -> None:
+        self._auto_refresh_timer.stop()
         if self._load_jobs:
             self._closing = True
             for job in self._load_jobs.values():

@@ -35,6 +35,11 @@ def exception_hook(exc_type, exc_value, exc_traceback) -> None:
 
 def create_app():
     """Create and configure QApplication."""
+    from pySAview.ui.preferences import apply_saved_scale_factor_env
+
+    # Apply persisted UI scale factor before QApplication is constructed.
+    apply_saved_scale_factor_env()
+
     from PyQt6.QtWidgets import QApplication
 
     if sys.platform == "win32":

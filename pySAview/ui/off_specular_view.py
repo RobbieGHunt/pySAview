@@ -91,7 +91,7 @@ from pySAview.ui.flow_layout import (
 from pySAview.ui.plot_tools import (
     ScientificAxisItem, TABLE_FILTERS, ask_output_path, export_plot_image, install_context_export, tool_button,
 )
-from pySAview.ui.theme import apply_plot_theme, get_safe_colormap
+from pySAview.ui.theme import apply_plot_font_size, apply_plot_theme, get_safe_colormap
 from pySAview.ui.wheel_guard import install_wheel_focus_guard
 
 DEFAULT_ROI = (354.0, 382.0, 285.0, 743.0)
@@ -1649,8 +1649,9 @@ class OffSpecularView(QWidget):
         self.btn_fit.setIcon(icons.get_icon("maximize", is_dark=is_dark))
         self.btn_crosshair.setIcon(icons.get_icon("crosshair", is_dark=is_dark))
         self.btn_export_png.setIcon(icons.get_icon("download", is_dark=is_dark))
+        font_pt = getattr(self, "_plot_font_size", None)
         for p in (self.plot, self.plot_row, self.plot_col):
-            apply_plot_theme(p, is_dark)
+            apply_plot_theme(p, is_dark, font_size_pt=font_pt)
         # No grid over the heatmap: grid lines across the map cost ~30 ms per repaint
         # (laggy pan/zoom/crosshair) and hide the data. The cut plots keep theirs.
         self.plot.showGrid(x=False, y=False)
@@ -1658,6 +1659,12 @@ class OffSpecularView(QWidget):
         self._last_tick_key = None
         self._update_y_ticks()
         self._update_cuts()
+
+    def set_plot_font_size(self, size_pt: float) -> None:
+        """Apply consistent axis & tick font size to the 2D map and cut plots."""
+        self._plot_font_size = float(size_pt)
+        for p in (self.plot, self.plot_row, self.plot_col):
+            apply_plot_font_size(p, self.is_dark_mode, self._plot_font_size)
 
     def shutdown(self) -> None:
         """Cancel and wait for background integration (window closing)."""
