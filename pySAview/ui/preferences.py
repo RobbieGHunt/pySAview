@@ -11,6 +11,7 @@ from typing import Any
 from PyQt6.QtCore import QSettings, QSignalBlocker, Qt
 from PyQt6.QtWidgets import QAbstractButton, QApplication, QComboBox, QDoubleSpinBox, QSpinBox
 
+from pySAview.core.curve_colors import DEFAULT_SHADE_RANGE
 from pySAview.ui.plot_tools import ExportPreferences
 from pySAview.ui.theme import (
     DEFAULT_PLOT_FONT_SIZE,
@@ -86,6 +87,7 @@ def controls(window) -> dict[str, Any]:
             "combo_sigma",
             "combo_spin",
             "combo_style",
+            "combo_symbol_mode",
             "spin_wavelength",
             "spin_reference_rate",
             "chk_log_x",
@@ -101,7 +103,7 @@ def controls(window) -> dict[str, Any]:
         )
     }
     for spin, items in chart.spin_style_controls.items():
-        for name in ("colormap", "line_style", "line_width", "marker_size"):
+        for name in ("colormap", "symbol", "line_style", "line_width", "marker_size"):
             result[f"{spin}/{name}"] = items[name]
     for name in ("combo_cmap", "chk_log_img", "chk_show_roi"):
         result[f"detector/{name}"] = getattr(window.view_detector, name)
@@ -308,7 +310,7 @@ def reset_preferences(window) -> None:
     if isinstance(defaults, dict) and defaults:
         _apply_control_values(window, defaults)
 
-    window.view_charts._on_shade_range_changed(0.0, 1.0)
+    window.view_charts._on_shade_range_changed(*DEFAULT_SHADE_RANGE)
     window.ui_font_size = DEFAULT_UI_FONT_SIZE
     window.ui_scale_factor = "auto"
     window.plot_font_size = DEFAULT_PLOT_FONT_SIZE

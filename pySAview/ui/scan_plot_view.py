@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pyqtgraph as pg
 from pySAview.core.colormaps import colormaps
-from PyQt6.QtGui import QFont
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QFont, QKeySequence, QShortcut
+from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QAbstractSpinBox,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -23,9 +26,11 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -34,12 +39,20 @@ from PyQt6.QtWidgets import (
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from pySAview.ui.colormap_range import ColormapRange
-from pySAview.core.curve_colors import DATASET_SYMBOLS, spin_palette
+from pySAview.core.curve_colors import (
+    DATASET_SYMBOLS,
+    DEFAULT_SHADE_RANGE,
+    DEFAULT_SPIN_FAMILY_SYMBOLS,
+    SYMBOL_CHOICES,
+    resolve_curve_symbol,
+    spin_palette,
+)
 from pySAview.core.waterfall import waterfall_order, display_values
 from pySAview.core.export_tables import (
     reflectivity_table,
@@ -57,7 +70,7 @@ from pySAview.core.reduction.polarization import (
     select_reduced_channels,
     spin_style_family,
 )
-from pySAview.core.reduction.pysared import reduce_counts_pysared, trim_curve_mask
+from pySAview.core.reduction.pysared import ReductionParams, reduce_counts_pysared, trim_curve_mask
 from pySAview.core.reduction.roi_extraction import pixel_bounds
 from pySAview.core.scan_calculations import (
     PlottedCurve,
@@ -68,11 +81,16 @@ from pySAview.core.normalization import (
     is_count_channel, log_error_bounds,
 )
 from pySAview.ui import icons
-from pySAview.ui.flow_layout import FlowContainer, configure_compact_combo, fit_combo_popup
+from pySAview.ui.flow_layout import (
+    FlowContainer,
+    configure_compact_combo,
+    fit_combo_popup,
+    refresh_combo_popups,
+)
 from pySAview.ui.plot_tools import (
     ScientificAxisItem, TABLE_FILTERS, ask_output_path, export_plot_image, install_context_export, tool_button,
 )
-from pySAview.ui.theme import apply_plot_theme
+from pySAview.ui.theme import apply_plot_theme, semantic_colors, set_semantic_role
 from pySAview.ui.wheel_guard import install_wheel_focus_guard
 
 
@@ -99,6 +117,8 @@ class ScanPlotView(QWidget):
         self._has_explicit_overlay_keys: bool = False
         self._syncing_reduction_ui: bool = False
         self._last_synced_scan_path: str | None = None
+        self._plateau_info_role: str = "muted"
+        self._red_feedback_role: str = "muted"
 
         # Compatibility list widget and buttons kept for test backwards-compatibility
         self.list_datasets = QListWidget()
@@ -109,6 +129,13 @@ class ScanPlotView(QWidget):
         self.btn_select_none.clicked.connect(self._select_none_datasets)
 
         self._init_ui()
+
+    @staticmethod
+    def _form_row(form: QFormLayout, label_text: str, widget: QWidget) -> QLabel:
+        lbl = QLabel(label_text)
+        lbl.setBuddy(widget)
+        form.addRow(lbl, widget)
+        return lbl
 
     def _init_ui(self) -> None:
         self.setMinimumSize(0, 0)
@@ -143,9 +170,13 @@ class ScanPlotView(QWidget):
         axis_layout = QVBoxLayout(grp_axis)
         axis_layout.setSpacing(6)
 
-        axis_layout.addWidget(QLabel("X Axis:"))
+        lbl_x = QLabel("X Axis:")
         self.combo_x = configure_compact_combo(QComboBox(), min_chars=10)
+        self.combo_x.setAccessibleName("X axis variable")
+        self.combo_x.setToolTip("Select the horizontal axis variable (e.g. incident angle θ or momentum transfer Q).")
+        lbl_x.setBuddy(self.combo_x)
         self.combo_x.currentIndexChanged.connect(self._on_axis_or_setting_changed)
+        axis_layout.addWidget(lbl_x)
         axis_layout.addWidget(self.combo_x)
 
         # Wavelength configuration for Q
@@ -156,14 +187,23 @@ class ScanPlotView(QWidget):
         self.spin_wavelength.setValue(5.21)  # Default for SuperADAM monochromatic beam
         self.spin_wavelength.setSingleStep(0.01)
         self.spin_wavelength.setDecimals(3)
-        self.spin_wavelength.valueChanged.connect(self._on_axis_or_setting_changed)
+        self.spin_wavelength.setAccessibleName("Neutron wavelength in Angstroms")
+        self.spin_wavelength.setToolTip(
+            "Neutron wavelength λ (Å) used to convert θ to momentum transfer Qz and compute instrumental resolution."
+        )
+        self.lbl_wavelength.setBuddy(self.spin_wavelength)
+        self.spin_wavelength.valueChanged.connect(self._on_wavelength_changed)
         self.row_wavelength.addWidget(self.lbl_wavelength)
         self.row_wavelength.addWidget(self.spin_wavelength)
         axis_layout.addLayout(self.row_wavelength)
 
-        axis_layout.addWidget(QLabel("Y Axis:"))
+        lbl_y = QLabel("Y Axis:")
         self.combo_y = configure_compact_combo(QComboBox(), min_chars=10)
+        self.combo_y.setAccessibleName("Y axis variable")
+        self.combo_y.setToolTip("Select the vertical axis variable (e.g. ROI_Counts or Reflectivity).")
+        lbl_y.setBuddy(self.combo_y)
         self.combo_y.currentIndexChanged.connect(self._on_axis_or_setting_changed)
+        axis_layout.addWidget(lbl_y)
         axis_layout.addWidget(self.combo_y)
 
         processing_layout.addWidget(grp_axis)
@@ -173,8 +213,12 @@ class ScanPlotView(QWidget):
         proc_layout = QVBoxLayout(grp_processing)
         proc_layout.setSpacing(6)
 
-        proc_layout.addWidget(QLabel("Normalization:"))
+        lbl_norm = QLabel("Normalization:")
         self.combo_norm = configure_compact_combo(QComboBox(), min_chars=10)
+        self.combo_norm.setAccessibleName("Normalization mode")
+        self.combo_norm.setToolTip(
+            "Normalize counts as raw detector counts, ratio to Monitor1, counts per second, or monitor-normalized cps."
+        )
         self.combo_norm.addItem("Raw Counts (counts)", "raw")
         self.combo_norm.addItem("Counts / Monitor1 (unscaled ratio)", "monitor")
         self.combo_norm.addItem("Normalized to Time (cps)", "time")
@@ -184,7 +228,9 @@ class ScanPlotView(QWidget):
             "Counts / Monitor1 × a fixed reference monitor rate (monitor counts/s): counts per second "
             "at that monitor rate. Set the rate below.", Qt.ItemDataRole.ToolTipRole)
         fit_combo_popup(self.combo_norm)
+        lbl_norm.setBuddy(self.combo_norm)
         self.combo_norm.currentIndexChanged.connect(self._on_axis_or_setting_changed)
+        proc_layout.addWidget(lbl_norm)
         proc_layout.addWidget(self.combo_norm)
 
         self.lbl_reference_rate = QLabel("Reference monitor rate (monitor counts/s):")
@@ -193,38 +239,57 @@ class ScanPlotView(QWidget):
         self.spin_reference_rate.setRange(0.000001, 1e12)
         self.spin_reference_rate.setDecimals(6)
         self.spin_reference_rate.setValue(1.0)
+        self.spin_reference_rate.setAccessibleName("Reference monitor rate")
         self.spin_reference_rate.valueChanged.connect(self._on_axis_or_setting_changed)
         self.spin_reference_rate.setToolTip("Fixed exact display scale shared by every overlaid scan; not estimated from each scan.")
+        self.lbl_reference_rate.setBuddy(self.spin_reference_rate)
         proc_layout.addWidget(self.lbl_reference_rate)
         proc_layout.addWidget(self.spin_reference_rate)
         self.lbl_reference_rate.hide()
         self.spin_reference_rate.hide()
 
-        proc_layout.addWidget(QLabel("Counting uncertainty:"))
-        self.combo_uncertainty = configure_compact_combo(QComboBox(), min_chars=10)
-        self.combo_uncertainty.addItem("pySAred 1.5.3 (1σ propagated)", "pysared")
-        fit_combo_popup(self.combo_uncertainty)
-        self.combo_uncertainty.setToolTip(
-            "pySAred 1.5.3 convention: dI = 1 at I = 0, sqrt(I) for I > 0, sqrt(I + I_bkg) after BKG subtraction, "
-            "propagated through monitor/time, overillumination, and scale factor. Supplied variances use first-order propagation."
+        uncertainty_tip = (
+            "Fixed pySAred 1.5.3 convention: dI = 1 at I = 0, sqrt(I) for I > 0, sqrt(I + k²·I_bkg) after BKG "
+            "subtraction, propagated through monitor/time, overillumination, and scale factor. Supplied variances "
+            "use first-order propagation."
         )
+        lbl_unc_hdr = QLabel("Counting uncertainty:")
+        self.lbl_uncertainty_info = QLabel("pySAred 1.5.3 (1σ propagated)")
+        self.lbl_uncertainty_info.setWordWrap(True)
+        self.lbl_uncertainty_info.setMinimumWidth(0)
+        self.lbl_uncertainty_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_uncertainty_info.setToolTip(uncertainty_tip)
+        self.lbl_uncertainty_info.setAccessibleName("Counting uncertainty method: pySAred 1.5.3 1-sigma propagated")
+        set_semantic_role(self.lbl_uncertainty_info, "muted", is_dark=self.is_dark_mode)
+        # Keep hidden single-item combo_uncertainty for preferences/API backwards compatibility
+        self.combo_uncertainty = configure_compact_combo(QComboBox(self), min_chars=10)
+        self.combo_uncertainty.addItem("pySAred 1.5.3 (1σ propagated)", "pysared")
+        self.combo_uncertainty.setToolTip(uncertainty_tip)
+        self.combo_uncertainty.setAccessibleName("Counting uncertainty convention (fixed pySAred 1.5.3)")
         self.combo_uncertainty.currentIndexChanged.connect(self._on_axis_or_setting_changed)
-        proc_layout.addWidget(self.combo_uncertainty)
+        self.combo_uncertainty.hide()
+        proc_layout.addWidget(lbl_unc_hdr)
+        proc_layout.addWidget(self.lbl_uncertainty_info)
         sigma_row = QFormLayout()
         self.combo_sigma = QComboBox()
         for level in range(1, 7):
             self.combo_sigma.addItem(f"{level}σ", level)
         self.combo_sigma.setCurrentIndex(0)  # 1σ default matching pySAred 1.5.3
+        self.combo_sigma.setAccessibleName("Error bar sigma multiplier")
         self.combo_sigma.setToolTip(
             "Display width for error bars (± selected multiple of 1σ standard uncertainty). "
             "Exported standard uncertainty and pySAred .dat dI always stay at 1σ."
         )
         self.combo_sigma.currentIndexChanged.connect(self._on_axis_or_setting_changed)
-        sigma_row.addRow("Sigma:", self.combo_sigma)
+        self._form_row(sigma_row, "Sigma:", self.combo_sigma)
         proc_layout.addLayout(sigma_row)
 
-        proc_layout.addWidget(QLabel("Polarization (Spin State):"))
+        lbl_spin = QLabel("Polarization (Spin State):")
         self.combo_spin = configure_compact_combo(QComboBox(), min_chars=10)
+        self.combo_spin.setAccessibleName("Polarization spin state filter")
+        self.combo_spin.setToolTip(
+            "Split curves by spin state (u/d or uu/ud/dd/du), combine all points, or show specific polarization channels."
+        )
         self.combo_spin.addItem("Split by Spin State (d/u or uu/ud/dd/du)", "split")
         self.combo_spin.addItem("Combined (All points)", "all")
         self.combo_spin.addItem("d / dd — Down only (Flipper ON / 0)", "flipper0")
@@ -234,7 +299,9 @@ class ScanPlotView(QWidget):
         self.combo_spin.addItem("NSF only (uu / dd)", "nsf")
         self.combo_spin.addItem("SF only (ud / du)", "sf")
         fit_combo_popup(self.combo_spin)
+        lbl_spin.setBuddy(self.combo_spin)
         self.combo_spin.currentIndexChanged.connect(self._on_axis_or_setting_changed)
+        proc_layout.addWidget(lbl_spin)
         proc_layout.addWidget(self.combo_spin)
 
         processing_layout.addWidget(grp_processing)
@@ -248,47 +315,92 @@ class ScanPlotView(QWidget):
         disp_layout = QVBoxLayout(grp_display)
         disp_layout.setSpacing(6)
 
-        self.shade_range = (0.0, 1.0)
-        self.spin_style_controls = {}
-        for spin, title, default_map in (
-            ("d", "d / dd — Down (Flipper ON / 0)", "Blues"),
-            ("u", "u / uu — Up (Flipper OFF / 1)", "Reds"),
-            ("ud", "ud — Spin-Flip (↑↓)", "Greens"),
-            ("du", "du — Spin-Flip (↓↑)", "Purples"),
+        symbol_mode_form = QFormLayout()
+        self.combo_symbol_mode = configure_compact_combo(QComboBox(), min_chars=10)
+        self.combo_symbol_mode.addItem("Spin state (u/d/ud/du)", "spin")
+        self.combo_symbol_mode.addItem("Scan (each loaded file)", "scan")
+        fit_combo_popup(self.combo_symbol_mode)
+        self.combo_symbol_mode.setAccessibleName("Vary marker symbols by spin state or scan")
+        self.combo_symbol_mode.setToolTip(
+            "Choose whether marker shapes distinguish spin states (u/d/ud/du) or each loaded scan file."
+        )
+        self.combo_symbol_mode.currentIndexChanged.connect(self._on_axis_or_setting_changed)
+        self._form_row(symbol_mode_form, "Vary symbols by:", self.combo_symbol_mode)
+        disp_layout.addLayout(symbol_mode_form)
+
+        self.shade_range = DEFAULT_SHADE_RANGE
+        self.spin_style_controls: dict[str, dict[str, Any]] = {}
+        for spin, title, default_map, desc in (
+            ("d", "d / dd — Down (Flipper ON / 0)", "Blues", "Spin down (d/dd)"),
+            ("u", "u / uu — Up (Flipper OFF / 1)", "Reds", "Spin up (u/uu)"),
+            ("ud", "ud — Spin-Flip (↑↓)", "Greens", "Spin-flip ud"),
+            ("du", "du — Spin-Flip (↓↑)", "Purples", "Spin-flip du"),
         ):
             group = QGroupBox(title)
             form = QFormLayout(group)
-            palette = QComboBox()
+            palette = configure_compact_combo(QComboBox(), min_chars=8)
             palette.addItems(sorted(colormaps, key=str.casefold))
             palette.setCurrentText(default_map)
+            fit_combo_popup(palette)
+            palette.setAccessibleName(f"{desc} colormap")
             palette.setToolTip("Matplotlib colormap for this spin family; loaded files use different shades.")
             preview = ColormapRange()
             preview.setColormap(default_map)
+            preview.setRange(*self.shade_range)
+            preview.setTheme(self.is_dark_mode)
+            preview.setAccessibleName(f"{desc} colormap shade range")
             preview.rangeChanged.connect(self._on_shade_range_changed)
-            form.addRow("Colormap:", palette)
-            form.addRow("Shades:", preview)
+            self._form_row(form, "Colormap:", palette)
+            self._form_row(form, "Shades:", preview)
+
+            symbol_combo = configure_compact_combo(QComboBox(), min_chars=8)
+            for sym_label, sym_code in SYMBOL_CHOICES:
+                symbol_combo.addItem(sym_label, sym_code)
+            default_sym = DEFAULT_SPIN_FAMILY_SYMBOLS[spin]
+            sym_idx = symbol_combo.findData(default_sym)
+            if sym_idx >= 0:
+                symbol_combo.setCurrentIndex(sym_idx)
+            fit_combo_popup(symbol_combo)
+            symbol_combo.setAccessibleName(f"{desc} marker symbol")
+            symbol_combo.setToolTip(
+                "Marker symbol for this spin family when 'Vary symbols by' is set to Spin state."
+            )
+            self._form_row(form, "Symbol:", symbol_combo)
+
             line_style = QComboBox()
             line_style.addItem("Solid", "solid")
             line_style.addItem("Dashed", "dashed")
-            form.addRow("Line style:", line_style)
+            line_style.setAccessibleName(f"{desc} line style")
+            line_style.setToolTip("Draw connecting lines solid or dashed for this spin family.")
+            self._form_row(form, "Line style:", line_style)
+
             line_width = QDoubleSpinBox()
             line_width.setRange(0.5, 12)
             line_width.setDecimals(1)
             line_width.setSingleStep(0.5)
             line_width.setValue(2)
             line_width.setSuffix(" px")
-            form.addRow("Line width:", line_width)
+            line_width.setAccessibleName(f"{desc} line width")
+            line_width.setToolTip("Curve and error-bar stroke width in pixels for this spin family.")
+            self._form_row(form, "Line width:", line_width)
+
             marker_size = QDoubleSpinBox()
             marker_size.setRange(0, 24)
             marker_size.setDecimals(1)
             marker_size.setValue(5)
             marker_size.setSuffix(" px")
+            marker_size.setAccessibleName(f"{desc} marker size")
             marker_size.setToolTip("Zero hides markers for this spin channel.")
-            form.addRow("Marker size:", marker_size)
-            self.spin_style_controls[spin] = {"colormap": palette, "preview": preview,
-                                               "line_style": line_style,
-                                               "line_width": line_width,
-                                               "marker_size": marker_size}
+            self._form_row(form, "Marker size:", marker_size)
+
+            self.spin_style_controls[spin] = {
+                "colormap": palette,
+                "preview": preview,
+                "symbol": symbol_combo,
+                "line_style": line_style,
+                "line_width": line_width,
+                "marker_size": marker_size,
+            }
             disp_layout.addWidget(group)
         self.combo_down_colormap = self.spin_style_controls["d"]["colormap"]
         self.combo_up_colormap = self.spin_style_controls["u"]["colormap"]
@@ -296,6 +408,7 @@ class ScanPlotView(QWidget):
         self.combo_du_colormap = self.spin_style_controls["du"]["colormap"]
         for controls in self.spin_style_controls.values():
             controls["colormap"].currentTextChanged.connect(self._on_axis_or_setting_changed)
+            controls["symbol"].currentIndexChanged.connect(self._on_axis_or_setting_changed)
             controls["line_style"].currentIndexChanged.connect(self._on_axis_or_setting_changed)
             controls["line_width"].valueChanged.connect(self._on_axis_or_setting_changed)
             controls["marker_size"].valueChanged.connect(self._on_axis_or_setting_changed)
@@ -303,28 +416,40 @@ class ScanPlotView(QWidget):
         scales_row = QHBoxLayout()
         self.chk_log_y = QCheckBox("Log Y")
         self.chk_log_y.setChecked(True)
+        self.chk_log_y.setAccessibleName("Logarithmic Y axis")
+        self.chk_log_y.setToolTip("Display the vertical axis on a base-10 logarithmic scale (Shortcut: L).")
         self.chk_log_y.toggled.connect(self._on_axis_or_setting_changed)
         scales_row.addWidget(self.chk_log_y)
 
         self.chk_log_x = QCheckBox("Log X")
+        self.chk_log_x.setAccessibleName("Logarithmic X axis")
+        self.chk_log_x.setToolTip("Display the horizontal axis on a base-10 logarithmic scale (Shortcut: Shift+L).")
         self.chk_log_x.toggled.connect(self._on_axis_or_setting_changed)
         scales_row.addWidget(self.chk_log_x)
         disp_layout.addLayout(scales_row)
 
-        disp_layout.addWidget(QLabel("Plot Style:"))
+        lbl_style = QLabel("Plot Style:")
         self.combo_style = QComboBox()
         self.combo_style.addItem("Line + Points", "both")
         self.combo_style.addItem("Line Only", "line")
         self.combo_style.addItem("Points Only", "points")
+        self.combo_style.setAccessibleName("Plot drawing style")
+        self.combo_style.setToolTip("Show connecting lines and markers, lines only, or markers only.")
+        lbl_style.setBuddy(self.combo_style)
         self.combo_style.currentIndexChanged.connect(self._on_axis_or_setting_changed)
+        disp_layout.addWidget(lbl_style)
         disp_layout.addWidget(self.combo_style)
 
         self.chk_errors = QCheckBox("Show Intervals / Uncertainties")
         self.chk_errors.setChecked(True)
+        self.chk_errors.setAccessibleName("Show uncertainty error bars")
+        self.chk_errors.setToolTip("Show or hide uncertainty error bars on plotted curves.")
         self.chk_errors.toggled.connect(self._on_axis_or_setting_changed)
         disp_layout.addWidget(self.chk_errors)
         self.chk_show_legend = QCheckBox("Show legend")
         self.chk_show_legend.setChecked(True)
+        self.chk_show_legend.setAccessibleName("Show chart legend")
+        self.chk_show_legend.setToolTip("Show or hide the curve legend inside the plot area.")
         self.chk_show_legend.toggled.connect(self._apply_chart_display)
         disp_layout.addWidget(self.chk_show_legend)
         font_row = QFormLayout()
@@ -333,24 +458,30 @@ class ScanPlotView(QWidget):
         self.spin_axis_font_size.setDecimals(0)
         self.spin_axis_font_size.setValue(11)
         self.spin_axis_font_size.setSuffix(" pt")
+        self.spin_axis_font_size.setAccessibleName("Chart axis font size")
         self.spin_axis_font_size.setToolTip("Font size for axis titles and tick labels.")
         self.spin_axis_font_size.valueChanged.connect(self._apply_chart_display)
-        font_row.addRow("Axis font size", self.spin_axis_font_size)
+        self._form_row(font_row, "Axis font size:", self.spin_axis_font_size)
         disp_layout.addLayout(font_row)
 
         self.chk_waterfall = QCheckBox("Waterfall: offset scans")
+        self.chk_waterfall.setAccessibleName("Waterfall offset scans")
         self.chk_waterfall.setToolTip("Numbered scans ascend from the base; other files follow in load order. Both spins share an offset. Tables and exports are unchanged.")
         disp_layout.addWidget(self.chk_waterfall)
         self.combo_waterfall_mode = QComboBox()
         self.combo_waterfall_mode.addItem("Logarithmic (decades)", "log")
         self.combo_waterfall_mode.addItem("Linear (Y units)", "linear")
+        self.combo_waterfall_mode.setAccessibleName("Waterfall offset mode")
+        self.combo_waterfall_mode.setToolTip("Multiply scans by powers of 10 (logarithmic) or add a fixed offset (linear).")
         self.spin_waterfall_spacing = QDoubleSpinBox()
         self.spin_waterfall_spacing.setDecimals(3)
         self.spin_waterfall_spacing.setRange(0.001, 1000000)
         self.spin_waterfall_spacing.setValue(1.0)
+        self.spin_waterfall_spacing.setAccessibleName("Waterfall spacing per scan")
+        self.spin_waterfall_spacing.setToolTip("Vertical separation applied between consecutive overlaid scans.")
         waterfall_form = QFormLayout()
-        waterfall_form.addRow("Offset mode", self.combo_waterfall_mode)
-        waterfall_form.addRow("Spacing per scan", self.spin_waterfall_spacing)
+        self._form_row(waterfall_form, "Offset mode:", self.combo_waterfall_mode)
+        self._form_row(waterfall_form, "Spacing per scan:", self.spin_waterfall_spacing)
         disp_layout.addLayout(waterfall_form)
         self.combo_waterfall_mode.setEnabled(False)
         self.spin_waterfall_spacing.setEnabled(False)
@@ -364,6 +495,8 @@ class ScanPlotView(QWidget):
         # 4. Action Buttons
         self.btn_reset = QPushButton("Reset View / Auto-Scale")
         self.btn_reset.setIcon(icons.get_icon("maximize", is_dark=self.is_dark_mode))
+        self.btn_reset.setAccessibleName("Reset view and auto-scale")
+        self.btn_reset.setToolTip("Auto-scale chart axes to fit all visible curves (Shortcut: F).")
         self.btn_reset.clicked.connect(self._reset_zoom)
         ctrl_layout.addWidget(self.btn_reset)
 
@@ -390,13 +523,13 @@ class ScanPlotView(QWidget):
         self.lbl_title.setWordWrap(True)
         self.lbl_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_title.setMinimumWidth(0)
-        self.lbl_title.setMaximumHeight(44)
+        self.lbl_title.setMinimumHeight(0)
         self.lbl_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_title.setStyleSheet("font-weight: 700; font-size: 14px; color: #0284c7;")
+        set_semantic_role(self.lbl_title, "title", is_dark=self.is_dark_mode)
         header_row.addWidget(self.lbl_title, 1)
 
         self.lbl_coords = QLabel("Cursor: (X: -- , Y: --)")
-        self.lbl_coords.setStyleSheet("color: #64748b; font-size: 11px;")
+        set_semantic_role(self.lbl_coords, "muted", is_dark=self.is_dark_mode)
         self.lbl_coords.setMinimumWidth(0)
         self.lbl_coords.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_coords.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -409,40 +542,49 @@ class ScanPlotView(QWidget):
         self.lbl_processing.setWordWrap(True)
         self.lbl_processing.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_processing.setMinimumWidth(0)
+        self.lbl_processing.setContentsMargins(4, 2, 4, 2)
         self.lbl_processing.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_processing.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.lbl_processing.setStyleSheet("color: #b45309; font-size: 11px; padding: 2px 4px;")
+        set_semantic_role(self.lbl_processing, "warning", is_dark=self.is_dark_mode)
         right_layout.addWidget(self.lbl_processing)
 
         # Interactive Plot Toolbar (Pan, Box Zoom, Zoom In, Zoom Out, Auto-scale, Log Toggles)
         toolbar_row = FlowContainer(margin=0, h_spacing=6, v_spacing=4)
 
         self.btn_pan = tool_button("Pan: drag to move the chart", checkable=True)
+        self.btn_pan.setAccessibleName("Pan chart")
         self.btn_pan.setChecked(True)
         self.btn_pan.clicked.connect(self._set_mouse_mode_pan)
         self.btn_box_zoom = tool_button("Box zoom: drag a rectangle to zoom", checkable=True)
+        self.btn_box_zoom.setAccessibleName("Box zoom")
         self.btn_box_zoom.clicked.connect(self._set_mouse_mode_box_zoom)
         self.mouse_mode_group = QButtonGroup(self)
         self.mouse_mode_group.addButton(self.btn_pan)
         self.mouse_mode_group.addButton(self.btn_box_zoom)
         self.btn_zoom_in = tool_button("Zoom in")
+        self.btn_zoom_in.setAccessibleName("Zoom in")
         self.btn_zoom_in.clicked.connect(self._zoom_in)
         self.btn_zoom_out = tool_button("Zoom out")
+        self.btn_zoom_out.setAccessibleName("Zoom out")
         self.btn_zoom_out.clicked.connect(self._zoom_out)
-        self.btn_reset_view = tool_button("Fit all curves")
+        self.btn_reset_view = tool_button("Fit all curves (Shortcut: F)")
+        self.btn_reset_view.setAccessibleName("Fit all curves")
         self.btn_reset_view.clicked.connect(self._reset_zoom)
-        self.btn_tool_log_y = self._make_log_tool_button("Log Y", "Log Y: logarithmic / linear Y axis")
+        self.btn_tool_log_y = self._make_log_tool_button("Log Y", "Log Y: logarithmic / linear Y axis (Shortcut: L)")
         self.btn_tool_log_y.setChecked(self.chk_log_y.isChecked())
         self.btn_tool_log_y.toggled.connect(self._on_tool_log_y_toggled)
-        self.btn_tool_log_x = self._make_log_tool_button("Log X", "Log X: logarithmic / linear X axis")
+        self.btn_tool_log_x = self._make_log_tool_button("Log X", "Log X: logarithmic / linear X axis (Shortcut: Shift+L)")
         self.btn_tool_log_x.setChecked(self.chk_log_x.isChecked())
         self.btn_tool_log_x.toggled.connect(self._on_tool_log_x_toggled)
         self._apply_log_button_styles()
-        self.btn_toggle_q = tool_button("X axis: toggle incident angle θ (°) / momentum transfer Q (Å⁻¹)",
-                                        checkable=True)
+        self.btn_toggle_q = tool_button(
+            "X axis: toggle incident angle θ (°) / momentum transfer Q (Å⁻¹) (Shortcut: Q)",
+            checkable=True,
+        )
         self._set_x_symbol("θ")
         self.btn_toggle_q.clicked.connect(self._toggle_theta_q)
         self.btn_export_plot = tool_button("Export the chart as a PNG or SVG image")
+        self.btn_export_plot.setAccessibleName("Export chart image")
         self.btn_export_plot.clicked.connect(self.export_image)
         for btn in (self.btn_pan, self.btn_box_zoom, self.btn_zoom_in, self.btn_zoom_out, self.btn_reset_view):
             toolbar_row.addWidget(btn)
@@ -467,11 +609,11 @@ class ScanPlotView(QWidget):
 
         # Bottom Panel: Statistics and Spreadsheet
         data_header = QHBoxLayout()
-        data_title = QLabel("Plotted Data Points")
-        data_title.setMinimumWidth(0)
-        data_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        data_title.setStyleSheet("font-weight: 700; font-size: 13px; color: #0284c7;")
-        data_header.addWidget(data_title, 1)
+        self.lbl_data_title = QLabel("Plotted Data Points")
+        self.lbl_data_title.setMinimumWidth(0)
+        self.lbl_data_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        set_semantic_role(self.lbl_data_title, "section-title", is_dark=self.is_dark_mode)
+        data_header.addWidget(self.lbl_data_title, 1)
         self.btn_toggle_data_panel = QPushButton()
         self.btn_toggle_data_panel.setCheckable(True)
         self.btn_toggle_data_panel.setChecked(True)
@@ -497,6 +639,9 @@ class ScanPlotView(QWidget):
         self.curve_data_table.setMinimumSize(0, 0)
         self.curve_data_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.curve_data_table.setAlternatingRowColors(True)
+        self.curve_data_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.curve_data_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.curve_data_table.setAccessibleName("Plotted data points table")
         data_tbl_layout.addWidget(self.curve_data_table)
         bottom_tabs.addTab(tab_data, "Plotted Data Points")
 
@@ -507,6 +652,76 @@ class ScanPlotView(QWidget):
         splitter.setStretchFactor(1, 3)
         splitter.setSizes([320, 760])
         install_wheel_focus_guard(self)
+        self._install_view_shortcuts()
+
+    def _install_view_shortcuts(self) -> None:
+        """Install view-scoped keyboard shortcuts guarded against text/combo/spinbox focus."""
+        for w in self.findChildren(QWidget):
+            if isinstance(w, (QLineEdit, QAbstractSpinBox, QComboBox, QTextEdit, QPlainTextEdit)):
+                w.installEventFilter(self)
+
+        self._shortcut_log_y = QShortcut(QKeySequence("L"), self)
+        self._shortcut_log_y.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_log_y.activated.connect(lambda: self._run_view_shortcut(self.chk_log_y.toggle))
+
+        self._shortcut_log_x = QShortcut(QKeySequence("Shift+L"), self)
+        self._shortcut_log_x.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_log_x.activated.connect(lambda: self._run_view_shortcut(self.chk_log_x.toggle))
+
+        self._shortcut_toggle_q = QShortcut(QKeySequence("Q"), self)
+        self._shortcut_toggle_q.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_toggle_q.activated.connect(lambda: self._run_view_shortcut(self._toggle_theta_q))
+
+        self._shortcut_fit = QShortcut(QKeySequence("F"), self)
+        self._shortcut_fit.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_fit.activated.connect(lambda: self._run_view_shortcut(self._reset_zoom))
+
+    @staticmethod
+    def _is_text_input_widget(widget: QWidget | None) -> bool:
+        if widget is None:
+            return False
+        if isinstance(widget, (QLineEdit, QAbstractSpinBox, QComboBox, QTextEdit, QPlainTextEdit)):
+            return True
+        parent = widget.parentWidget()
+        return isinstance(parent, (QAbstractSpinBox, QComboBox))
+
+    def _run_view_shortcut(self, callback) -> None:
+        if self._is_text_input_widget(QApplication.focusWidget()):
+            return
+        callback()
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.ShortcutOverride and self._is_text_input_widget(obj):
+            if event.key() in (Qt.Key.Key_L, Qt.Key.Key_Q, Qt.Key.Key_F):
+                mods = event.modifiers() & ~Qt.KeyboardModifier.ShiftModifier
+                if mods == Qt.KeyboardModifier.NoModifier:
+                    event.accept()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def _on_wavelength_changed(self, value: float) -> None:
+        if hasattr(self, "spin_red_wavelength") and abs(self.spin_red_wavelength.value() - value) > 1e-9:
+            with QSignalBlocker(self.spin_red_wavelength):
+                self.spin_red_wavelength.setValue(value)
+        self._on_axis_or_setting_changed()
+
+    def _on_red_wavelength_changed(self, value: float) -> None:
+        if abs(self.spin_wavelength.value() - value) > 1e-9:
+            with QSignalBlocker(self.spin_wavelength):
+                self.spin_wavelength.setValue(value)
+        self._on_axis_or_setting_changed()
+
+    def _set_plateau_feedback(self, text: str, role: str) -> None:
+        self._plateau_info_role = role
+        set_semantic_role(self.lbl_plateau_info, role, is_dark=self.is_dark_mode)
+        self.lbl_plateau_info.setText(text)
+        self.lbl_plateau_info.setVisible(bool(text))
+
+    def _set_reduction_feedback(self, text: str, role: str) -> None:
+        self._red_feedback_role = role
+        set_semantic_role(self.lbl_red_feedback, role, is_dark=self.is_dark_mode)
+        self.lbl_red_feedback.setText(text)
+        self.lbl_red_feedback.setVisible(bool(text))
 
     # --------------------------------------------------------- Reduction Tab (pySAred 1.5.3)
     def _build_reduction_tab(self) -> QWidget:
@@ -525,20 +740,36 @@ class ScanPlotView(QWidget):
         self.lbl_red_scan.setWordWrap(True)
         self.lbl_red_scan.setMinimumWidth(0)
         self.lbl_red_scan.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_red_scan.setStyleSheet("font-weight: 700; color: #0284c7;")
+        set_semantic_role(self.lbl_red_scan, "accent", is_dark=self.is_dark_mode)
         scope_layout.addWidget(self.lbl_red_scan)
         self.lbl_red_slits = QLabel("Slits: --")
         self.lbl_red_slits.setWordWrap(True)
         self.lbl_red_slits.setMinimumWidth(0)
         self.lbl_red_slits.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_red_slits.setStyleSheet("color: #64748b; font-size: 11px;")
+        set_semantic_role(self.lbl_red_slits, "muted", is_dark=self.is_dark_mode)
         scope_layout.addWidget(self.lbl_red_slits)
         self.btn_copy_reduction = QPushButton("Copy Settings to Checked Scans")
+        self.btn_copy_reduction.setAccessibleName("Copy reduction settings to checked scans")
         self.btn_copy_reduction.setToolTip(
-            "Explicitly clone the active scan's reduction parameters onto every other checked scan (never auto-inherited)."
+            "Explicitly clone the active scan's reduction parameters onto every other checked raw scan "
+            "(pre-reduced scans are skipped; settings are never auto-inherited)."
         )
         self.btn_copy_reduction.clicked.connect(self._copy_reduction_to_checked)
         scope_layout.addWidget(self.btn_copy_reduction)
+        self.btn_reset_reduction = QPushButton("Reset Reduction Settings")
+        self.btn_reset_reduction.setAccessibleName("Reset reduction settings for active scan")
+        self.btn_reset_reduction.setToolTip(
+            "Reset the active scan's reduction parameters back to defaults (preserves Signal ROI and source files)."
+        )
+        self.btn_reset_reduction.clicked.connect(self._reset_active_reduction)
+        scope_layout.addWidget(self.btn_reset_reduction)
+        self.lbl_red_feedback = QLabel("")
+        self.lbl_red_feedback.setWordWrap(True)
+        self.lbl_red_feedback.setMinimumWidth(0)
+        self.lbl_red_feedback.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        set_semantic_role(self.lbl_red_feedback, "muted", is_dark=self.is_dark_mode)
+        self.lbl_red_feedback.setVisible(False)
+        scope_layout.addWidget(self.lbl_red_feedback)
         layout.addWidget(grp_scope)
 
         # 1. Overillumination (Footprint)
@@ -547,6 +778,7 @@ class ScanPlotView(QWidget):
         ovl_layout = QVBoxLayout(grp_ovl)
         ovl_layout.setSpacing(5)
         self.chk_overillumination = QCheckBox("Apply overillumination correction")
+        self.chk_overillumination.setAccessibleName("Apply overillumination correction")
         self.chk_overillumination.setToolTip("Divide intensity and uncertainty by trapezoidal beam footprint factor c₀ (pySAred 1.5.3).")
         ovl_layout.addWidget(self.chk_overillumination)
         ovl_form = QFormLayout()
@@ -557,9 +789,14 @@ class ScanPlotView(QWidget):
         self.spin_sample_length.setValue(50.0)
         self.spin_sample_length.setSuffix(" mm")
         self.spin_sample_length.setKeyboardTracking(False)
-        ovl_form.addRow("Sample length:", self.spin_sample_length)
+        self.spin_sample_length.setAccessibleName("Sample length in millimeters")
+        self.spin_sample_length.setToolTip(
+            "Physical sample length along the beam (mm) used to compute the trapezoidal footprint factor c₀."
+        )
+        self._form_row(ovl_form, "Sample length:", self.spin_sample_length)
         ovl_layout.addLayout(ovl_form)
         self.chk_show_overill_curve = QCheckBox("Show footprint factor c₀ on chart")
+        self.chk_show_overill_curve.setAccessibleName("Show footprint factor c0 on chart")
         self.chk_show_overill_curve.setToolTip("Overlay the calculated footprint factor c₀ (0..1) on the chart.")
         ovl_layout.addWidget(self.chk_show_overill_curve)
         layout.addWidget(grp_ovl)
@@ -573,25 +810,34 @@ class ScanPlotView(QWidget):
         self.spin_skip_left = QSpinBox()
         self.spin_skip_left.setRange(0, 10000)
         self.spin_skip_left.setKeyboardTracking(False)
-        trim_form.addRow("Skip first pts:", self.spin_skip_left)
+        self.spin_skip_left.setAccessibleName("Skip first points")
+        self.spin_skip_left.setToolTip("Exclude this many low-angle points from the start of each spin curve.")
+        self._form_row(trim_form, "Skip first pts:", self.spin_skip_left)
 
         self.spin_skip_right = QSpinBox()
         self.spin_skip_right.setRange(0, 10000)
         self.spin_skip_right.setKeyboardTracking(False)
-        trim_form.addRow("Skip last pts:", self.spin_skip_right)
+        self.spin_skip_right.setAccessibleName("Skip last points")
+        self.spin_skip_right.setToolTip("Exclude this many high-angle points from the end of each spin curve.")
+        self._form_row(trim_form, "Skip last pts:", self.spin_skip_right)
         trim_layout.addLayout(trim_form)
 
         self.chk_remove_zeros = QCheckBox("Remove zero-intensity points")
+        self.chk_remove_zeros.setAccessibleName("Remove zero-intensity points")
+        self.chk_remove_zeros.setToolTip("Exclude points with zero or negative reduced intensity from plots and .dat exports.")
         trim_layout.addWidget(self.chk_remove_zeros)
         layout.addWidget(grp_trim)
 
-        # 3. Scale Factor (Direct Beam deferred)
+        # 3. Scale Factor
         grp_scale = QGroupBox("Scale Factor")
         grp_scale.setMinimumSize(0, 0)
         scale_layout = QVBoxLayout(grp_scale)
         scale_layout.setSpacing(5)
         self.chk_scale_factor = QCheckBox("Divide intensity by scale factor")
-        self.chk_scale_factor.setToolTip("Divide reduced intensity and uncertainty by a positive scale factor (Direct Beam normalization is deferred).")
+        self.chk_scale_factor.setAccessibleName("Divide intensity by scale factor")
+        self.chk_scale_factor.setToolTip(
+            "Divide intensity by a manual constant, or estimate R = 1 from the total-reflection plateau."
+        )
         scale_layout.addWidget(self.chk_scale_factor)
         scale_form = QFormLayout()
         self.spin_scale_factor = QDoubleSpinBox()
@@ -601,9 +847,12 @@ class ScanPlotView(QWidget):
         self.spin_scale_factor.setValue(1.0)
         self.spin_scale_factor.setKeyboardTracking(False)
         self.spin_scale_factor.setEnabled(False)
-        scale_form.addRow("Scale factor:", self.spin_scale_factor)
+        self.spin_scale_factor.setAccessibleName("Manual scale factor")
+        self.spin_scale_factor.setToolTip("Positive divisor applied to both intensity and uncertainty when scaling is enabled.")
+        self._form_row(scale_form, "Scale factor:", self.spin_scale_factor)
         scale_layout.addLayout(scale_form)
         self.btn_auto_scale = QPushButton("Auto (Plateau → 1)")
+        self.btn_auto_scale.setAccessibleName("Auto estimate plateau scale factor")
         self.btn_auto_scale.setToolTip(
             "Estimate the pre-critical-edge total-reflection plateau (R = 1) after active "
             "background, curvature, normalization, and overillumination corrections."
@@ -614,7 +863,7 @@ class ScanPlotView(QWidget):
         self.lbl_plateau_info.setWordWrap(True)
         self.lbl_plateau_info.setMinimumWidth(0)
         self.lbl_plateau_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_plateau_info.setStyleSheet("color: #64748b; font-size: 11px;")
+        set_semantic_role(self.lbl_plateau_info, "muted", is_dark=self.is_dark_mode)
         self.lbl_plateau_info.setVisible(False)
         scale_layout.addWidget(self.lbl_plateau_info)
         layout.addWidget(grp_scale)
@@ -625,6 +874,21 @@ class ScanPlotView(QWidget):
         inst_layout = QVBoxLayout(grp_inst)
         inst_layout.setSpacing(5)
         inst_form = QFormLayout()
+        self.spin_red_wavelength = QDoubleSpinBox()
+        self.spin_red_wavelength.setRange(0.1, 50.0)
+        self.spin_red_wavelength.setValue(self.spin_wavelength.value())
+        self.spin_red_wavelength.setSingleStep(0.01)
+        self.spin_red_wavelength.setDecimals(3)
+        self.spin_red_wavelength.setSuffix(" Å")
+        self.spin_red_wavelength.setKeyboardTracking(False)
+        self.spin_red_wavelength.setAccessibleName("Reduction wavelength in Angstroms")
+        self.spin_red_wavelength.setToolTip(
+            "Neutron wavelength λ (Å) used for Qz conversion, BKG Qz threshold, resolution σ_Qz, and pySAred .dat export "
+            "(always synced with λ on Data & Processing)."
+        )
+        self.spin_red_wavelength.valueChanged.connect(self._on_red_wavelength_changed)
+        self._form_row(inst_form, "Wavelength λ:", self.spin_red_wavelength)
+
         self.spin_theta_offset = QDoubleSpinBox()
         self.spin_theta_offset.setRange(-10.0, 10.0)
         self.spin_theta_offset.setDecimals(4)
@@ -632,8 +896,9 @@ class ScanPlotView(QWidget):
         self.spin_theta_offset.setValue(0.0)
         self.spin_theta_offset.setSuffix(" °")
         self.spin_theta_offset.setKeyboardTracking(False)
+        self.spin_theta_offset.setAccessibleName("Incident angle offset theta0 in degrees")
         self.spin_theta_offset.setToolTip("Subtracted from incident angle: θ_corr = θ − θ₀ (pySAred 1.5.3).")
-        inst_form.addRow("θ offset (θ₀):", self.spin_theta_offset)
+        self._form_row(inst_form, "θ offset (θ₀):", self.spin_theta_offset)
 
         self.spin_wavelength_res = QDoubleSpinBox()
         self.spin_wavelength_res.setRange(0.0, 0.5)
@@ -641,7 +906,9 @@ class ScanPlotView(QWidget):
         self.spin_wavelength_res.setSingleStep(0.001)
         self.spin_wavelength_res.setValue(0.004)
         self.spin_wavelength_res.setKeyboardTracking(False)
-        inst_form.addRow("Δλ / λ:", self.spin_wavelength_res)
+        self.spin_wavelength_res.setAccessibleName("Relative wavelength resolution")
+        self.spin_wavelength_res.setToolTip("Relative monochromatic wavelength spread Δλ/λ (SuperADAM default: 0.004).")
+        self._form_row(inst_form, "Δλ / λ:", self.spin_wavelength_res)
 
         self.spin_d1 = QDoubleSpinBox()
         self.spin_d1.setRange(1.0, 20000.0)
@@ -650,7 +917,9 @@ class ScanPlotView(QWidget):
         self.spin_d1.setValue(2300.0)
         self.spin_d1.setSuffix(" mm")
         self.spin_d1.setKeyboardTracking(False)
-        inst_form.addRow("S1 → Sample:", self.spin_d1)
+        self.spin_d1.setAccessibleName("Distance from slit S1 to sample in millimeters")
+        self.spin_d1.setToolTip("Distance from first collimating slit S1 to sample center (mm).")
+        self._form_row(inst_form, "S1 → Sample:", self.spin_d1)
 
         self.spin_d2 = QDoubleSpinBox()
         self.spin_d2.setRange(0.0, 10000.0)
@@ -659,17 +928,23 @@ class ScanPlotView(QWidget):
         self.spin_d2.setValue(290.0)
         self.spin_d2.setSuffix(" mm")
         self.spin_d2.setKeyboardTracking(False)
-        inst_form.addRow("S2 → Sample:", self.spin_d2)
+        self.spin_d2.setAccessibleName("Distance from slit S2 to sample in millimeters")
+        self.spin_d2.setToolTip("Distance from second collimating slit S2 to sample center (mm).")
+        self._form_row(inst_form, "S2 → Sample:", self.spin_d2)
 
         self.combo_resolution_mode = configure_compact_combo(QComboBox(), min_chars=10)
         self.combo_resolution_mode.addItem("pySAred (FWHM_proj)", "pysared")
         self.combo_resolution_mode.addItem("Original Sared (0.68)", "sared")
         fit_combo_popup(self.combo_resolution_mode)
-        inst_form.addRow("Resolution:", self.combo_resolution_mode)
+        self.combo_resolution_mode.setAccessibleName("Resolution calculation formula")
+        self.combo_resolution_mode.setToolTip("Angular resolution model: pySAred (projected FWHM) or Original Sared (0.68 factor).")
+        self._form_row(inst_form, "Resolution:", self.combo_resolution_mode)
         inst_layout.addLayout(inst_form)
 
         self.chk_include_resolution = QCheckBox("Include resolution σ column")
         self.chk_include_resolution.setChecked(True)
+        self.chk_include_resolution.setAccessibleName("Include resolution sigma column")
+        self.chk_include_resolution.setToolTip("Include the 4th instrumental resolution σ column in exported pySAred .dat files and tables.")
         inst_layout.addWidget(self.chk_include_resolution)
         layout.addWidget(grp_inst)
 
@@ -684,10 +959,13 @@ class ScanPlotView(QWidget):
         self.combo_dat_angle.addItem("Degrees (°)", "Degrees")
         self.combo_dat_angle.addItem("Radians (rad)", "Radians")
         fit_combo_popup(self.combo_dat_angle)
-        export_form.addRow(".dat angle:", self.combo_dat_angle)
+        self.combo_dat_angle.setAccessibleName("pySAred dat export angle unit")
+        self.combo_dat_angle.setToolTip("Horizontal coordinate unit written to exported pySAred .dat files.")
+        self._form_row(export_form, ".dat angle:", self.combo_dat_angle)
         export_layout.addLayout(export_form)
 
         self.btn_export_dat = QPushButton("Export pySAred .dat…")
+        self.btn_export_dat.setAccessibleName("Export pySAred dat files")
         self.btn_export_dat.setToolTip("Write space-delimited 3- or 4-column pySAred .dat file(s) (angle  I  dI  [Resolution]).")
         self.btn_export_dat.clicked.connect(self.export_pysared_dat)
         export_layout.addWidget(self.btn_export_dat)
@@ -699,6 +977,7 @@ class ScanPlotView(QWidget):
         bkg_layout = QVBoxLayout(grp_bkg)
         bkg_layout.setSpacing(5)
         self.chk_subtract_bkg = QCheckBox("Subtract background (BKG ROI)")
+        self.chk_subtract_bkg.setAccessibleName("Subtract background ROI")
         self.chk_subtract_bkg.setToolTip("Subtract integrated counts from the 2nd ROI before monitor/time normalization (pySAred 1.5.3).")
         bkg_layout.addWidget(self.chk_subtract_bkg)
         bkg_form = QFormLayout()
@@ -709,15 +988,18 @@ class ScanPlotView(QWidget):
         self.spin_bkg_skip_qz.setValue(0.0)
         self.spin_bkg_skip_qz.setSuffix(" Å⁻¹")
         self.spin_bkg_skip_qz.setKeyboardTracking(False)
+        self.spin_bkg_skip_qz.setAccessibleName("Skip background subtraction below Qz")
         self.spin_bkg_skip_qz.setToolTip("Skip background subtraction for points with Qz <= this value (default 0).")
-        bkg_form.addRow("Skip Qz ≤:", self.spin_bkg_skip_qz)
+        self._form_row(bkg_form, "Skip Qz ≤:", self.spin_bkg_skip_qz)
         bkg_layout.addLayout(bkg_form)
         self.lbl_red_bkg_bounds = QLabel("BKG X: --")
         self.lbl_red_bkg_bounds.setMinimumWidth(0)
         self.lbl_red_bkg_bounds.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_red_bkg_bounds.setStyleSheet("color: #64748b; font-size: 11px;")
+        set_semantic_role(self.lbl_red_bkg_bounds, "muted", is_dark=self.is_dark_mode)
         bkg_layout.addWidget(self.lbl_red_bkg_bounds)
         self.btn_jump_detector = QPushButton("Edit BKG ROI in Detector Image…")
+        self.btn_jump_detector.setAccessibleName("Edit background ROI in Detector Image")
+        self.btn_jump_detector.setToolTip("Open the Detector Image tab to position or resize the background ROI.")
         self.btn_jump_detector.clicked.connect(self.jump_to_detector_requested.emit)
         bkg_layout.addWidget(self.btn_jump_detector)
         layout.addWidget(grp_bkg)
@@ -735,10 +1017,13 @@ class ScanPlotView(QWidget):
         self.spin_red_curvature.setValue(0.0)
         self.spin_red_curvature.setSuffix(" rad")
         self.spin_red_curvature.setKeyboardTracking(False)
+        self.spin_red_curvature.setAccessibleName("Sample curvature shear angle gamma in radians")
         self.spin_red_curvature.setToolTip("Shear angle γ (rad) applied inside the signal (and BKG) ROI per spin state. Synced with 2D Map.")
-        curv_form.addRow("Curvature γ:", self.spin_red_curvature)
+        self._form_row(curv_form, "Curvature γ:", self.spin_red_curvature)
         curv_layout.addLayout(curv_form)
         self.btn_jump_offspec = QPushButton("Align Fringes in 2D Map…")
+        self.btn_jump_offspec.setAccessibleName("Align fringes in 2D Map")
+        self.btn_jump_offspec.setToolTip("Open the 2D Map tab to visually align off-specular fringes with curvature γ.")
         self.btn_jump_offspec.clicked.connect(self.jump_to_offspec_requested.emit)
         curv_layout.addWidget(self.btn_jump_offspec)
         layout.addWidget(grp_curv)
@@ -761,7 +1046,8 @@ class ScanPlotView(QWidget):
         return panel
 
     def _set_reduction_controls_enabled(self, enabled: bool, *, export_enabled: bool | None = None) -> None:
-        for w in (self.btn_copy_reduction, self.chk_overillumination, self.spin_sample_length,
+        for w in (self.btn_copy_reduction, self.btn_reset_reduction,
+                  self.chk_overillumination, self.spin_sample_length,
                   self.chk_show_overill_curve, self.chk_subtract_bkg, self.spin_bkg_skip_qz,
                   self.btn_jump_detector, self.spin_red_curvature, self.btn_jump_offspec,
                   self.chk_scale_factor, self.btn_auto_scale, self.spin_theta_offset,
@@ -791,15 +1077,15 @@ class ScanPlotView(QWidget):
             self.lbl_red_scan.setText("No active scan")
             self.lbl_red_slits.setText("Slits: --")
             self.lbl_red_bkg_bounds.setText("BKG ROI: --")
-            self.lbl_plateau_info.setText("")
-            self.lbl_plateau_info.setVisible(False)
+            self._set_plateau_feedback("", "muted")
+            self._set_reduction_feedback("", "muted")
             self._set_reduction_controls_enabled(False)
             return
 
         if scan.file_path != self._last_synced_scan_path:
             self._last_synced_scan_path = scan.file_path
-            self.lbl_plateau_info.setText("")
-            self.lbl_plateau_info.setVisible(False)
+            self._set_plateau_feedback("", "muted")
+            self._set_reduction_feedback("", "muted")
 
         if scan.is_reduced:
             self._syncing_reduction_ui = True
@@ -931,9 +1217,7 @@ class ScanPlotView(QWidget):
         if scan is None:
             return
         if scan.is_reduced:
-            self.lbl_plateau_info.setStyleSheet("color: #64748b; font-size: 11px;")
-            self.lbl_plateau_info.setText("Pre-reduced pySAred data is already scaled.")
-            self.lbl_plateau_info.setVisible(True)
+            self._set_plateau_feedback("Pre-reduced pySAred data is already scaled.", "muted")
             return
         p = scan.reduction_params
         y_key = self.combo_y.currentData()
@@ -944,18 +1228,14 @@ class ScanPlotView(QWidget):
 
         th_var = scan.variables.get("th")
         if th_var is None:
-            self.lbl_plateau_info.setStyleSheet("color: #d97706; font-size: 11px;")
-            self.lbl_plateau_info.setText("Auto plateau needs an incident-angle (th) channel.")
-            self.lbl_plateau_info.setVisible(True)
+            self._set_plateau_feedback("Auto plateau needs an incident-angle (th) channel.", "warning")
             return
 
         y_var = scan.variables[y_key]
         raw_y, bkg_counts, bkg_area_ratio, _ = self._effective_roi_and_bkg_counts(scan, y_key)
         th_raw = np.asarray(th_var.data, dtype=float)
         if th_raw.shape != raw_y.shape:
-            self.lbl_plateau_info.setStyleSheet("color: #d97706; font-size: 11px;")
-            self.lbl_plateau_info.setText("Auto plateau skipped: th length differs from Y channel.")
-            self.lbl_plateau_info.setVisible(True)
+            self._set_plateau_feedback("Auto plateau skipped: th length differs from Y channel.", "warning")
             return
 
         norm_mode = self.combo_norm.currentData() or "raw"
@@ -988,9 +1268,7 @@ class ScanPlotView(QWidget):
                 params=p_eval,
             )
         except ValueError as err:
-            self.lbl_plateau_info.setStyleSheet("color: #d97706; font-size: 11px;")
-            self.lbl_plateau_info.setText(f"Auto plateau failed: {err}")
-            self.lbl_plateau_info.setVisible(True)
+            self._set_plateau_feedback(f"Auto plateau failed: {err}", "warning")
             return
 
         th_corr = th_raw - float(p.theta_offset_deg)
@@ -1042,9 +1320,7 @@ class ScanPlotView(QWidget):
         try:
             est = estimate_multi_curve_plateau_scale(curves)
         except ValueError as err:
-            self.lbl_plateau_info.setStyleSheet("color: #d97706; font-size: 11px;")
-            self.lbl_plateau_info.setText(f"Auto plateau unavailable: {err}")
-            self.lbl_plateau_info.setVisible(True)
+            self._set_plateau_feedback(f"Auto plateau unavailable: {err}", "warning")
             return
 
         p.scale_factor = float(est.scale_factor)
@@ -1053,10 +1329,8 @@ class ScanPlotView(QWidget):
         note = est.note
         if not p.overillumination and "overillumination" not in note.lower():
             note += " (overillumination is off)"
-        accent = "#d97706" if (est.is_sloped or not p.overillumination) else ("#38bdf8" if self.is_dark_mode else "#0891b2")
-        self.lbl_plateau_info.setStyleSheet(f"color: {accent}; font-size: 11px;")
-        self.lbl_plateau_info.setText(note)
-        self.lbl_plateau_info.setVisible(True)
+        role = "warning" if (est.is_sloped or not p.overillumination) else "info"
+        self._set_plateau_feedback(note, role)
         self._update_plot()
 
     def _on_reduction_curvature_changed(self, value: float) -> None:
@@ -1066,10 +1340,32 @@ class ScanPlotView(QWidget):
         self.curvature_changed.emit(self.scan_data.file_path)
         self._update_plot()
 
+    def _reset_active_reduction(self) -> None:
+        """Reset the active raw scan's ReductionParams to defaults while syncing 2D Map & Detector Image."""
+        scan = self.scan_data
+        if scan is None or scan.is_reduced:
+            return
+        new_params = ReductionParams()
+        if scan.has_detector_2d and scan.detector_shape is not None:
+            roi = scan.working_detector_roi or scan.detector_roi
+            if roi is not None:
+                _, nx, ny = scan.detector_shape
+                new_params.bkg_x_bounds = default_bkg_x_bounds(roi[0], roi[1], nx=int(nx))
+                bx0, bx1, by0, by1 = resolve_bkg_roi(roi, None, new_params.bkg_x_bounds, nx, ny)
+                new_params.bkg_roi_bounds = (float(bx0), float(bx1), float(by0), float(by1))
+        scan.reduction_params = new_params
+        scan.working_bkg_counts = None
+        self._set_plateau_feedback("", "muted")
+        self._sync_reduction_controls()
+        self._set_reduction_feedback("Reset reduction settings to defaults.", "info")
+        self.curvature_changed.emit(scan.file_path)
+        self.background_toggled.emit(scan.file_path)
+        self._update_plot()
+
     def _copy_reduction_to_checked(self) -> None:
-        """Explicitly clone the active scan's reduction settings onto all other checked scans."""
+        """Explicitly clone the active scan's reduction settings onto all other checked raw scans."""
         src = self.scan_data
-        if src is None:
+        if src is None or src.is_reduced:
             return
         self._write_reduction_controls_to_scan()
         if self._has_explicit_overlay_keys:
@@ -1080,11 +1376,33 @@ class ScanPlotView(QWidget):
                 for i in range(self.list_datasets.count())
                 if self.list_datasets.item(i).checkState() == Qt.CheckState.Checked
             ]
+        targets: list[ScanData] = []
+        skipped_reduced = 0
         for k in keys:
             target = self.loaded_scans.get(k)
-            if target is not None and target is not src:
-                target.reduction_params = src.reduction_params.clone()
-                target.working_bkg_counts = None
+            if target is None or target is src:
+                continue
+            if target.is_reduced:
+                skipped_reduced += 1
+                continue
+            targets.append(target)
+
+        if not targets:
+            msg = (
+                f"No other raw scans checked ({skipped_reduced} pre-reduced scan(s) skipped)."
+                if skipped_reduced
+                else "No other raw scans checked."
+            )
+            self._set_reduction_feedback(msg, "warning")
+            return
+
+        for target in targets:
+            target.reduction_params = src.reduction_params.clone()
+            target.working_bkg_counts = None
+
+        n = len(targets)
+        skip_note = f" ({skipped_reduced} pre-reduced skipped)" if skipped_reduced else ""
+        self._set_reduction_feedback(f"Copied reduction settings to {n} checked scan(s){skip_note}.", "success")
         self._update_plot()
 
     def _effective_roi_and_bkg_counts(
@@ -1464,12 +1782,13 @@ class ScanPlotView(QWidget):
         button.setToolTip(tooltip)
         button.setAccessibleName(label)
         button.setCheckable(True)
-        button.setFixedHeight(30)
+        button.setProperty("role", "log-toggle")
+        button.setMinimumHeight(30)
         button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         return button
 
     def _apply_log_button_styles(self) -> None:
-        """Apply theme-aware high-contrast styling to the Log Y / Log X text toolbar toggles."""
+        """Apply theme-aware high-contrast styling (without hardcoded font-size) to Log Y / Log X."""
         if self.is_dark_mode:
             style = (
                 "QPushButton {"
@@ -1477,15 +1796,17 @@ class ScanPlotView(QWidget):
                 " color: #cbd5e1;"
                 " border: 1.5px solid #475569;"
                 " border-radius: 6px;"
-                " padding: 0px 10px;"
+                " padding: 2px 10px;"
                 " min-width: 36px;"
-                " font-size: 12px;"
                 " font-weight: 600;"
                 "}"
                 "QPushButton:hover {"
                 " background-color: #334155;"
                 " color: #f8fafc;"
                 " border-color: #64748b;"
+                "}"
+                "QPushButton:focus {"
+                " border: 2px solid #38bdf8;"
                 "}"
                 "QPushButton:pressed {"
                 " background-color: #475569;"
@@ -1501,6 +1822,14 @@ class ScanPlotView(QWidget):
                 " color: #ffffff;"
                 " border-color: #7dd3fc;"
                 "}"
+                "QPushButton:checked:focus {"
+                " border: 2px solid #f8fafc;"
+                "}"
+                "QPushButton:disabled {"
+                " background-color: #0f172a;"
+                " color: #64748b;"
+                " border-color: #1e293b;"
+                "}"
             )
         else:
             style = (
@@ -1509,15 +1838,17 @@ class ScanPlotView(QWidget):
                 " color: #334155;"
                 " border: 1.5px solid #cbd5e1;"
                 " border-radius: 6px;"
-                " padding: 0px 10px;"
+                " padding: 2px 10px;"
                 " min-width: 36px;"
-                " font-size: 12px;"
                 " font-weight: 600;"
                 "}"
                 "QPushButton:hover {"
                 " background-color: #f1f5f9;"
                 " color: #0f172a;"
                 " border-color: #94a3b8;"
+                "}"
+                "QPushButton:focus {"
+                " border: 2px solid #0284c7;"
                 "}"
                 "QPushButton:pressed {"
                 " background-color: #e2e8f0;"
@@ -1533,13 +1864,35 @@ class ScanPlotView(QWidget):
                 " color: #ffffff;"
                 " border-color: #0c4a6e;"
                 "}"
+                "QPushButton:checked:focus {"
+                " border: 2px solid #0f172a;"
+                "}"
+                "QPushButton:disabled {"
+                " background-color: #f1f5f9;"
+                " color: #64748b;"
+                " border-color: #e2e8f0;"
+                "}"
             )
         for btn in (self.btn_tool_log_y, self.btn_tool_log_x):
             btn.setStyleSheet(style)
 
+    def _refresh_semantic_labels(self) -> None:
+        """Refresh all semantic label colors for the current Light/Dark theme."""
+        set_semantic_role(self.lbl_title, "title", is_dark=self.is_dark_mode)
+        set_semantic_role(self.lbl_coords, "muted", is_dark=self.is_dark_mode)
+        set_semantic_role(self.lbl_processing, "warning", is_dark=self.is_dark_mode)
+        set_semantic_role(self.lbl_data_title, "section-title", is_dark=self.is_dark_mode)
+        set_semantic_role(self.lbl_uncertainty_info, "muted", is_dark=self.is_dark_mode)
+        set_semantic_role(self.lbl_red_scan, "accent", is_dark=self.is_dark_mode)
+        set_semantic_role(self.lbl_red_slits, "muted", is_dark=self.is_dark_mode)
+        set_semantic_role(self.lbl_red_bkg_bounds, "muted", is_dark=self.is_dark_mode)
+        set_semantic_role(self.lbl_plateau_info, self._plateau_info_role, is_dark=self.is_dark_mode)
+        set_semantic_role(self.lbl_red_feedback, self._red_feedback_role, is_dark=self.is_dark_mode)
+
     def set_theme(self, is_dark: bool) -> None:
-        """Update chart styling for theme."""
+        """Update chart styling, semantic labels, previews, and combo popups for theme/font changes."""
         self.is_dark_mode = is_dark
+        self._refresh_semantic_labels()
         self._update_palette_previews()
         self.btn_reset.setIcon(icons.get_icon("maximize", is_dark=is_dark))
         self.btn_pan.setIcon(icons.get_icon("hand", is_dark=is_dark))
@@ -1550,6 +1903,7 @@ class ScanPlotView(QWidget):
         self._apply_log_button_styles()
         self.btn_export_plot.setIcon(icons.get_icon("download", is_dark=is_dark))
         self._set_x_symbol(getattr(self, "_x_symbol", "θ"))
+        refresh_combo_popups(self)
         apply_plot_theme(self.plot_widget, is_dark)
         self._update_plot()
 
@@ -1611,16 +1965,29 @@ class ScanPlotView(QWidget):
                 x_val = 10**x_val
             self.lbl_coords.setText(f"Cursor: (X: {x_val:.4g}, {'Display Y' if self.chk_waterfall.isChecked() else 'Y'}: {y_val:.4g})")
 
+    def _current_spin_symbols(self) -> dict[str, str]:
+        return {
+            spin: str(controls["symbol"].currentData() or DEFAULT_SPIN_FAMILY_SYMBOLS[spin])
+            for spin, controls in self.spin_style_controls.items()
+        }
+
     def _on_axis_or_setting_changed(self) -> None:
-        # Toggle wavelength input visibility
+        # Toggle wavelength input visibility on Data & Processing; keep Reduction wavelength synced
         x_key = self.combo_x.currentData()
         is_q = x_key == "Q"
         self.combo_sigma.setEnabled(True)
         self.lbl_wavelength.setVisible(is_q)
         self.spin_wavelength.setVisible(is_q)
+        if hasattr(self, "spin_red_wavelength") and abs(self.spin_red_wavelength.value() - self.spin_wavelength.value()) > 1e-9:
+            with QSignalBlocker(self.spin_red_wavelength):
+                self.spin_red_wavelength.setValue(self.spin_wavelength.value())
         is_reference = self.combo_norm.currentData() == "monitor_time"
         self.lbl_reference_rate.setVisible(is_reference)
         self.spin_reference_rate.setVisible(is_reference)
+
+        symbol_mode = self.combo_symbol_mode.currentData() or "spin"
+        for controls in self.spin_style_controls.values():
+            controls["symbol"].setEnabled(symbol_mode == "spin")
 
         # Synchronize plot toolbar buttons
         self.btn_toggle_q.blockSignals(True)
@@ -1656,6 +2023,7 @@ class ScanPlotView(QWidget):
     def _update_palette_previews(self) -> None:
         for controls in self.spin_style_controls.values():
             controls["preview"].setColormap(controls["colormap"].currentText())
+            controls["preview"].setTheme(self.is_dark_mode)
 
     def _update_data_panel_toggle(self, *_args) -> None:
         expanded = self.btn_toggle_data_panel.isChecked()
@@ -1928,6 +2296,8 @@ class ScanPlotView(QWidget):
                     dark=self.is_dark_mode,
                     dataset_name=f"#{scan.metadata.run_number}" if is_multi and scan.metadata.run_number else (name if is_multi else ""),
                     flipper2_data=f2_data[valid] if f2_data is not None else None,
+                    symbol_mode=str(self.combo_symbol_mode.currentData() or "spin"),
+                    spin_symbols=self._current_spin_symbols(),
                 )
                 for curve in curves:
                     source_indices = original_indices[curve.indices]
@@ -2095,10 +2465,11 @@ class ScanPlotView(QWidget):
                     ovl_ok &= (px > 0)
                 if np.any(ovl_ok):
                     prefix = f"[{curve.dataset_name}] " if curve.dataset_name else ""
+                    ovl_color = semantic_colors(self.is_dark_mode)["overillumination"]
                     self.plot_widget.plot(
                         px[ovl_ok],
                         ovl_y[ovl_ok],
-                        pen=pg.mkPen("#f59e0b", width=1.6, style=Qt.PenStyle.DashLine),
+                        pen=pg.mkPen(ovl_color, width=1.6, style=Qt.PenStyle.DashLine),
                         name=f"{prefix}Overillumination c₀",
                     )
                     ovl_drawn.add(curve.source_path)
@@ -2140,7 +2511,10 @@ class ScanPlotView(QWidget):
         self.curve_data_table.setRowCount(total_rows)
         self.curve_data_table.setColumnCount(len(headers))
         self.curve_data_table.setHorizontalHeaderLabels(headers)
-        self.curve_data_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        hdr = self.curve_data_table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(False)
+        hdr.setMinimumSectionSize(64)
 
         cur_row = 0
         for c in curves:
@@ -2165,6 +2539,13 @@ class ScanPlotView(QWidget):
                     )
                     self.curve_data_table.setItem(cur_row, 9, QTableWidgetItem(r_val))
                 cur_row += 1
+
+        self.curve_data_table.resizeColumnsToContents()
+        for col in range(len(headers)):
+            self.curve_data_table.setColumnWidth(
+                col,
+                min(max(self.curve_data_table.columnWidth(col) + 12, 72), 280),
+            )
 
     def _set_processing(self, status: str, notes: list[str]) -> None:
         self.processing_status = status
@@ -2212,7 +2593,8 @@ class ScanPlotView(QWidget):
             dark=self.is_dark_mode,
             shade_range=self.shade_range,
         )
-        symbol = DATASET_SYMBOLS[palette_index % len(DATASET_SYMBOLS)]
+        symbol_mode = str(self.combo_symbol_mode.currentData() or "spin")
+        spin_symbols = self._current_spin_symbols()
         color_map = {
             "uu": pal["uu"],
             "dd": pal["dd"],
@@ -2321,6 +2703,12 @@ class ScanPlotView(QWidget):
                 + (f", λ={info.wavelength:g} Å" if info.wavelength else "")
                 + ")"
             )
+            ch_symbol = resolve_curve_symbol(
+                ch.channel,
+                palette_index,
+                symbol_mode=symbol_mode,
+                spin_symbols=spin_symbols,
+            )
             curves.append(
                 PlottedCurve(
                     label=f"{prefix}{ch_label}",
@@ -2340,7 +2728,7 @@ class ScanPlotView(QWidget):
                     x_units=x_units,
                     y_units=y_units,
                     wavelength=eff_lam,
-                    symbol=symbol,
+                    symbol=ch_symbol,
                     resolution=res_arr,
                     resolution_units=res_units_map.get(ch.angle_mode, "") if res_arr is not None else "",
                     theta_deg=th_arr[idx_arr],
@@ -2513,3 +2901,154 @@ class ScanPlotView(QWidget):
             self, "Export Succeeded", f"Exported {total_pts} points to {', '.join(all_names)}."
         )
         return written
+
+    def get_session_state(self) -> dict[str, Any]:
+        """Return a JSON-safe snapshot of ScanPlotView axes, processing, and chart display settings."""
+        spin_styles: dict[str, dict[str, Any]] = {}
+        for spin, controls in self.spin_style_controls.items():
+            spin_styles[spin] = {
+                "colormap": str(controls["colormap"].currentText()),
+                "symbol": str(controls["symbol"].currentData() or DEFAULT_SPIN_FAMILY_SYMBOLS[spin]),
+                "line_style": str(controls["line_style"].currentData() or "solid"),
+                "line_width": float(controls["line_width"].value()),
+                "marker_size": float(controls["marker_size"].value()),
+            }
+        return {
+            "x_axis": self.combo_x.currentData(),
+            "y_axis": self.combo_y.currentData(),
+            "normalization": str(self.combo_norm.currentData() or "raw"),
+            "reference_rate": float(self.spin_reference_rate.value()),
+            "sigma": int(self.combo_sigma.currentData() or 1),
+            "wavelength": float(self.spin_wavelength.value()),
+            "spin_filter": str(self.combo_spin.currentData() or "split"),
+            "plot_style": str(self.combo_style.currentData() or "both"),
+            "log_x": bool(self.chk_log_x.isChecked()),
+            "log_y": bool(self.chk_log_y.isChecked()),
+            "show_errors": bool(self.chk_errors.isChecked()),
+            "show_legend": bool(self.chk_show_legend.isChecked()),
+            "show_data_panel": bool(self.chk_show_data_panel.isChecked()),
+            "axis_font_size": float(self.spin_axis_font_size.value()),
+            "waterfall_enabled": bool(self.chk_waterfall.isChecked()),
+            "waterfall_mode": str(self.combo_waterfall_mode.currentData() or "log"),
+            "waterfall_spacing": float(self.spin_waterfall_spacing.value()),
+            "shade_range": [float(self.shade_range[0]), float(self.shade_range[1])],
+            "symbol_mode": str(self.combo_symbol_mode.currentData() or "spin"),
+            "spin_styles": spin_styles,
+        }
+
+    def apply_session_state(self, state: dict[str, Any]) -> None:
+        """Restore ScanPlotView axes, processing, and chart display settings from a session dict."""
+        if not isinstance(state, dict):
+            return
+
+        widgets_to_block: list[QWidget] = [
+            self.combo_x,
+            self.combo_y,
+            self.combo_norm,
+            self.spin_reference_rate,
+            self.combo_sigma,
+            self.spin_wavelength,
+            self.spin_red_wavelength,
+            self.combo_spin,
+            self.combo_style,
+            self.chk_log_x,
+            self.chk_log_y,
+            self.chk_errors,
+            self.chk_show_legend,
+            self.chk_show_data_panel,
+            self.spin_axis_font_size,
+            self.chk_waterfall,
+            self.combo_waterfall_mode,
+            self.spin_waterfall_spacing,
+            self.combo_symbol_mode,
+        ]
+        for controls in self.spin_style_controls.values():
+            widgets_to_block.extend([
+                controls["colormap"],
+                controls["symbol"],
+                controls["line_style"],
+                controls["line_width"],
+                controls["marker_size"],
+            ])
+
+        blockers = [QSignalBlocker(w) for w in widgets_to_block]
+        try:
+            def _set_combo_data(combo: QComboBox, val: Any) -> None:
+                if val is None:
+                    return
+                idx = combo.findData(val)
+                if idx < 0 and isinstance(val, str):
+                    idx = combo.findText(val)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+
+            def _set_spin(spin: QDoubleSpinBox | QSpinBox, val: Any) -> None:
+                if type(val) in (int, float) and math.isfinite(val):
+                    if spin.minimum() <= val <= spin.maximum():
+                        spin.setValue(int(round(val)) if isinstance(spin, QSpinBox) else float(val))
+
+            _set_combo_data(self.combo_x, state.get("x_axis"))
+            _set_combo_data(self.combo_y, state.get("y_axis"))
+            _set_combo_data(self.combo_norm, state.get("normalization"))
+            _set_spin(self.spin_reference_rate, state.get("reference_rate"))
+            if type(state.get("sigma")) in (int, float) and math.isfinite(state["sigma"]):
+                _set_combo_data(self.combo_sigma, int(round(state["sigma"])))
+            _set_spin(self.spin_wavelength, state.get("wavelength"))
+            _set_spin(self.spin_red_wavelength, self.spin_wavelength.value())
+            _set_combo_data(self.combo_spin, state.get("spin_filter"))
+            _set_combo_data(self.combo_style, state.get("plot_style"))
+
+            if type(state.get("log_x")) is bool:
+                self.chk_log_x.setChecked(state["log_x"])
+            if type(state.get("log_y")) is bool:
+                self.chk_log_y.setChecked(state["log_y"])
+            if type(state.get("show_errors")) is bool:
+                self.chk_errors.setChecked(state["show_errors"])
+            if type(state.get("show_legend")) is bool:
+                self.chk_show_legend.setChecked(state["show_legend"])
+            if type(state.get("show_data_panel")) is bool:
+                self.chk_show_data_panel.setChecked(state["show_data_panel"])
+
+            _set_spin(self.spin_axis_font_size, state.get("axis_font_size"))
+
+            if type(state.get("waterfall_enabled")) is bool:
+                self.chk_waterfall.setChecked(state["waterfall_enabled"])
+            _set_combo_data(self.combo_waterfall_mode, state.get("waterfall_mode"))
+            _set_spin(self.spin_waterfall_spacing, state.get("waterfall_spacing"))
+
+            shades = state.get("shade_range")
+            if (
+                isinstance(shades, (list, tuple))
+                and len(shades) == 2
+                and all(type(v) in (int, float) and math.isfinite(v) for v in shades)
+                and 0.0 <= float(shades[0]) <= float(shades[1]) <= 1.0
+            ):
+                self.shade_range = (float(shades[0]), float(shades[1]))
+                for controls in self.spin_style_controls.values():
+                    controls["preview"].setRange(*self.shade_range)
+
+            _set_combo_data(self.combo_symbol_mode, state.get("symbol_mode"))
+
+            spin_styles = state.get("spin_styles")
+            if isinstance(spin_styles, dict):
+                for spin, cfg in spin_styles.items():
+                    controls = self.spin_style_controls.get(spin)
+                    if controls is None or not isinstance(cfg, dict):
+                        continue
+                    cmap = cfg.get("colormap")
+                    if isinstance(cmap, str):
+                        idx = controls["colormap"].findText(cmap)
+                        if idx >= 0:
+                            controls["colormap"].setCurrentIndex(idx)
+                    _set_combo_data(controls["symbol"], cfg.get("symbol"))
+                    _set_combo_data(controls["line_style"], cfg.get("line_style"))
+                    _set_spin(controls["line_width"], cfg.get("line_width"))
+                    _set_spin(controls["marker_size"], cfg.get("marker_size"))
+        finally:
+            del blockers
+
+        wf_on = self.chk_waterfall.isChecked()
+        self.combo_waterfall_mode.setEnabled(wf_on)
+        self.spin_waterfall_spacing.setEnabled(wf_on)
+        self.bottom_tabs.setVisible(self.chk_show_data_panel.isChecked())
+        self._on_axis_or_setting_changed()

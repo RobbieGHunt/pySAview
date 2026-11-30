@@ -166,7 +166,17 @@ class FlowLayout(QLayout):
             eff_w, eff_h = self._item_effective_size(item)
             if self._is_horizontally_ignored(item):
                 widget = item.widget()
-                item_w = max(0, widget.minimumWidth()) if widget is not None else 0
+                min_w = max(0, widget.minimumWidth()) if widget is not None else 0
+                if min_w > 0:
+                    item_w = min_w
+                elif widget is not None:
+                    hint_w = max(0, widget.sizeHint().width())
+                    if hint_w > 0:
+                        item_w = min(hint_w, avail_w) if avail_w > 0 else hint_w
+                    else:
+                        item_w = min(80, avail_w) if avail_w > 0 else 0
+                else:
+                    item_w = 0
             else:
                 item_w = eff_w
             item_h = eff_h
@@ -277,6 +287,15 @@ def fit_combo_popup(combo: QComboBox) -> None:
     """Ensure a compact QComboBox's popup view can display its longest item label cleanly."""
     if combo.count() <= 0:
         return
+    combo.ensurePolished()
     fm = combo.fontMetrics()
     widest = max(fm.horizontalAdvance(combo.itemText(i)) for i in range(combo.count()))
     combo.view().setMinimumWidth(widest + 36)
+
+
+def refresh_combo_popups(root: QWidget) -> None:
+    """Re-run ``fit_combo_popup`` on ``root`` (if a QComboBox) and all QComboBox descendants."""
+    if isinstance(root, QComboBox):
+        fit_combo_popup(root)
+    for combo in root.findChildren(QComboBox):
+        fit_combo_popup(combo)

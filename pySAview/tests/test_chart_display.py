@@ -1,5 +1,32 @@
+import json
+import re
+import numpy as np
+import pytest
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QComboBox, QHeaderView, QLabel, QPushButton, QSizePolicy, QWidget
+
+from pySAview.core.models import ScanVariable
+from pySAview.ui.flow_layout import FlowContainer, configure_compact_combo, fit_combo_popup, refresh_combo_popups
 from pySAview.ui.scan_plot_view import ScanPlotView
+from pySAview.ui.theme import (
+    DARK_THEME,
+    LIGHT_THEME,
+    SEMANTIC_COLORS_DARK,
+    SEMANTIC_COLORS_LIGHT,
+    build_theme,
+    semantic_colors,
+)
 from pySAview.tests.test_processing_ui import scan
+
+
+def _contrast_ratio(hex_a: str, hex_b: str) -> float:
+    def _lum(hx: str) -> float:
+        r, g, b = (int(hx[i : i + 2], 16) / 255.0 for i in (1, 3, 5))
+        lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in (r, g, b)]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    la, lb = _lum(hex_a), _lum(hex_b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
 
 
 def test_data_panel_collapse_keeps_data_and_expands_chart(qtbot):
@@ -57,3 +84,252 @@ def test_axis_titles_keep_text_units_and_contrast(qtbot):
             assert axis.label.isVisible()
             assert axis.labelStyle["color"] == ("#f1f5f9" if dark else "#1e293b")
             assert axis.labelText in axis.label.toPlainText()
+
+
+def test_theme_focus_disabled_contrast_and_spinbox_scaling():
+    for name, qss in (("light", LIGHT_THEME), ("dark", DARK_THEME)):
+        # No bare outline: none without replacement
+        assert "outline: none" not in qss, f"Bare outline: none found in {name}"
+        # Visible focus rings on all required controls
+        for sel in (
+            "QPushButton:focus",
+            "QCheckBox:focus",
+            "QSlider:focus",
+            "QTabBar::tab:focus",
+            "QTreeWidget:focus",
+            "QTableWidget:focus",
+            "QListWidget:focus",
+        ):
+            assert sel in qss, f"Missing {sel} in {name}"
+        # Clear disabled states
+        for sel in (
+            "QPushButton:disabled",
+            "QComboBox:disabled",
+            "QSpinBox:disabled",
+            "QDoubleSpinBox:disabled",
+            "QLineEdit:disabled",
+            "QCheckBox:disabled",
+        ):
+            assert sel in qss, f"Missing {sel} in {name}"
+
+    # Light mode unselected tab contrast >= 7:1 (#334155 on #e2e8f0)
+    assert "color: #334155;" in LIGHT_THEME
+    assert _contrast_ratio("#334155", "#e2e8f0") >= 7.0
+
+    # WCAG 2.2 AA (>= 4.5:1) for all semantic text colors in both Light and Dark themes
+    for role in ("title", "section-title", "accent", "info", "muted", "warning", "error", "success"):
+        for bg in ("#ffffff", "#f8fafc", "#f1f5f9"):
+            assert _contrast_ratio(SEMANTIC_COLORS_LIGHT[role], bg) >= 4.5, f"Light {role} on {bg}"
+        for bg in ("#0b1120", "#0f172a", "#1e293b"):
+            assert _contrast_ratio(SEMANTIC_COLORS_DARK[role], bg) >= 4.5, f"Dark {role} on {bg}"
+
+    # Overillumination curve meets >= 3:1 graphical contrast (and >= 4.5:1!) on plot backgrounds
+    assert SEMANTIC_COLORS_LIGHT["overillumination"] == "#b45309"
+    assert _contrast_ratio(SEMANTIC_COLORS_LIGHT["overillumination"], "#ffffff") >= 3.0
+    assert _contrast_ratio(SEMANTIC_COLORS_DARK["overillumination"], "#0b1120") >= 3.0
+
+    # Dynamic spinbox button height & collision-free font-size scaling across 9..24px
+    for is_dark in (False, True):
+        for base in (9, 12, 13, 14, 18, 24):
+            built = build_theme(is_dark, base)
+            expected_title = max(10, base + 1)
+            expected_small = max(8, base - 2)
+            expected_spin_h = 14 if base == 13 else max(12, int(round(6 + 0.65 * base)))
+            assert f"QWidget {{\n    font-family:" in built
+            assert f"font-size: {base}px;" in built
+            assert f"font-size: {expected_title}px;" in built
+            assert f"font-size: {expected_small}px;" in built
+            assert f"height: {expected_spin_h}px;" in built
+
+
+def test_flow_layout_wraps_ignored_zero_min_width_and_refreshes_combo_popups(qtbot, qapp):
+    host = FlowContainer(margin=0, h_spacing=6, v_spacing=4)
+    qtbot.addWidget(host)
+    for idx in range(4):
+        btn = QPushButton(f"Tool {idx}")
+        btn.setFixedWidth(70)
+        host.addWidget(btn)
+    coords = QLabel("Cursor: (X: 0.1234, Y: 5.678e-3)")
+    coords.setMinimumWidth(0)
+    coords.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    host.addWidget(coords)
+
+    # Width leaves only ~10px after 4*70 + 3*6 = 298px -> coords MUST wrap to row 2 instead of collapsing to 0..10px!
+    host.resize(310, 120)
+    host.show()
+    qapp.processEvents()
+    first_btn = host.flow_layout.itemAt(0).widget()
+    assert coords.y() >= first_btn.geometry().bottom()
+    assert coords.width() >= 200
+
+    # refresh_combo_popups recomputes popup min width after a live UI font increase
+    prev_qss = qapp.styleSheet()
+    try:
+        box = QWidget()
+        qtbot.addWidget(box)
+        combo = configure_compact_combo(QComboBox(box), min_chars=8)
+        combo.addItem("Long Reflectivity Channel Label (Counts / Monitor1)")
+        qapp.setStyleSheet(build_theme(False, 11))
+        fit_combo_popup(combo)
+        small_w = combo.view().minimumWidth()
+
+        qapp.setStyleSheet(build_theme(False, 22))
+        refresh_combo_popups(box)
+        large_w = combo.view().minimumWidth()
+        assert large_w > small_w
+    finally:
+        qapp.setStyleSheet(prev_qss)
+
+
+def test_scan_plot_view_a11y_table_shortcuts_and_font_scaling(qtbot, qapp):
+    prev_qss = qapp.styleSheet()
+    try:
+        qapp.setStyleSheet(build_theme(False, 13))
+        view = ScanPlotView()
+        qtbot.addWidget(view)
+        view.resize(1100, 800)
+        data = scan()
+        data.variables["Flipper1"] = ScanVariable(3, "Flipper1", "F1", "", "", 0, False, np.array([0, 1, 0]))
+        view.add_scan(data)
+        view.show()
+        qapp.processEvents()
+
+        # No hardcoded inline font-size anywhere on child labels/buttons in ScanPlotView
+        for w in view.findChildren(QWidget):
+            assert not re.search(r"font-size\s*:", w.styleSheet()), f"Hardcoded font-size on {type(w).__name__}: {w.styleSheet()}"
+
+        # Title is not clipped to 44px max height
+        assert view.lbl_title.maximumHeight() > 100
+
+        # Live UI font scaling updates label pixel sizes cleanly
+        qapp.setStyleSheet(build_theme(False, 22))
+        view.set_theme(False)
+        qapp.processEvents()
+        view.lbl_title.ensurePolished()
+        assert view.lbl_title.font().pixelSize() >= 22
+
+        # Data table uses Interactive columns with horizontal scrollbar (not squished Stretch)
+        hdr = view.curve_data_table.horizontalHeader()
+        assert hdr.sectionResizeMode(0) == QHeaderView.ResizeMode.Interactive
+        assert view.curve_data_table.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+
+        # All 4 spin-family groups have distinct accessible names on every control
+        for ctrl_key in ("colormap", "preview", "symbol", "line_style", "line_width", "marker_size"):
+            names = {view.spin_style_controls[sp][ctrl_key].accessibleName() for sp in ("d", "u", "ud", "du")}
+            assert len(names) == 4 and all(names)
+
+        # Light Mode overillumination curve uses darkened WCAG >= 3:1 amber (#b45309)
+        view.chk_overillumination.setChecked(True)
+        view.chk_show_overill_curve.setChecked(True)
+        data.slit_defaults = (1.0, 1.0)
+        view._update_plot()
+        ovl_item = next(item for item in view.plot_widget.listDataItems() if "Overillumination" in (item.name() or ""))
+        assert ovl_item.opts["pen"].color().name().lower() == semantic_colors(False)["overillumination"]
+        view.set_theme(True)
+        ovl_item_dark = next(item for item in view.plot_widget.listDataItems() if "Overillumination" in (item.name() or ""))
+        assert ovl_item_dark.opts["pen"].color().name().lower() == semantic_colors(True)["overillumination"]
+
+        # View-scoped keyboard shortcuts work when plot has focus, and are guarded when spinbox/combo has focus
+        view.plot_widget.setFocus()
+        qapp.processEvents()
+        log_y_before = view.chk_log_y.isChecked()
+        view._run_view_shortcut(view.chk_log_y.toggle)
+        assert view.chk_log_y.isChecked() != log_y_before
+
+        log_x_before = view.chk_log_x.isChecked()
+        view._run_view_shortcut(view.chk_log_x.toggle)
+        assert view.chk_log_x.isChecked() != log_x_before
+
+        x_before = view.combo_x.currentData()
+        view._run_view_shortcut(view._toggle_theta_q)
+        assert view.combo_x.currentData() != x_before
+
+        # Focused spinbox or combo blocks shortcut execution
+        view.spin_wavelength.setVisible(True)
+        view.spin_wavelength.setFocus()
+        qapp.processEvents()
+        log_y_locked = view.chk_log_y.isChecked()
+        view._run_view_shortcut(view.chk_log_y.toggle)
+        assert view.chk_log_y.isChecked() == log_y_locked
+
+        view.combo_x.setFocus()
+        qapp.processEvents()
+        x_locked = view.combo_x.currentData()
+        view._run_view_shortcut(view._toggle_theta_q)
+        assert view.combo_x.currentData() == x_locked
+    finally:
+        qapp.setStyleSheet(prev_qss)
+
+
+def test_scan_plot_view_session_state_roundtrip(qtbot):
+    first = ScanPlotView()
+    qtbot.addWidget(first)
+    data = scan("session_scan.nxs")
+    data.variables["Flipper1"] = ScanVariable(3, "Flipper1", "F1", "", "", 0, False, np.array([0, 1, 0]))
+    first.add_scan(data)
+
+    first.combo_x.setCurrentIndex(first.combo_x.findData("Q"))
+    first.combo_y.setCurrentIndex(first.combo_y.findData("Detector1"))
+    first.combo_norm.setCurrentIndex(first.combo_norm.findData("monitor_time"))
+    first.spin_reference_rate.setValue(2500.0)
+    first.combo_sigma.setCurrentIndex(first.combo_sigma.findData(3))
+    first.spin_wavelength.setValue(4.95)
+    first.combo_spin.setCurrentIndex(first.combo_spin.findData("flipper1"))
+    first.combo_style.setCurrentIndex(first.combo_style.findData("points"))
+    first.chk_log_x.setChecked(True)
+    first.chk_log_y.setChecked(False)
+    first.chk_errors.setChecked(False)
+    first.chk_show_legend.setChecked(False)
+    first.chk_show_data_panel.setChecked(False)
+    first.chk_waterfall.setChecked(True)
+    first.combo_waterfall_mode.setCurrentIndex(first.combo_waterfall_mode.findData("linear"))
+    first.spin_waterfall_spacing.setValue(2.5)
+    first._on_shade_range_changed(0.25, 0.85)
+    first.combo_symbol_mode.setCurrentIndex(first.combo_symbol_mode.findData("scan"))
+    first.spin_style_controls["u"]["colormap"].setCurrentText("viridis")
+    first.spin_style_controls["u"]["symbol"].setCurrentIndex(first.spin_style_controls["u"]["symbol"].findData("star"))
+    first.spin_style_controls["u"]["line_style"].setCurrentIndex(first.spin_style_controls["u"]["line_style"].findData("dashed"))
+    first.spin_style_controls["u"]["line_width"].setValue(3.5)
+    first.spin_style_controls["u"]["marker_size"].setValue(8.0)
+
+    state = first.get_session_state()
+    # Must be strictly JSON-serializable with allow_nan=False
+    serialized = json.dumps(state, allow_nan=False)
+    reloaded = json.loads(serialized)
+
+    second = ScanPlotView()
+    qtbot.addWidget(second)
+    second.add_scan(data)
+    second.apply_session_state(reloaded)
+
+    assert second.combo_x.currentData() == "Q"
+    assert second.combo_y.currentData() == "Detector1"
+    assert second.combo_norm.currentData() == "monitor_time"
+    assert second.spin_reference_rate.value() == pytest.approx(2500.0)
+    assert second.combo_sigma.currentData() == 3
+    assert second.spin_wavelength.value() == pytest.approx(4.95)
+    assert second.spin_red_wavelength.value() == pytest.approx(4.95)
+    assert second.combo_spin.currentData() == "flipper1"
+    assert second.combo_style.currentData() == "points"
+    assert second.chk_log_x.isChecked() is True
+    assert second.chk_log_y.isChecked() is False
+    assert second.chk_errors.isChecked() is False
+    assert second.chk_show_legend.isChecked() is False
+    assert second.chk_show_data_panel.isChecked() is False
+    assert second.bottom_tabs.isHidden()
+    assert second.chk_waterfall.isChecked() is True
+    assert second.combo_waterfall_mode.isEnabled()
+    assert second.combo_waterfall_mode.currentData() == "linear"
+    assert second.spin_waterfall_spacing.value() == pytest.approx(2.5)
+    assert second.shade_range == pytest.approx((0.25, 0.85))
+    assert second.combo_symbol_mode.currentData() == "scan"
+    assert second.spin_style_controls["u"]["colormap"].currentText() == "viridis"
+    assert second.spin_style_controls["u"]["symbol"].currentData() == "star"
+    assert second.spin_style_controls["u"]["line_style"].currentData() == "dashed"
+    assert second.spin_style_controls["u"]["line_width"].value() == pytest.approx(3.5)
+    assert second.spin_style_controls["u"]["marker_size"].value() == pytest.approx(8.0)
+
+    # Malformed / out-of-range session state is ignored cleanly without crashing
+    second.apply_session_state({"shade_range": [-1, 9], "wavelength": -5, "spin_styles": "bad"})
+    assert second.shade_range == pytest.approx((0.25, 0.85))
+    assert second.spin_wavelength.value() == pytest.approx(4.95)

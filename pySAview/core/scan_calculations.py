@@ -7,12 +7,13 @@ normalization, and spin-state index splitting) live in
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
 
-from pySAview.core.curve_colors import DATASET_SYMBOLS, spin_palette
+from pySAview.core.curve_colors import DATASET_SYMBOLS, resolve_curve_symbol, spin_palette
 from pySAview.core.reduction.kinematics import compute_q
 from pySAview.core.reduction.normalization import normalize_signal
 from pySAview.core.reduction.polarization import split_indices_by_flipper
@@ -112,6 +113,8 @@ def split_by_flipper(
     shade_range: tuple[float, float] | None = None,
     dark: bool = False,
     flipper2_data: np.ndarray | None = None,
+    symbol_mode: str = "spin",
+    spin_symbols: Mapping[str | None, str] | None = None,
 ) -> list[PlottedCurve]:
     """Split X and Y curves by spin state (2-channel Flipper1 or 4-channel Flipper1+Flipper2).
 
@@ -133,7 +136,6 @@ def split_by_flipper(
         dark=dark,
         shade_range=shade_range,
     )
-    symbol = DATASET_SYMBOLS[palette_index % len(DATASET_SYMBOLS)]
     color_map = {
         "d": pal["down"],
         "dd": pal["dd"],
@@ -150,6 +152,12 @@ def split_by_flipper(
         x_data, flipper_data, spin_mode=spin_mode, flipper2_data=flipper2_data
     ):
         is_all = spin_key is None
+        symbol = resolve_curve_symbol(
+            spin_key,
+            palette_index,
+            symbol_mode=symbol_mode,
+            spin_symbols=spin_symbols,
+        )
         curves.append(
             PlottedCurve(
                 label=f"{prefix}{label}",

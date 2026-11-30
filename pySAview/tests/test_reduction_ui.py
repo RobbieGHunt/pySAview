@@ -305,3 +305,88 @@ def test_overillumination_offset_resolution_trimming_and_exports(window, dialogs
 
     # Source NeXus file is strictly untouched byte-for-byte
     assert _sha256(EXAMPLE_5572) == source_hash_before
+
+
+def test_reset_reduction_copy_feedback_and_wavelength_sync(qtbot, window):
+    charts = window.view_charts
+    det = window.view_detector
+    offspec = window.view_offspec
+    scan_5572 = window.loaded_scans[str(EXAMPLE_5572)]
+
+    # Plain user-facing wording on scale factor tooltip (no engineering jargon)
+    assert "deferred" not in charts.chk_scale_factor.toolTip().lower()
+    assert "plateau" in charts.chk_scale_factor.toolTip().lower()
+    assert "pySAred 1.5.3" in charts.lbl_uncertainty_info.text()
+
+    # Wavelength is visible & editable on Reduction tab even when X axis is 'th', and synced bidirectionally
+    charts.combo_x.setCurrentIndex(charts.combo_x.findData("th"))
+    charts.control_tabs.setCurrentIndex(1)
+    assert not charts.spin_red_wavelength.isHidden()
+    charts.spin_red_wavelength.setValue(4.85)
+    assert charts.spin_wavelength.value() == pytest.approx(4.85)
+    charts.spin_wavelength.setValue(5.21)
+    assert charts.spin_red_wavelength.value() == pytest.approx(5.21)
+
+    # Copy with no other raw scans checked shows clear non-blocking status feedback
+    charts.btn_copy_reduction.click()
+    assert not charts.lbl_red_feedback.isHidden()
+    assert "no other raw scans checked" in charts.lbl_red_feedback.text().lower()
+
+    # Loading a pre-reduced scan alongside raw scan: Copy skips pre-reduced scan cleanly
+    example_5560_summary = EXAMPLE_5572.parent / "005560_SFM_Data_reduction_summary.txt"
+    assert window.load_file(example_5560_summary)
+    window.set_active_file(EXAMPLE_5572)
+    flist = window.session_files_view.list_files
+    for row in range(flist.count()):
+        flist.item(row).setCheckState(Qt.CheckState.Checked)
+    charts.chk_overillumination.setChecked(True)
+    charts.btn_copy_reduction.click()
+    assert "pre-reduced" in charts.lbl_red_feedback.text().lower()
+
+    # Now add a second raw scan -> Copy targets only the raw scan and reports count
+    assert window.load_file(EXAMPLE_5594)
+    window.set_active_file(EXAMPLE_5572)
+    for row in range(flist.count()):
+        flist.item(row).setCheckState(Qt.CheckState.Checked)
+    charts.btn_copy_reduction.click()
+    assert "copied reduction settings to 1 checked scan" in charts.lbl_red_feedback.text().lower()
+    assert "pre-reduced" in charts.lbl_red_feedback.text().lower()
+    assert window.loaded_scans[str(EXAMPLE_5594)].reduction_params.overillumination is True
+
+    # Reset Reduction Settings resets active scan defaults, clears working_bkg_counts, and emits sync signals
+    charts.spin_sample_length.setValue(22.0)
+    charts.chk_subtract_bkg.setChecked(True)
+    charts.spin_red_curvature.setValue(0.03)
+    charts.spin_theta_offset.setValue(0.02)
+    charts.chk_scale_factor.setChecked(True)
+    charts.spin_scale_factor.setValue(5.0)
+    charts.spin_skip_left.setValue(2)
+    charts.chk_remove_zeros.setChecked(True)
+
+    curv_emitted: list[str] = []
+    bkg_emitted: list[str] = []
+    charts.curvature_changed.connect(curv_emitted.append)
+    charts.background_toggled.connect(bkg_emitted.append)
+
+    charts.btn_reset_reduction.click()
+
+    p = scan_5572.reduction_params
+    assert p.overillumination is False
+    assert p.sample_length_mm == pytest.approx(50.0)
+    assert p.subtract_background is False
+    assert p.curvature_rad == pytest.approx(0.0)
+    assert p.theta_offset_deg == pytest.approx(0.0)
+    assert p.use_scale_factor is False
+    assert p.scale_factor == pytest.approx(1.0)
+    assert p.skip_left == 0
+    assert p.remove_zeros is False
+    assert p.bkg_x_bounds is not None and p.bkg_roi_bounds is not None
+    assert scan_5572.working_bkg_counts is None
+    assert charts.chk_overillumination.isChecked() is False
+    assert charts.spin_red_curvature.value() == pytest.approx(0.0)
+    assert charts.chk_subtract_bkg.isChecked() is False
+    assert curv_emitted == [scan_5572.file_path]
+    assert bkg_emitted == [scan_5572.file_path]
+    assert det.chk_enable_bkg.isChecked() is False
+    assert offspec.spin_curvature.value() == pytest.approx(0.0)
+    assert "reset" in charts.lbl_red_feedback.text().lower()

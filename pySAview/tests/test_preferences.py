@@ -17,6 +17,8 @@ def test_preferences_roundtrip_empty_workspace(qtbot, tmp_path):
     chart.chk_show_data_panel.setChecked(False)
     chart.spin_axis_font_size.setValue(17)
     chart.spin_style_controls["d"]["marker_size"].setValue(9)
+    chart.spin_style_controls["u"]["symbol"].setCurrentIndex(chart.spin_style_controls["u"]["symbol"].findData("star"))
+    chart.combo_symbol_mode.setCurrentIndex(chart.combo_symbol_mode.findData("scan"))
     chart._on_shade_range_changed(.2, .8)
     chart.combo_norm.setCurrentIndex(chart.combo_norm.findData("monitor"))
     chart.chk_waterfall.setChecked(True)
@@ -36,6 +38,8 @@ def test_preferences_roundtrip_empty_workspace(qtbot, tmp_path):
     assert restored.bottom_tabs.isHidden()
     assert restored.spin_axis_font_size.value() == 17
     assert restored.spin_style_controls["d"]["marker_size"].value() == 9
+    assert restored.spin_style_controls["u"]["symbol"].currentData() == "star"
+    assert restored.combo_symbol_mode.currentData() == "scan"
     assert restored.shade_range == (.2, .8)
     assert restored.combo_norm.currentData() == "monitor"
     assert restored.chk_waterfall.isChecked()
@@ -63,7 +67,7 @@ def test_invalid_preferences_use_defaults(qtbot, tmp_path):
     assert window.view_charts.spin_wavelength.value() == 5.21
     assert window.view_charts.combo_norm.currentData() == "raw"
     assert window.view_charts.combo_up_colormap.currentText() == "Reds"
-    assert window.view_charts.shade_range == (0., 1.)
+    assert window.view_charts.shade_range == (0.35, 0.90)
 
 
 def test_startup_only_opens_explicit_file(monkeypatch):
@@ -300,6 +304,10 @@ def test_reset_preferences_restores_defaults_without_losing_scans_or_rois(qtbot,
         assert win.auto_refresh_enabled is False
         assert win.auto_refresh_interval_s == 30
         assert win.export_prefs == ExportPreferences()
+        assert win.view_charts.shade_range == (0.35, 0.90)
+        assert win.view_charts.combo_symbol_mode.currentData() == "spin"
+        assert win.view_charts.spin_style_controls["u"]["symbol"].currentData() == "o"
+        assert win.view_charts.spin_style_controls["d"]["symbol"].currentData() == "s"
         # Loaded scan and its working ROI are completely preserved
         assert key in win.loaded_scans
         assert win.loaded_scans[key].working_detector_roi == custom_roi
