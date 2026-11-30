@@ -654,10 +654,12 @@ def test_offspec_map_all_modes_stay_upright_during_pan_and_zoom(qtbot, window, a
     a_box = after[ys, xs, :3].astype(float)
     # 8x8 block averaging removes sub-pixel rasterization jitter on sparse 1-px Poisson speckles
     # while staying sharply sensitive to any vertical/horizontal flip or displacement.
+    # Half-pixel nearest-neighbor column resampling (~2.55 detector cols/px) can reach ~6.2 MAD
+    # while flips exceed 17 MAD and drop correlation from >0.95 to ~0.4-0.5.
     bh, bw = (d_box.shape[0] // 8) * 8, (d_box.shape[1] // 8) * 8
     d_blk = d_box[:bh, :bw].reshape(bh // 8, 8, bw // 8, 8, 3).mean(axis=(1, 3))
     a_blk = a_box[:bh, :bw].reshape(bh // 8, 8, bw // 8, 8, 3).mean(axis=(1, 3))
-    assert np.mean(np.abs(d_blk - a_blk)) < 6.0
+    assert np.mean(np.abs(d_blk - a_blk)) < 8.0
     corr = float(np.corrcoef(d_blk.ravel(), a_blk.ravel())[0, 1])
     corr_vflip = float(np.corrcoef(d_blk[::-1].ravel(), a_blk.ravel())[0, 1])
     corr_hflip = float(np.corrcoef(d_blk[:, ::-1].ravel(), a_blk.ravel())[0, 1])
