@@ -71,7 +71,7 @@ pySAred 1.5.3:
    - **Auto (Plateau → 1)** estimates the total-external-reflection plateau below
      the critical edge `Q_c` (`R(Q_z < Q_c) = 1`) after active background,
      curvature, monitor/time, and overillumination corrections. It trims low-`Q`
-     direct-beam/`1/θ` blow-up spikes, detects the critical-edge drop, evaluates
+     transmitted-beam/`1/θ` blow-up spikes, detects the critical-edge drop, evaluates
      the pre-edge trend robustly via Theil–Sen regression (flagging sloped
      plateaus when overillumination is off or miscalibrated), and shares the region
      below `min(Q_c)` across spin channels on polarized scans.

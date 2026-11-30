@@ -9,7 +9,7 @@ onto an absolute ``R = 1`` scale.
 This standalone, pure-NumPy module estimates that plateau scale factor robustly
 even when:
 
-* Very-low-angle points contain a direct-beam / ``1/theta`` blow-up artifact
+* Very-low-angle points contain a transmitted-beam / ``1/theta`` blow-up artifact
   after overillumination division.
 * Overillumination correction was imperfect (wrong sample length or slight
   misalignment), leaving a gentle positive or negative slope across the
@@ -97,7 +97,7 @@ def _locate_pre_edge_window(
     ys = y[:n_end]
     y_med = _rolling_median_3(ys)
 
-    # 1. Skip any near-zero direct-beam / 1/theta blow-up artifact (typically Q < 0.0045 A^-1).
+    # 1. Skip any near-zero transmitted-beam / 1/theta blow-up artifact (typically Q < 0.0045 A^-1).
     start_idx = 0
     low_q_limit = 0.0048
     low_idx = np.flatnonzero(qs <= low_q_limit)

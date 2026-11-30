@@ -1,4 +1,4 @@
-"""UI modules for SuperADAM NeXus Explorer."""
+"""UI modules for pySAview."""
 
 from pySAview.ui.detector_view import DetectorView
 from pySAview.ui.file_structure_view import FileStructureView

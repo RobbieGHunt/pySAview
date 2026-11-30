@@ -7,7 +7,7 @@ A ``.pysaview.h5`` file embeds:
 - Every pre-reduced pySAred scan's channel arrays, companion summary text, and
   structured metadata under ``/scans/scan_XXX/reduced/``.
 - Per-scan working ROI (fixed or tracked ``ROIRecord``), background ROI and
-  ``ReductionParams``, ``AngleCalibration`` (including ``DirectBeamFit``),
+  ``ReductionParams``, ``AngleCalibration`` (including ``TransmittedBeamFit``),
   checked/active scan selection, and UI ``view_state``.
 
 Original measurement files (``.nxs``, ``.dat``, ``.txt``) are strictly read-only
@@ -29,7 +29,7 @@ from typing import Any
 import h5py
 import numpy as np
 
-from pySAview.core.angle_calibration import AngleCalibration, DirectBeamFit
+from pySAview.core.angle_calibration import AngleCalibration, TransmittedBeamFit
 from pySAview.core.models import (
     PySAredSummary,
     ReducedChannelData,
@@ -279,7 +279,7 @@ def _deserialize_reduction_params(data: Mapping[str, Any] | None) -> ReductionPa
     )
 
 
-def _serialize_direct_beam_fit(fit: DirectBeamFit | None) -> dict[str, Any] | None:
+def _serialize_transmitted_beam_fit(fit: TransmittedBeamFit | None) -> dict[str, Any] | None:
     if fit is None:
         return None
     return {
@@ -297,10 +297,10 @@ def _serialize_direct_beam_fit(fit: DirectBeamFit | None) -> dict[str, Any] | No
     }
 
 
-def _deserialize_direct_beam_fit(data: Mapping[str, Any] | None) -> DirectBeamFit | None:
+def _deserialize_transmitted_beam_fit(data: Mapping[str, Any] | None) -> TransmittedBeamFit | None:
     if not data:
         return None
-    return DirectBeamFit(
+    return TransmittedBeamFit(
         slope_px_per_deg=float(data["slope_px_per_deg"]),
         intercept_px=float(data["intercept_px"]),
         rms_px=float(data["rms_px"]),
@@ -322,7 +322,7 @@ def _serialize_angle_calibration(cal: AngleCalibration | None) -> dict[str, Any]
         "deg_per_pixel": float(cal.deg_per_pixel),
         "x0": float(cal.x0),
         "sign": int(cal.sign),
-        "fit": _serialize_direct_beam_fit(cal.fit),
+        "fit": _serialize_transmitted_beam_fit(cal.fit),
         "deg_per_pixel_source": str(cal.deg_per_pixel_source),
         "x0_source": str(cal.x0_source),
         "fit_y_rows": None if cal.fit_y_rows is None else [int(cal.fit_y_rows[0]), int(cal.fit_y_rows[1])],
@@ -336,15 +336,19 @@ def _deserialize_angle_calibration(data: Mapping[str, Any] | None) -> AngleCalib
     if not data:
         return None
     fit_y = data.get("fit_y_rows")
+    source = str(data.get("deg_per_pixel_source", "transmitted-beam fit"))
+    if source == "direct-beam fit":
+        source = "transmitted-beam fit"
+    # AngleCalibration normalizes legacy mode="direct_beam" to "transmitted_beam".
     return AngleCalibration(
         deg_per_pixel=float(data["deg_per_pixel"]),
         x0=float(data["x0"]),
         sign=int(data["sign"]),
-        fit=_deserialize_direct_beam_fit(data.get("fit")),
-        deg_per_pixel_source=str(data.get("deg_per_pixel_source", "transmitted-beam fit")),
+        fit=_deserialize_transmitted_beam_fit(data.get("fit")),
+        deg_per_pixel_source=source,
         x0_source=str(data.get("x0_source", "specular peak")),
         fit_y_rows=None if fit_y is None else (int(fit_y[0]), int(fit_y[1])),
-        mode=str(data.get("mode", "direct_beam")),  # type: ignore[arg-type]
+        mode=str(data.get("mode", "transmitted_beam")),  # type: ignore[arg-type]
         sample_detector_distance_mm=float(data.get("sample_detector_distance_mm", 2500.0)),
         detector_width_mm=float(data.get("detector_width_mm", 300.0)),
     )

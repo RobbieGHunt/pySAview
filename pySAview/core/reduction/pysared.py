@@ -74,7 +74,7 @@ class ReductionParams:
     sample_length_mm: float = DEFAULT_SAMPLE_LENGTH_MM
     show_overillumination_curve: bool = False
 
-    # Manual scale factor (divide I and dI by scale_factor; Direct Beam deferred)
+    # Manual scale factor (divide I and dI by scale_factor; separate direct-beam scan normalization deferred)
     use_scale_factor: bool = False
     scale_factor: float = 1.0
 

@@ -76,7 +76,7 @@ class CurveStats:
 
 def compute_normalized_y(
     y_data: np.ndarray,
-    norm_mode: Literal["raw", "monitor", "time", "monitor_time", "monitor_cps"] = "raw",
+    norm_mode: Literal["raw", "monitor", "time", "monitor_cps", "monitor_time"] = "raw",
     monitor_data: np.ndarray | None = None,
     time_data: np.ndarray | None = None,
     scale_monitor: bool = False,

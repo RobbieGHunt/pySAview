@@ -313,3 +313,37 @@ def test_reset_preferences_restores_defaults_without_losing_scans_or_rois(qtbot,
         assert win.loaded_scans[key].working_detector_roi == custom_roi
     finally:
         win.close()
+
+
+def test_legacy_preference_keys_values_and_unload_aliases(qtbot, tmp_path):
+    """Legacy QSettings keys/values migrate cleanly and unload/close aliases stay wired."""
+    settings = QSettings(str(tmp_path / "legacy_prefs.ini"), QSettings.Format.IniFormat)
+    settings.setValue(
+        "preferences",
+        json.dumps(
+            dict(
+                version=1,
+                controls={
+                    "combo_norm": "monitor_time",
+                    "offspec/combo_y_axis": "q",
+                },
+            )
+        ),
+    )
+    window = MainWindow(settings=settings)
+    qtbot.addWidget(window)
+    try:
+        assert window.view_charts.combo_norm.currentData() == "monitor_cps"
+        assert window.view_offspec.combo_axes.currentData() == "q"
+
+        # Unload / Close backward-compatible aliases stay synchronized
+        assert window.act_unload_file is window.act_close_file
+        assert window.unload_active_file == window.close_active_file
+        assert window.session_files_view.btn_unload is window.session_files_view.btn_close
+        fired = []
+        window.session_files_view.close_requested.connect(lambda: fired.append("close"))
+        window.session_files_view.unload_requested.connect(lambda: fired.append("unload"))
+        window.session_files_view.btn_unload.click()
+        assert len(fired) == 2 and set(fired) == {"unload", "close"}
+    finally:
+        window.close()

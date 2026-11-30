@@ -79,7 +79,7 @@ For full mathematical formulas and verification notes, see [Data Reduction (pySA
    - For **Spin asymmetry**, **Counts / Monitor1** is recommended to correct for u/d monitor drift; adjust the low-count blanking threshold (display-only; exported tables are unblanked).
 4. **Choose Axes & Angle Calibration:**
    - **`X pixel vs θ`** (default, exact `θ` strips) or **`X pixel vs point`**.
-   - **`α_i vs α_f`** or **`Qx vs Qz`**: calibrated automatically per scan from the transmitted direct beam (**Transmitted-beam fit**, default — check the fit summary in the Calibration panel and confirm the dotted magenta direct-beam line and dash-dot specular line match the data). To match classic pySAred flat-detector geometry instead, switch to **pySAred geometry** and enter manual sample-to-detector distance `L` (default `2500 mm`) and detector width `W` (`300 mm`).
+   - **`α_i vs α_f`** or **`Qx vs Qz`**: calibrated automatically per scan from the transmitted beam (**Transmitted-beam fit**, default — check the fit summary in the Calibration panel and confirm the dotted magenta transmitted-beam line and dash-dot specular line match the data). To match classic pySAred flat-detector geometry instead, switch to **pySAred geometry** and enter manual sample-to-detector distance `L` (default `2500 mm`) and detector width `W` (`300 mm`).
 5. **Display options:**
    - Default colormap is **`viridis`** (`RdBu_r` diverging in Spin Asymmetry mode). Toggle **Log Scale** for intensity maps.
    - In `α_i vs α_f` and `Qx vs Qz`, tick **Smooth** (radius `σ = 0.0–4.0 px`) for display-only inverse-bilinear re-binning with edge-preserving bilateral denoising (eliminates flat-quad boxing without modifying numerical cuts or TSV exports).

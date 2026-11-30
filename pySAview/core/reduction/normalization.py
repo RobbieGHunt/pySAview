@@ -125,7 +125,8 @@ def normalize_signal(data, mode="raw", *, monitor=None, time=None,
                      numerator_is_monitor=False, input_units="counts", sigma_level=2):
     """Prepare values, uncertainty bounds, and reasons for excluded points.
 
-    raw: N; time: N/t; monitor: N/M; monitor_time: fixed_rate*N/M.
+    raw: N; time: N/t; monitor: N/M; monitor_cps (legacy alias monitor_time):
+    fixed_rate * N/M (does not divide by dwell time).
     The fixed rate is an exact display convention, shared across all scans.
     No mode falls back and no denominator is replaced by a fabricated value.
     """

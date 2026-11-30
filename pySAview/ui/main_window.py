@@ -1,4 +1,4 @@
-"""Main Window for SuperADAM NeXus Explorer with Lucide icons and sleek modern tabs."""
+"""Main Window for pySAview with Lucide icons and sleek modern tabs."""
 
 from __future__ import annotations
 
@@ -217,7 +217,7 @@ class MainWindow(QMainWindow):
         self.session_files_view.minimized_changed.connect(self._on_sidebar_minimized_changed)
         self.session_files_view.open_requested.connect(self._on_action_open)
         self.session_files_view.add_requested.connect(self._on_action_add)
-        self.session_files_view.close_requested.connect(self.close_active_file)
+        self.session_files_view.unload_requested.connect(self.unload_active_file)
         self.session_files_view.set_import_folder_requested.connect(self._on_action_set_import_folder)
         self.session_files_view.refresh_import_folder_requested.connect(self.refresh_import_directory)
         self.session_files_view.clear_import_folder_requested.connect(self.clear_import_directory)
@@ -333,11 +333,13 @@ class MainWindow(QMainWindow):
 
         menu_file.addSeparator()
 
-        self.act_close_file = QAction("&Unload Active File", self)
-        self.act_close_file.setShortcut(QKeySequence.StandardKey.Close)
-        self.act_close_file.setToolTip("Unload the active scan from the session")
-        self.act_close_file.triggered.connect(self.close_active_file)
-        menu_file.addAction(self.act_close_file)
+        self.act_unload_file = QAction("&Unload Active File", self)
+        self.act_unload_file.setShortcut(QKeySequence.StandardKey.Close)
+        self.act_unload_file.setToolTip("Unload the active scan from the session")
+        self.act_unload_file.triggered.connect(self.unload_active_file)
+        menu_file.addAction(self.act_unload_file)
+        # Backward-compatible alias for older code/tests referencing the former "Close" name.
+        self.act_close_file = self.act_unload_file
 
         self.act_unload_all = QAction("Unload &All Files", self)
         self.act_unload_all.setToolTip("Unload every scan from the current session")
@@ -407,7 +409,7 @@ class MainWindow(QMainWindow):
         act_tab3.triggered.connect(lambda: self.tabs.setCurrentIndex(3))
         menu_view.addAction(act_tab3)
 
-        act_tab4 = QAction("Metadata Tab", self)
+        act_tab4 = QAction("Metadata & Motors Tab", self)
         act_tab4.setShortcut(QKeySequence("Ctrl+5"))
         act_tab4.triggered.connect(lambda: self.tabs.setCurrentIndex(4))
         menu_view.addAction(act_tab4)
@@ -598,7 +600,7 @@ class MainWindow(QMainWindow):
         self.act_clear_import_dir.setIcon(icons.get_icon("x_circle", is_dark=is_d))
         self.act_open_example.setIcon(icons.get_icon("sparkles", is_dark=is_d))
         self.act_open_example_reduced.setIcon(icons.get_icon("sparkles", is_dark=is_d))
-        self.act_close_file.setIcon(icons.get_icon("x_circle", is_dark=is_d))
+        self.act_unload_file.setIcon(icons.get_icon("x_circle", is_dark=is_d))
         self.act_unload_all.setIcon(icons.get_icon("x_circle", is_dark=is_d))
         self.act_reload.setIcon(icons.get_icon("rotate_cw", is_dark=is_d))
         self.act_preferences.setIcon(icons.get_icon("sliders", is_dark=is_d))
@@ -774,10 +776,10 @@ class MainWindow(QMainWindow):
             off.spin_y0,
             off.spin_y1,
             off.combo_norm,
-            off.combo_y_axis,
+            off.combo_axes,
             off.chk_log,
             off.chk_show_roi,
-            off.chk_show_db,
+            off.chk_show_ref_lines,
             off.combo_cmap,
             off.chk_smooth_map,
             off.spin_smooth_sigma,
@@ -2283,8 +2285,8 @@ class MainWindow(QMainWindow):
                 f"Active: {display} {size_tag}  |  Run: {run_str}  |  Steps: {n_steps}  |  Total Loaded: {n_total}"
             )
 
-    def close_active_file(self) -> None:
-        """Close the currently active file from the explorer session."""
+    def unload_active_file(self) -> None:
+        """Unload the currently active file from the current pySAview session."""
         key = self._active_scan_key or (str(self.active_file_path) if self.active_file_path else None)
         if key is None:
             return
@@ -2324,6 +2326,9 @@ class MainWindow(QMainWindow):
             self.view_charts.set_active_scan(None)
             self._update_window_title()
             self.status_bar.showMessage("Ready. Open NeXus (.nxs) or pySAred reduced (.dat / summary .txt) files to begin.")
+
+    # Backward-compatible alias for older callers/tests referencing the former "close" name.
+    close_active_file = unload_active_file
 
     def _update_file_combo(self) -> None:
         self.combo_active_file.blockSignals(True)

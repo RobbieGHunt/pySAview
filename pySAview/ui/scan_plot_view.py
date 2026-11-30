@@ -223,7 +223,7 @@ class ScanPlotView(QWidget):
         self.combo_norm.addItem("Raw Counts (counts)", "raw")
         self.combo_norm.addItem("Counts / Monitor1 (unscaled ratio)", "monitor")
         self.combo_norm.addItem("Normalized to Time (cps)", "time")
-        self.combo_norm.addItem("Monitor norm. cps", "monitor_time")
+        self.combo_norm.addItem("Monitor norm. cps", "monitor_cps")
         self.combo_norm.setItemData(
             self.combo_norm.count() - 1,
             "Counts / Monitor1 × a fixed reference monitor rate (monitor counts/s): counts per second "
@@ -802,7 +802,7 @@ class ScanPlotView(QWidget):
         ovl_layout.addWidget(self.chk_show_overill_curve)
         layout.addWidget(grp_ovl)
 
-        # 2. Skip Points & Trimming (directly below overillumination for direct-beam overlap)
+        # 2. Skip Points & Trimming (directly below overillumination for transmitted-beam overlap)
         grp_trim = QGroupBox("Skip Points & Trimming")
         grp_trim.setMinimumSize(0, 0)
         trim_layout = QVBoxLayout(grp_trim)
@@ -1986,7 +1986,7 @@ class ScanPlotView(QWidget):
         if hasattr(self, "spin_red_wavelength") and abs(self.spin_red_wavelength.value() - self.spin_wavelength.value()) > 1e-9:
             with QSignalBlocker(self.spin_red_wavelength):
                 self.spin_red_wavelength.setValue(self.spin_wavelength.value())
-        is_reference = self.combo_norm.currentData() == "monitor_time"
+        is_reference = self.combo_norm.currentData() in ("monitor_cps", "monitor_time")
         self.lbl_reference_rate.setVisible(is_reference)
         self.spin_reference_rate.setVisible(is_reference)
 
@@ -2205,7 +2205,7 @@ class ScanPlotView(QWidget):
 
                 mon_var = scan.variables.get("Monitor1")
                 time_var = scan.variables.get("Count", scan.variables.get("Time"))
-                if norm_mode in ("monitor", "monitor_time") and mon_var is not None and not is_count_channel(mon_var.name, mon_var.unit):
+                if norm_mode in ("monitor", "monitor_cps", "monitor_time") and mon_var is not None and not is_count_channel(mon_var.name, mon_var.unit):
                     raise ValueError("Monitor1 is not a count channel")
                 if norm_mode == "time" and time_var is not None and canonical_unit(time_var.unit) != "s":
                     raise ValueError("dwell-time channel must have units of seconds")
@@ -2325,7 +2325,9 @@ class ScanPlotView(QWidget):
                     curve.uncertainty_method = result.method
                     curve.source_path = scan.file_path
                     curve.normalization = norm_mode
-                    curve.reference_monitor_rate = self.spin_reference_rate.value() if norm_mode == "monitor_time" else None
+                    curve.reference_monitor_rate = (
+                        self.spin_reference_rate.value() if norm_mode in ("monitor_cps", "monitor_time") else None
+                    )
                     curve.x_units, curve.y_units = x_units, y_units
                     curve.wavelength = self.spin_wavelength.value() if x_key == "Q" else None
                     curve.resolution = result.resolution[source_indices] if result.resolution is not None else None
@@ -2340,8 +2342,14 @@ class ScanPlotView(QWidget):
                 warnings.append(f"{name}: skipped — {error}")
 
         self._current_curves = all_curves
-        formulas = {"raw": "Y", "monitor": "N / Monitor1", "time": "N / dwell time",
-                    "monitor_time": f"(N / Monitor1) × {self.spin_reference_rate.value():g} monitor counts/s (fixed reference)"}
+        ref_formula = f"(N / Monitor1) × {self.spin_reference_rate.value():g} monitor counts/s (fixed reference)"
+        formulas = {
+            "raw": "Y",
+            "monitor": "N / Monitor1",
+            "time": "N / dwell time",
+            "monitor_cps": ref_formula,
+            "monitor_time": ref_formula,
+        }
         if any_reduced and not any_raw:
             status = (
                 f"Pre-reduced pySAred reflectivity (plotted as-is): "
@@ -2994,7 +3002,10 @@ class ScanPlotView(QWidget):
 
             _set_combo_data(self.combo_x, state.get("x_axis"))
             _set_combo_data(self.combo_y, state.get("y_axis"))
-            _set_combo_data(self.combo_norm, state.get("normalization"))
+            norm_val = state.get("normalization")
+            if norm_val == "monitor_time":
+                norm_val = "monitor_cps"
+            _set_combo_data(self.combo_norm, norm_val)
             _set_spin(self.spin_reference_rate, state.get("reference_rate"))
             if type(state.get("sigma")) in (int, float) and math.isfinite(state["sigma"]):
                 _set_combo_data(self.combo_sigma, int(round(state["sigma"])))

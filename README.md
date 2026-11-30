@@ -107,7 +107,7 @@ All outputs live under **File ▸ Export** (or plot context menus / cut toolbars
 
 - **[User Guide — How to Get Each Plot](docs/user_guide.md)** — Practical recipes for 1D reflectivity, multi-scan overlays, ROIs, full pySAred reduction, 2D maps, sessions, glossary, and FAQ.
 - **[Data Reduction (pySAred 1.5.3)](docs/reduction.md)** — Exact pipeline order, overillumination, curvature shearing, resizable BKG ROI, resolution formulas, and `.dat` I/O.
-- **[Off-Specular Maps & Angle Calibration](docs/off_specular.md)** — Direct-beam and pySAred flat-detector calibration, `Qx`–`Qz` kinematics, smooth display mode, 4-channel spin sums & asymmetry.
+- **[Off-Specular Maps & Angle Calibration](docs/off_specular.md)** — Transmitted-beam and pySAred flat-detector calibration, `Qx`–`Qz` kinematics, smooth display mode, 4-channel spin sums & asymmetry.
 - **[Normalization & Uncertainty](docs/normalization.md)** — Exposure normalization modes, pySAred 1.5.3 error propagation, 2D Map first-order uncertainty, and exact Garwood/Clopper-Pearson intervals.
 
 ## Development and tests

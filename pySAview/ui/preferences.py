@@ -130,9 +130,18 @@ def controls(window) -> dict[str, Any]:
             result[f"{spin}/{name}"] = items[name]
     for name in ("combo_cmap", "chk_log_img", "chk_show_roi"):
         result[f"detector/{name}"] = getattr(window.view_detector, name)
-    for name in ("combo_cmap", "chk_log", "chk_show_roi", "combo_norm", "combo_y_axis", "spin_wavelength"):
+    for name in ("combo_cmap", "chk_log", "chk_show_roi", "combo_norm", "combo_axes", "spin_wavelength"):
         result[f"offspec/{name}"] = getattr(window.view_offspec, name)
     return result
+
+
+# Backward-compatible QSettings aliases for renamed UI control keys and values.
+_LEGACY_CONTROL_KEY_ALIASES: dict[str, str] = {
+    "offspec/combo_axes": "offspec/combo_y_axis",
+}
+_LEGACY_COMBO_VALUE_ALIASES: dict[str, dict[str, str]] = {
+    "combo_norm": {"monitor_time": "monitor_cps"},
+}
 
 
 def capture_control_values(window) -> dict[str, Any]:
@@ -152,12 +161,17 @@ def _apply_control_values(window, saved: dict[str, Any]) -> None:
     widgets = controls(window)
     blockers = [QSignalBlocker(w) for w in widgets.values()]
     for name, widget in widgets.items():
-        if name not in saved:
+        if name in saved:
+            value = saved.get(name)
+        elif name in _LEGACY_CONTROL_KEY_ALIASES and _LEGACY_CONTROL_KEY_ALIASES[name] in saved:
+            value = saved.get(_LEGACY_CONTROL_KEY_ALIASES[name])
+        else:
             continue
-        value = saved.get(name)
         if isinstance(widget, QAbstractButton) and type(value) is bool:
             widget.setChecked(value)
         elif isinstance(widget, QComboBox):
+            if isinstance(value, str):
+                value = _LEGACY_COMBO_VALUE_ALIASES.get(name, {}).get(value, value)
             index = widget.findData(value)
             if index < 0 and isinstance(value, str):
                 index = widget.findText(value)

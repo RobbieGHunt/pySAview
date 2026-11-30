@@ -29,13 +29,14 @@ from pySAview.ui.theme import semantic_colors, set_semantic_role
 
 
 class SessionFilesView(QWidget):
-    """Global sidebar listing all loaded NeXus scans across the explorer."""
+    """Global sidebar listing all loaded NeXus and reduced scans in pySAview."""
 
     active_file_changed = pyqtSignal(str)          # Emits file_path when clicked/selected
     overlay_selection_changed = pyqtSignal(list)   # Emits list[str] of checked file_paths for plot overlay
     open_requested = pyqtSignal()
-    add_requested = pyqtSignal()
-    close_requested = pyqtSignal()
+    add_requested = pyqtSignal()                   # Backward-compatible alias (Open now appends)
+    unload_requested = pyqtSignal()
+    close_requested = pyqtSignal()                 # Backward-compatible alias for unload_requested
     set_import_folder_requested = pyqtSignal()
     refresh_import_folder_requested = pyqtSignal()
     clear_import_folder_requested = pyqtSignal()
@@ -51,6 +52,8 @@ class SessionFilesView(QWidget):
         self._import_folder: Path | None = None
 
         self._init_ui()
+        # Keep legacy close_requested listeners synchronized when unload_requested fires.
+        self.unload_requested.connect(self.close_requested.emit)
 
     def _init_ui(self) -> None:
         self.setMinimumSize(0, 0)
@@ -107,10 +110,12 @@ class SessionFilesView(QWidget):
         self.btn_open.clicked.connect(self.open_requested.emit)
         act_row.addWidget(self.btn_open)
 
-        self.btn_close = QPushButton("Unload")
-        self.btn_close.setToolTip("Unload currently active scan from session (Ctrl+W or Delete)")
-        self.btn_close.clicked.connect(self.close_requested.emit)
-        act_row.addWidget(self.btn_close)
+        self.btn_unload = QPushButton("Unload")
+        self.btn_unload.setToolTip("Unload currently active scan from session (Ctrl+W or Delete)")
+        self.btn_unload.clicked.connect(self.unload_requested.emit)
+        act_row.addWidget(self.btn_unload)
+        # Backward-compatible alias for older code/tests referencing the former "close" button name.
+        self.btn_close = self.btn_unload
 
         exp_layout.addLayout(act_row)
 
@@ -179,7 +184,7 @@ class SessionFilesView(QWidget):
         self.lbl_header.setBuddy(self.list_files)
         self._shortcut_unload = QShortcut(QKeySequence.StandardKey.Delete, self.list_files)
         self._shortcut_unload.setContext(Qt.ShortcutContext.WidgetShortcut)
-        self._shortcut_unload.activated.connect(self.close_requested.emit)
+        self._shortcut_unload.activated.connect(self.unload_requested.emit)
         exp_layout.addWidget(self.list_files, 1)
 
         # 4. Chart Overlay Selection Controls
@@ -603,7 +608,7 @@ class SessionFilesView(QWidget):
         self.is_dark_mode = is_dark
         colors = semantic_colors(is_dark)
         self.btn_open.setIcon(icons.get_icon("file_plus", is_dark=is_dark))
-        self.btn_close.setIcon(icons.get_icon("x_circle", is_dark=is_dark))
+        self.btn_unload.setIcon(icons.get_icon("x_circle", is_dark=is_dark))
         self.btn_set_import_folder.setIcon(icons.get_icon("folder", is_dark=is_dark))
         self.btn_refresh_import_folder.setIcon(icons.get_icon("refresh_cw", is_dark=is_dark))
         self.btn_clear_import_folder.setIcon(icons.get_icon("x_circle", is_dark=is_dark))

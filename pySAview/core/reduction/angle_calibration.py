@@ -6,19 +6,21 @@ Geometry (displayed detector coordinates, X = raw axis 1)::
 
 Two calibration modes are supported on :class:`AngleCalibration`:
 
-1. ``"direct_beam"`` (default — data-driven linear scale)::
+1. ``"transmitted_beam"`` (default — data-driven linear scale; legacy alias ``"direct_beam"`` accepted)::
 
        α_f(x) = (2θ − θ) + sign · (x − x₀) · deg_per_pixel
 
-   * ``deg_per_pixel`` comes from the direct beam. With the sample in, part of
-     the beam passes the sample unreflected and stays at lab angle 0, i.e. at an
-     angular offset −2θ from the detector reference direction. Its pixel
-     position therefore moves linearly with 2θ; the fitted slope (px per degree
-     of 2θ) gives degrees per pixel and the direction of X (``sign``).
+   * ``deg_per_pixel`` comes from the **transmitted beam** visible inside the
+     reflectometry scan itself (NOT a separate direct-beam reference scan).
+     With the sample in the beam, the unreflected transmitted portion passes
+     the sample at lab angle 0, i.e. at an angular offset −2θ from the
+     detector reference direction. Its pixel position therefore moves linearly
+     with 2θ; the fitted slope (px per degree of 2θ) gives degrees per pixel
+     and the direction of X (``sign``).
    * Low-2θ exclusion (default ``min_tth = 0.40°``): below ~0.40°, grazing-angle
-     sample masking shifts the transmitted direct-beam centroid toward the
-     specular ridge (Gibaud, Vignaud & Sinha 1993, *Acta Cryst.* A49, Eq. 13 &
-     Fig. 4) and the direct beam overlaps and contaminates the specular ROI.
+     sample masking shifts the transmitted-beam centroid toward the specular
+     ridge (Gibaud, Vignaud & Sinha 1993, *Acta Cryst.* A49, Eq. 13 & Fig. 4)
+     and the transmitted beam overlaps and contaminates the specular ROI.
    * Active-detector-edge exclusion (default ``edge_margin = 20`` px): peaks
      within ``edge_margin`` of the array borders, or within ``edge_margin`` of a
      data-detected internal active-cathode cutoff (such as SuperADAM's TDC edge
@@ -26,7 +28,7 @@ Two calibration modes are supported on :class:`AngleCalibration`:
      tails cannot pull the linear fit.
    * ``x₀`` is the pixel of exit angle 2θ − θ. It is taken from the specular
      peak (α_f = α_i in a specular scan), preferring frames with
-     |2θ| ≥ ``min_tth`` so low-angle direct-beam overlap does not bias ``x₀``.
+     |2θ| ≥ ``min_tth`` so low-angle transmitted-beam overlap does not bias ``x₀``.
    * No sample-to-detector distance is needed. With the known detector width
      (``DETECTOR_WIDTH_MM`` over the X pixels) the distance the calibration
      implies is L = p / tan(Δ) (:func:`implied_distance_mm`), shown for checking.
@@ -38,7 +40,7 @@ Two calibration modes are supported on :class:`AngleCalibration`:
 
    Matches ``pySAred`` (``L`` defaulting to ``2500.0`` mm and detector width
    defaulting to ``300.0`` mm). :func:`pixel_for_alpha_f_offset` provides the
-   exact inverse (linear in ``direct_beam`` mode, ``tan`` in ``pysared`` mode).
+   exact inverse (linear in ``transmitted_beam`` mode, ``tan`` in ``pysared`` mode).
 
 Each scan holds its own calibration (in memory, like its ROI). Nothing is
 written to measurement files.
@@ -52,7 +54,12 @@ from typing import Literal
 import numpy as np
 
 
-CalibrationMode = Literal["direct_beam", "pysared"]
+CalibrationMode = Literal["transmitted_beam", "pysared"]
+_CALIBRATION_MODE_ALIASES: dict[str, CalibrationMode] = {
+    "transmitted_beam": "transmitted_beam",
+    "direct_beam": "transmitted_beam",  # Backward-compatible alias for older sessions/callers
+    "pysared": "pysared",
+}
 
 DETECTOR_WIDTH_MM = 300.0  # SuperADAM 2D detector active area is 300 mm × 300 mm
 PYSARED_DEFAULT_DISTANCE_MM = 2500.0  # Classic pySAred default sample-to-detector distance (mm)
@@ -83,9 +90,10 @@ def _validate_sign(sign: int) -> int:
 
 
 def _validate_mode(mode: str) -> CalibrationMode:
-    if mode not in ("direct_beam", "pysared"):
-        raise ValueError("Calibration mode must be 'direct_beam' or 'pysared'")
-    return mode
+    canonical = _CALIBRATION_MODE_ALIASES.get(mode)
+    if canonical is None:
+        raise ValueError("Calibration mode must be 'transmitted_beam' or 'pysared'")
+    return canonical
 
 
 def _validate_nx(nx: int) -> int:
@@ -106,9 +114,9 @@ def implied_distance_mm(deg_per_pixel: float, pitch_mm: float) -> float:
 
         L = p / tan(Δ)
 
-    Δ comes from the data (direct-beam fit or manual), so this is a derived
-    check value: it is not used in any angle or Q conversion in ``direct_beam``
-    mode.
+    Δ comes from the data (transmitted-beam fit or manual), so this is a derived
+    check value: it is not used in any angle or Q conversion in
+    ``transmitted_beam`` mode.
     """
     return pitch_mm / np.tan(np.radians(deg_per_pixel))
 
@@ -132,8 +140,13 @@ class CalibrationError(ValueError):
 
 
 @dataclass(frozen=True)
-class DirectBeamFit:
-    """Linear fit of direct-beam pixel position against 2θ."""
+class TransmittedBeamFit:
+    """Linear fit of the transmitted-beam pixel position against 2θ.
+
+    Fits the unreflected **transmitted beam** streak visible on the 2D detector
+    during a reflectometry scan (sample in the beam) — *not* a separate
+    sample-out direct-beam reference scan.
+    """
 
     slope_px_per_deg: float
     intercept_px: float
@@ -150,7 +163,7 @@ class DirectBeamFit:
     def __eq__(self, other: object) -> bool:
         if self is other:
             return True
-        if not isinstance(other, DirectBeamFit):
+        if not isinstance(other, TransmittedBeamFit):
             return NotImplemented
         return (
             self.slope_px_per_deg == other.slope_px_per_deg
@@ -172,7 +185,7 @@ class DirectBeamFit:
 
     @property
     def sign(self) -> int:
-        # The direct beam sits at lower α_f than the reflected beam; if it
+        # The transmitted beam sits at lower α_f than the reflected beam; if it
         # moves to larger X as 2θ grows, α_f decreases with X.
         return -1 if self.slope_px_per_deg > 0 else 1
 
@@ -180,16 +193,20 @@ class DirectBeamFit:
         return self.intercept_px + self.slope_px_per_deg * np.asarray(tth, dtype=float)
 
 
+# Backward-compatible alias for older code/tests referencing the former name.
+DirectBeamFit = TransmittedBeamFit
+
+
 @dataclass(frozen=True)
 class AngleCalibration:
     deg_per_pixel: float
     x0: float
     sign: int  # +1: α_f increases with displayed X; −1: decreases
-    fit: DirectBeamFit | None = None
+    fit: TransmittedBeamFit | None = None
     deg_per_pixel_source: str = "transmitted-beam fit"
     x0_source: str = "specular peak"
     fit_y_rows: tuple[int, int] | None = None  # detector Y rows integrated for the fit
-    mode: CalibrationMode = "direct_beam"
+    mode: CalibrationMode = "transmitted_beam"
     sample_detector_distance_mm: float = PYSARED_DEFAULT_DISTANCE_MM
     detector_width_mm: float = DETECTOR_WIDTH_MM
 
@@ -197,7 +214,7 @@ class AngleCalibration:
         _validate_positive_finite(self.deg_per_pixel, "Degrees per pixel")
         _validate_finite(self.x0, "Reference pixel x₀")
         _validate_sign(self.sign)
-        _validate_mode(self.mode)
+        object.__setattr__(self, "mode", _validate_mode(self.mode))
         _validate_positive_finite(self.sample_detector_distance_mm, "Sample-to-detector distance")
         _validate_positive_finite(self.detector_width_mm, "Detector width")
 
@@ -209,7 +226,7 @@ class AngleCalibration:
         sign: int = -1,
         detector_width_mm: float = DETECTOR_WIDTH_MM,
         nx: int = 1024,
-        fit: DirectBeamFit | None = None,
+        fit: TransmittedBeamFit | None = None,
         *,
         x0_source: str = "manual",
         fit_y_rows: tuple[int, int] | None = None,
@@ -299,7 +316,7 @@ class AngleCalibration:
 
     def with_mode(
         self,
-        mode: CalibrationMode,
+        mode: CalibrationMode | Literal["direct_beam"],
         *,
         nx: int = 1024,
         deg_per_pixel: float | None = None,
@@ -308,12 +325,14 @@ class AngleCalibration:
         x0: float | None = None,
         sign: int | None = None,
     ) -> AngleCalibration:
-        """Return an independent copy switched to ``mode`` (``'direct_beam'`` or ``'pysared'``).
+        """Return an independent copy switched to ``mode`` (``'transmitted_beam'`` or ``'pysared'``).
 
-        Preserves ``fit``, ``fit_y_rows``, ``x0``, ``sign``, and remembered
-        ``sample_detector_distance_mm`` / ``detector_width_mm``. When switching
-        from ``'pysared'`` back to ``'direct_beam'`` without an explicit
-        ``deg_per_pixel``, restores ``fit.deg_per_pixel`` if a fit is stored.
+        Legacy alias ``'direct_beam'`` is also accepted and normalized to
+        ``'transmitted_beam'``. Preserves ``fit``, ``fit_y_rows``, ``x0``,
+        ``sign``, and remembered ``sample_detector_distance_mm`` /
+        ``detector_width_mm``. When switching from ``'pysared'`` back to
+        ``'transmitted_beam'`` without an explicit ``deg_per_pixel``, restores
+        ``fit.deg_per_pixel`` if a fit is stored.
         """
         target = _validate_mode(mode)
         if target == "pysared":
@@ -331,8 +350,8 @@ class AngleCalibration:
             )
 
         changes: dict[str, object] = {}
-        if self.mode != "direct_beam":
-            changes["mode"] = "direct_beam"
+        if self.mode != "transmitted_beam":
+            changes["mode"] = "transmitted_beam"
         if deg_per_pixel is not None:
             dpp = _validate_positive_finite(deg_per_pixel, "Degrees per pixel")
             if self.mode == "pysared" or dpp != self.deg_per_pixel:
@@ -364,7 +383,7 @@ class AngleCalibration:
     def distance_mm(self, pitch_mm: float | None = None) -> float:
         """Sample-to-detector distance (mm).
 
-        In ``direct_beam`` mode, returns the implied check distance
+        In ``transmitted_beam`` mode, returns the implied check distance
         ``L = p / tan(Δ)`` from ``deg_per_pixel`` and ``pitch_mm`` (see
         :func:`implied_distance_mm`). In ``pysared`` mode, returns the
         configured :attr:`sample_detector_distance_mm`.
@@ -372,7 +391,7 @@ class AngleCalibration:
         if self.mode == "pysared":
             return float(self.sample_detector_distance_mm)
         if pitch_mm is None:
-            raise ValueError("pitch_mm is required to compute implied distance in 'direct_beam' mode")
+            raise ValueError("pitch_mm is required to compute implied distance in 'transmitted_beam' mode")
         return implied_distance_mm(self.deg_per_pixel, pitch_mm)
 
     def describe(self, pitch_mm: float | None = None) -> str:
@@ -449,7 +468,7 @@ def _validate_written(written: np.ndarray | None) -> np.ndarray | None:
     return arr
 
 
-def _find_direct_beam_candidates(
+def _find_transmitted_beam_candidates(
     counts: np.ndarray,
     tth: np.ndarray,
     exclude: tuple[float, float],
@@ -538,7 +557,7 @@ def _find_direct_beam_candidates(
     )
 
 
-def find_direct_beam(
+def find_transmitted_beam(
     counts: np.ndarray,
     tth: np.ndarray,
     exclude: tuple[float, float],
@@ -551,11 +570,13 @@ def find_direct_beam(
     edge_margin: int = 20,
     written: np.ndarray | None = None,
 ):
-    """Per-frame centroid (pixel-centre coordinates) of the strongest peak outside the specular band.
+    """Per-frame centroid (pixel-centre coordinates) of the transmitted-beam peak outside the specular band.
 
-    Below ``min_tth`` (default 0.40°), grazing-angle sample masking shifts the
-    transmitted direct-beam centre toward the specular ridge (Gibaud, Vignaud &
-    Sinha 1993, *Acta Cryst.* A49, Eq. 13 & Fig. 4) and the direct beam
+    Locates the unreflected **transmitted beam** passing past/through the sample
+    during a reflectometry scan (not a separate direct-beam scan). Below
+    ``min_tth`` (default 0.40°), grazing-angle sample masking shifts the
+    transmitted-beam centre toward the specular ridge (Gibaud, Vignaud & Sinha
+    1993, *Acta Cryst.* A49, Eq. 13 & Fig. 4) and the transmitted beam
     overlaps/contaminates the specular ROI, so those frames are excluded.
     Candidate peaks within ``edge_margin`` pixels of the detector array borders
     and unwritten frames (``written[i] == False``) are also skipped.
@@ -565,7 +586,7 @@ def find_direct_beam(
     centroid is weighted after subtracting a local sideband median background.
     Returns ``(frame indices, centroid pixels)``.
     """
-    frames, positions, _, _ = _find_direct_beam_candidates(
+    frames, positions, _, _ = _find_transmitted_beam_candidates(
         counts,
         tth,
         exclude,
@@ -580,7 +601,7 @@ def find_direct_beam(
     return frames, positions
 
 
-def fit_direct_beam(
+def fit_transmitted_beam(
     counts: np.ndarray,
     tth: np.ndarray,
     exclude: tuple[float, float],
@@ -591,29 +612,31 @@ def fit_direct_beam(
     max_tth: float | None = None,
     edge_margin: int = 20,
     written: np.ndarray | None = None,
-) -> DirectBeamFit:
-    """Robust straight-line fit of direct-beam position against 2θ.
+) -> TransmittedBeamFit:
+    """Robust straight-line fit of the transmitted-beam streak position against 2θ.
 
+    Fits the unreflected **transmitted beam** recorded during a reflectometry
+    scan (sample in the beam) — *not* a separate sample-out direct-beam scan.
     Below ``min_tth`` (default 0.40°), grazing-angle sample masking shifts the
-    direct-beam centre toward the specular ridge (Gibaud, Vignaud & Sinha 1993,
-    *Acta Cryst.* A49, Eq. 13 & Fig. 4) and contaminates the specular ROI;
+    transmitted-beam centre toward the specular ridge (Gibaud, Vignaud & Sinha
+    1993, *Acta Cryst.* A49, Eq. 13 & Fig. 4) and contaminates the specular ROI;
     those frames are excluded. Outliers (other scattering features winning the
     per-frame peak search) are removed iteratively at ``max(reject_px, 3 ×
     robust σ)`` from the line.
 
-    After the initial robust fit, valid measured frames whose predicted direct-
-    beam position lies past the inlier streak yet inside the detector array are
-    used to detect an internal active-detector cutoff (such as SuperADAM's
-    cathode border around x ≈ 912 px inside a 1024 px readout). When detected,
-    inliers within ``edge_margin`` pixels of that cutoff are excluded and the
-    line is refitted on the clean interior.
+    After the initial robust fit, valid measured frames whose predicted
+    transmitted-beam position lies past the inlier streak yet inside the
+    detector array are used to detect an internal active-detector cutoff (such
+    as SuperADAM's cathode border around x ≈ 912 px inside a 1024 px readout).
+    When detected, inliers within ``edge_margin`` pixels of that cutoff are
+    excluded and the line is refitted on the clean interior.
     """
     min_tth, max_tth = _validate_tth_bounds(min_tth, max_tth)
     edge_margin = _validate_edge_margin(edge_margin)
     written_arr = _validate_written(written)
     half_width = 6
 
-    frames, pos, excluded_low_tth, border_peaks = _find_direct_beam_candidates(
+    frames, pos, excluded_low_tth, border_peaks = _find_transmitted_beam_candidates(
         counts,
         tth,
         exclude,
@@ -653,7 +676,7 @@ def fit_direct_beam(
     if (keep.sum() < min_frames or not np.isfinite(slope) or slope == 0
             or np.ptp(pos[keep]) == 0 or not np.isfinite(1.0 / abs(slope))):
         raise CalibrationError(
-            f"No direct-beam streak found ({int(keep.sum())} usable frames, {min_frames} needed). "
+            f"No transmitted-beam streak found ({int(keep.sum())} usable frames, {min_frames} needed). "
             "Enter °/pixel manually.")
 
     # Data-driven terminal active-detector cutoff detection.
@@ -719,19 +742,19 @@ def fit_direct_beam(
         keep = keep & ~trimmed_mask
         if np.ptp(pos[keep]) == 0:
             raise CalibrationError(
-                f"No direct-beam streak found ({int(keep.sum())} usable frames after edge trim, "
+                f"No transmitted-beam streak found ({int(keep.sum())} usable frames after edge trim, "
                 f"{min_frames} needed). Enter °/pixel manually.")
         new_slope, new_intercept = np.polyfit(t_all[keep], pos[keep], 1)
         if not np.isfinite(new_slope) or new_slope == 0 or not np.isfinite(1.0 / abs(new_slope)):
             raise CalibrationError(
-                f"No direct-beam streak found ({int(keep.sum())} usable frames after edge trim, "
+                f"No transmitted-beam streak found ({int(keep.sum())} usable frames after edge trim, "
                 f"{min_frames} needed). Enter °/pixel manually.")
         slope, intercept = float(new_slope), float(new_intercept)
 
     used = frames[keep]
     tth_used = tth[used]
     resid = pos[keep] - (intercept + slope * tth_used)
-    return DirectBeamFit(
+    return TransmittedBeamFit(
         float(slope),
         float(intercept),
         float(np.sqrt(np.mean(resid**2))),
@@ -746,6 +769,11 @@ def fit_direct_beam(
     )
 
 
+# Backward-compatible aliases for older callers/tests referencing the former names.
+find_direct_beam = find_transmitted_beam
+fit_direct_beam = fit_transmitted_beam
+
+
 def specular_center(
     counts: np.ndarray,
     x_ranges: np.ndarray,
@@ -758,8 +786,8 @@ def specular_center(
     """Median over frames of the intensity centroid inside each frame's ROI X range.
 
     When ``tth`` is provided, prefers frames with ``|2θ| >= min_tth`` (default
-    0.40°) so low-angle direct-beam overlap inside the specular ROI cannot bias
-    ``x₀`` (Gibaud, Vignaud & Sinha 1993, *Acta Cryst.* A49, Eq. 13 & Fig. 4).
+    0.40°) so low-angle transmitted-beam overlap inside the specular ROI cannot
+    bias ``x₀`` (Gibaud, Vignaud & Sinha 1993, *Acta Cryst.* A49, Eq. 13 & Fig. 4).
     Falls back to all valid measured frames only if no frame with ``|2θ| >=
     min_tth`` meets ``min_counts``. Unwritten frames (``written[i] == False``)
     are always skipped.
@@ -809,11 +837,11 @@ def calibrate(
     edge_margin: int = 20,
     written: np.ndarray | None = None,
 ) -> AngleCalibration:
-    """Direct-beam °/pixel and direction, with x₀ from the specular peak.
+    """Transmitted-beam °/pixel and direction, with x₀ from the specular peak.
 
     Applies low-2θ exclusion (``min_tth``, default 0.40°; Gibaud, Vignaud &
     Sinha 1993, *Acta Cryst.* A49, Eq. 13 & Fig. 4) to both the specular centre
-    and direct-beam fit, optional upper ``max_tth`` cutoff, active-detector-
+    and transmitted-beam fit, optional upper ``max_tth`` cutoff, active-detector-
     edge exclusion (``edge_margin`` px), and unwritten-frame skipping
     (``written``).
     """
@@ -821,7 +849,7 @@ def calibrate(
     _validate_edge_margin(edge_margin)
     written_arr = _validate_written(written)
     x0 = specular_center(counts, roi_x_ranges, tth=tth, min_tth=min_tth, written=written_arr)
-    fit = fit_direct_beam(
+    fit = fit_transmitted_beam(
         counts,
         tth,
         (x0 - guard_px, x0 + guard_px),
@@ -848,7 +876,7 @@ def alpha_f_offset_for_pixel(
 
     Pixel ``i`` spans ``[i, i + 1)`` with centre ``i + 0.5``.
 
-    * ``direct_beam`` mode: ``sign * (x - x0) * deg_per_pixel``
+    * ``transmitted_beam`` mode: ``sign * (x - x0) * deg_per_pixel``
     * ``pysared`` mode: ``sign * degrees(arctan((x - x0) * (detector_width_mm / nx) / sample_detector_distance_mm))``
     """
     n = _validate_nx(nx)
@@ -881,7 +909,7 @@ def pixel_for_alpha_f_offset(
     Returns edge-based pixel coordinate(s) ``x`` (pixel index is ``int(np.floor(x))``
     when ``0 <= x < nx``):
 
-    * ``direct_beam`` mode: ``x0 + sign * offset_deg / deg_per_pixel``
+    * ``transmitted_beam`` mode: ``x0 + sign * offset_deg / deg_per_pixel``
     * ``pysared`` mode: ``x0 + sign * (L / (detector_width_mm / nx)) * tan(radians(offset_deg))``
       for ``|offset_deg| < 90°``; offsets with ``|offset_deg| >= 90°`` have no
       preimage on a flat detector and return ``NaN``.
@@ -943,6 +971,7 @@ __all__ = [
     "DETECTOR_WIDTH_MM",
     "DirectBeamFit",
     "PYSARED_DEFAULT_DISTANCE_MM",
+    "TransmittedBeamFit",
     "alpha_angles",
     "alpha_f_offset_for_pixel",
     "alpha_f_offsets",
@@ -950,7 +979,9 @@ __all__ = [
     "calibrate",
     "effective_deg_per_pixel",
     "find_direct_beam",
+    "find_transmitted_beam",
     "fit_direct_beam",
+    "fit_transmitted_beam",
     "implied_distance_mm",
     "pixel_for_alpha_f_offset",
     "pixel_pitch_mm",

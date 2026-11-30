@@ -1,4 +1,4 @@
-"""Direct-beam angle calibration and the α_i / α_f view of the Off-Specular tab."""
+"""Transmitted-beam angle calibration and the α_i / α_f view of the 2D Map tab."""
 
 from pathlib import Path
 
@@ -735,20 +735,20 @@ def test_pysared_mode_qx_qz_consistency():
 
 def test_mode_switching_preserves_fit_and_describe():
     counts, tth = _synthetic(n=60)
-    cal_db = calibrate(counts, tth, np.tile([385.0, 415.0], (tth.size, 1)), y_rows=(12, 900))
-    assert cal_db.mode == "direct_beam"
-    assert cal_db.fit is not None
-    assert cal_db.sample_detector_distance_mm == PYSARED_DEFAULT_DISTANCE_MM
-    assert cal_db.detector_width_mm == DETECTOR_WIDTH_MM
+    cal_tb = calibrate(counts, tth, np.tile([385.0, 415.0], (tth.size, 1)), y_rows=(12, 900))
+    assert cal_tb.mode == "transmitted_beam"
+    assert cal_tb.fit is not None
+    assert cal_tb.sample_detector_distance_mm == PYSARED_DEFAULT_DISTANCE_MM
+    assert cal_tb.detector_width_mm == DETECTOR_WIDTH_MM
 
     # Switch to pySAred mode: fit, fit_y_rows, x0, x0_source, and sign are preserved; original untouched.
-    cal_ps = cal_db.with_mode("pysared", nx=1024)
-    assert cal_db.mode == "direct_beam"
+    cal_ps = cal_tb.with_mode("pysared", nx=1024)
+    assert cal_tb.mode == "transmitted_beam"
     assert cal_ps.mode == "pysared"
-    assert cal_ps.fit is cal_db.fit
+    assert cal_ps.fit is cal_tb.fit
     assert cal_ps.fit_y_rows == (12, 900)
-    assert cal_ps.x0 == cal_db.x0 and cal_ps.x0_source == "specular peak"
-    assert cal_ps.sign == cal_db.sign
+    assert cal_ps.x0 == cal_tb.x0 and cal_ps.x0_source == "specular peak"
+    assert cal_ps.sign == cal_tb.sign
     assert cal_ps.deg_per_pixel == pytest.approx(effective_deg_per_pixel(2500.0, 1024, 300.0), rel=1e-14)
     assert cal_ps.deg_per_pixel_source == "pySAred geometry"
 
@@ -758,15 +758,15 @@ def test_mode_switching_preserves_fit_and_describe():
     assert cal_ps2.sample_detector_distance_mm == 2100.0
     assert cal_ps2.detector_width_mm == 280.0
     assert cal_ps2.x0 == 405.0 and cal_ps2.x0_source == "manual"
-    assert cal_ps2.fit is cal_db.fit
+    assert cal_ps2.fit is cal_tb.fit
     assert cal_ps2.deg_per_pixel == pytest.approx(effective_deg_per_pixel(2100.0, 1024, 280.0), rel=1e-14)
 
-    # Switch back to direct_beam: restores fit.deg_per_pixel and remembers L/W for next toggle.
-    cal_back = cal_ps2.with_mode("direct_beam")
-    assert cal_back.mode == "direct_beam"
-    assert cal_back.fit is cal_db.fit
+    # Switch back to transmitted_beam: restores fit.deg_per_pixel and remembers L/W for next toggle.
+    cal_back = cal_ps2.with_mode("transmitted_beam")
+    assert cal_back.mode == "transmitted_beam"
+    assert cal_back.fit is cal_tb.fit
     assert cal_back.fit_y_rows == (12, 900)
-    assert cal_back.deg_per_pixel == pytest.approx(cal_db.fit.deg_per_pixel, rel=1e-14)
+    assert cal_back.deg_per_pixel == pytest.approx(cal_tb.fit.deg_per_pixel, rel=1e-14)
     assert cal_back.deg_per_pixel_source == "transmitted-beam fit"
     assert cal_back.sample_detector_distance_mm == 2100.0
     assert cal_back.detector_width_mm == 280.0
@@ -778,23 +778,24 @@ def test_mode_switching_preserves_fit_and_describe():
     assert cal_ps3.detector_width_mm == 280.0
     assert cal_ps3.deg_per_pixel == pytest.approx(effective_deg_per_pixel(2100.0, 1024, 280.0), rel=1e-14)
 
-    # No-op direct_beam switch keeps manual deg_per_pixel intact.
-    cal_manual = cal_db.with_manual(deg_per_pixel=0.009)
+    # No-op transmitted_beam switch keeps manual deg_per_pixel intact.
+    cal_manual = cal_tb.with_manual(deg_per_pixel=0.009)
+    assert cal_manual.with_mode("transmitted_beam") is cal_manual
     assert cal_manual.with_mode("direct_beam") is cal_manual
 
-    # Switching a fit-less pySAred calibration to direct_beam keeps valid positive deg_per_pixel as manual.
+    # Switching a fit-less pySAred calibration to transmitted_beam keeps valid positive deg_per_pixel as manual.
     cal_no_fit = AngleCalibration.from_pysared(distance_mm=2400.0, x0=370.0, sign=-1, nx=1024)
-    cal_no_fit_db = cal_no_fit.with_mode("direct_beam")
-    assert cal_no_fit_db.mode == "direct_beam"
-    assert cal_no_fit_db.fit is None
-    assert cal_no_fit_db.deg_per_pixel == pytest.approx(cal_no_fit.deg_per_pixel, rel=1e-14)
-    assert cal_no_fit_db.deg_per_pixel_source == "manual"
+    cal_no_fit_tb = cal_no_fit.with_mode("transmitted_beam")
+    assert cal_no_fit_tb.mode == "transmitted_beam"
+    assert cal_no_fit_tb.fit is None
+    assert cal_no_fit_tb.deg_per_pixel == pytest.approx(cal_no_fit.deg_per_pixel, rel=1e-14)
+    assert cal_no_fit_tb.deg_per_pixel_source == "manual"
 
     # Describe outputs clear mode-specific summaries.
     pitch = pixel_pitch_mm(1024)
-    desc_db = cal_db.describe(pitch)
-    assert "Implied sample–detector distance" in desc_db
-    assert "Transmitted-beam fit:" in desc_db
+    desc_tb = cal_tb.describe(pitch)
+    assert "Implied sample–detector distance" in desc_tb
+    assert "Transmitted-beam fit:" in desc_tb
     desc_ps = cal_ps2.describe(pixel_pitch_mm(1024, 280.0))
     assert "pySAred geometry: L = 2100 mm, detector width = 280 mm" in desc_ps
     assert "Effective scale" in desc_ps
@@ -874,13 +875,13 @@ def test_pysared_validation_errors():
         cal_db.distance_mm()
 
 
-def test_direct_beam_fit_equality_and_ui_refit_in_alpha_and_q_modes(qtbot):
+def test_transmitted_beam_fit_equality_and_ui_refit_in_alpha_and_q_modes(qtbot):
     """Regression: refitting transmitted beam in α_i–α_f or Qx–Qz must not crash on numpy array equality,
     and the visible calibration summary stays concise while full details remain in the tooltip."""
-    from pySAview.core.angle_calibration import DirectBeamFit
+    from pySAview.core.angle_calibration import TransmittedBeamFit
     from pySAview.ui.main_window import MainWindow
 
-    fit_a = DirectBeamFit(
+    fit_a = TransmittedBeamFit(
         slope_px_per_deg=-122.0,
         intercept_px=370.0,
         rms_px=0.35,
@@ -888,7 +889,7 @@ def test_direct_beam_fit_equality_and_ui_refit_in_alpha_and_q_modes(qtbot):
         positions_px=np.array([400.0, 410.0, 420.0]),
         tth=np.array([0.5, 0.6, 0.7]),
     )
-    fit_b = DirectBeamFit(
+    fit_b = TransmittedBeamFit(
         slope_px_per_deg=-122.0,
         intercept_px=370.0,
         rms_px=0.35,
@@ -896,7 +897,7 @@ def test_direct_beam_fit_equality_and_ui_refit_in_alpha_and_q_modes(qtbot):
         positions_px=np.array([400.0, 410.0, 420.0]),
         tth=np.array([0.5, 0.6, 0.7]),
     )
-    fit_c = DirectBeamFit(
+    fit_c = TransmittedBeamFit(
         slope_px_per_deg=-122.0,
         intercept_px=370.0,
         rms_px=0.35,
@@ -920,14 +921,41 @@ def test_direct_beam_fit_equality_and_ui_refit_in_alpha_and_q_modes(qtbot):
         qtbot.waitUntil(lambda: view._norm is not None and not view._jobs, timeout=60000)
 
         for mode in ("alpha", "q"):
-            view.combo_y_axis.setCurrentIndex(view.combo_y_axis.findData(mode))
-            view.btn_fit_db.click()
+            view.combo_axes.setCurrentIndex(view.combo_axes.findData(mode))
+            view.btn_fit_transmitted_beam.click()
             assert view.scan_data.angle_calibration is not None
             summary = view.lbl_cal_summary.text()
             assert 10 < len(summary) <= 75
             assert len(view.lbl_cal_summary.toolTip()) > len(summary)
     finally:
         win.view_offspec.shutdown()
+
+
+def test_transmitted_beam_backward_compatible_aliases():
+    """Legacy direct-beam symbol and mode aliases resolve identically to transmitted-beam APIs."""
+    import pySAview.core.angle_calibration as legacy_mod
+    import pySAview.core.reduction as reduction_pkg
+    import pySAview.core.reduction.angle_calibration as canonical_mod
+
+    for mod in (canonical_mod, reduction_pkg, legacy_mod):
+        assert mod.DirectBeamFit is canonical_mod.TransmittedBeamFit
+        assert mod.find_direct_beam is canonical_mod.find_transmitted_beam
+        assert mod.fit_direct_beam is canonical_mod.fit_transmitted_beam
+
+    # Legacy mode="direct_beam" normalizes cleanly to canonical "transmitted_beam".
+    cal_legacy = AngleCalibration(0.0082, 370.0, -1, mode="direct_beam")  # type: ignore[arg-type]
+    assert cal_legacy.mode == "transmitted_beam"
+
+    cal_ps = cal_legacy.with_mode("pysared", nx=1024)
+    cal_back = cal_ps.with_mode("direct_beam")
+    assert cal_back.mode == "transmitted_beam"
+
+    counts, tth = _synthetic(n=40)
+    fit_new = canonical_mod.fit_transmitted_beam(counts, tth, (385.0, 415.0))
+    fit_old = canonical_mod.fit_direct_beam(counts, tth, (385.0, 415.0))
+    assert isinstance(fit_new, canonical_mod.TransmittedBeamFit)
+    assert isinstance(fit_new, canonical_mod.DirectBeamFit)
+    assert fit_new == fit_old
 
 
 

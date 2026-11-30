@@ -1,4 +1,4 @@
-"""UI tests with pytest-qt for SuperADAM NeXus Explorer."""
+"""UI tests with pytest-qt for pySAview."""
 
 from pathlib import Path
 import pyqtgraph as pg

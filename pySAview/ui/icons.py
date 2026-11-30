@@ -1,4 +1,4 @@
-"""Crisp Lucide-style SVG vector icons for SuperADAM NeXus Explorer."""
+"""Crisp Lucide-style SVG vector icons for pySAview."""
 
 from __future__ import annotations
 

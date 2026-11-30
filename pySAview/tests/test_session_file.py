@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import shutil
 
@@ -263,7 +264,7 @@ def test_full_session_roundtrip_with_zero_external_files(tmp_path: Path):
             y_rows=(300, 700),
             written=omap0.written,
         )
-        assert cal0.mode == "direct_beam" and cal0.fit is not None
+        assert cal0.mode == "transmitted_beam" and cal0.fit is not None
         scan0.angle_calibration = cal0
 
         frame0_5572 = r5572.read_detector_frame(0)
@@ -378,7 +379,7 @@ def test_full_session_roundtrip_with_zero_external_files(tmp_path: Path):
         s0, s1, s2 = payload.scans
         assert len({s0.file_path, s1.file_path, s2.file_path}) == 3
 
-        # --- Verify Scan 0 (raw + fixed ROI + full ReductionParams + direct_beam cal) ---
+        # --- Verify Scan 0 (raw + fixed ROI + full ReductionParams + transmitted_beam cal) ---
         assert s0.is_reduced is False
         assert s0.display_name == "005572_custom_label"
         assert s0.detector_roi == scan0.detector_roi  # original file ROI preserved!
@@ -390,7 +391,7 @@ def test_full_session_roundtrip_with_zero_external_files(tmp_path: Path):
         np.testing.assert_array_equal(s0.working_bkg_counts, bkg_counts)
         assert s0.reduction_params == scan0.reduction_params
         assert s0.angle_calibration is not None
-        assert s0.angle_calibration.mode == "direct_beam"
+        assert s0.angle_calibration.mode == "transmitted_beam"
         assert s0.angle_calibration.deg_per_pixel == pytest.approx(cal0.deg_per_pixel)
         assert s0.angle_calibration.x0 == pytest.approx(cal0.x0)
         assert s0.angle_calibration.sign == cal0.sign
@@ -727,5 +728,46 @@ def test_load_session_errors_empty_session_and_recompute_roi_fallback(tmp_path: 
     reloaded = load_session(recomp_path)
     try:
         np.testing.assert_array_equal(reloaded.scans[0].variables["ROI_Counts"].data, expected)
+    finally:
+        reloaded.close_readers()
+
+
+def test_legacy_direct_beam_session_loads_as_transmitted_beam(tmp_path):
+    """Sessions written with legacy mode='direct_beam' reload seamlessly as mode='transmitted_beam'."""
+    with NexusReader(EXAMPLE_5572) as r0:
+        scan0 = r0.parse_scan()
+        omap0 = compute_off_specular_map(r0.file[DETECTOR_PATH], (300, 700))
+        roi_x0 = np.tile(np.array([355.0, 385.0]), (omap0.n_frames, 1))
+        scan0.angle_calibration = calibrate(
+            omap0.counts,
+            scan0.variables["tth"].data,
+            roi_x0,
+            y_rows=(300, 700),
+            written=omap0.written,
+        )
+        sess_path = tmp_path / "legacy_mode.pysaview.h5"
+        save_session(sess_path, [scan0], readers={scan0.file_path: r0})
+
+    # Rewrite scan_000 meta_json in-place to simulate a legacy session file.
+    with h5py.File(sess_path, "r+") as handle:
+        raw_json = handle["/scans/scan_000/meta_json"][()]
+        text = raw_json.decode("utf-8") if isinstance(raw_json, bytes) else str(raw_json)
+        meta_payload = json.loads(text)
+        meta_payload["angle_calibration"]["mode"] = "direct_beam"
+        meta_payload["angle_calibration"]["deg_per_pixel_source"] = "direct-beam fit"
+        del handle["/scans/scan_000/meta_json"]
+        handle.create_dataset(
+            "/scans/scan_000/meta_json",
+            data=json.dumps(meta_payload),
+            dtype=h5py.string_dtype(encoding="utf-8"),
+        )
+
+    reloaded = load_session(sess_path)
+    try:
+        cal = reloaded.scans[0].angle_calibration
+        assert cal is not None
+        assert cal.mode == "transmitted_beam"
+        assert cal.deg_per_pixel_source == "transmitted-beam fit"
+        assert cal.fit is not None
     finally:
         reloaded.close_readers()

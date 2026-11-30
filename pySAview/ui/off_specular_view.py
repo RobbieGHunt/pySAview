@@ -1,8 +1,8 @@
-"""Off-specular map tab: every detector frame integrated along Y, stacked by scan point.
+"""2D Map (off-specular) tab: every detector frame integrated along Y, stacked by scan point.
 
 Rows are scan points (detector frames), columns are displayed detector X pixels,
-matching the 2D Detector tab orientation (displayed = raw.T). The heatmap is the
-pySAred "Pixel vs. Point" map for SuperADAM NeXus files.
+matching the Detector Image tab orientation (displayed = raw.T). Supports
+X pixel vs θ, X pixel vs Point, calibrated α_i vs α_f, and Qx vs Qz maps.
 """
 
 from __future__ import annotations
@@ -1094,18 +1094,18 @@ class OffSpecularView(QWidget):
         bar.addWidget(make_flow_group(lbl_norm, self.combo_norm, spacing=6))
 
         lbl_axes = QLabel("Axes:")
-        self.combo_y_axis = configure_compact_combo(QComboBox(), min_chars=10)
-        self.combo_y_axis.setAccessibleName("2D map coordinate axes")
-        self.combo_y_axis.addItem("X pixel vs θ", "th")
-        self.combo_y_axis.addItem("X pixel vs Point", "point")
-        self.combo_y_axis.addItem("α_i vs α_f", "alpha")
-        self.combo_y_axis.addItem("Qx vs Qz", "q")
-        fit_combo_popup(self.combo_y_axis)
-        self.combo_y_axis.setToolTip("α_i vs α_f and Qx vs Qz use this scan's angle calibration "
-                                     "(right-hand panel); Qx–Qz also uses λ")
-        lbl_axes.setBuddy(self.combo_y_axis)
-        self.combo_y_axis.currentIndexChanged.connect(self._on_axes_changed)
-        bar.addWidget(make_flow_group(lbl_axes, self.combo_y_axis, spacing=6))
+        self.combo_axes = configure_compact_combo(QComboBox(), min_chars=10)
+        self.combo_axes.setAccessibleName("2D map coordinate axes")
+        self.combo_axes.addItem("X pixel vs θ", "th")
+        self.combo_axes.addItem("X pixel vs Point", "point")
+        self.combo_axes.addItem("α_i vs α_f", "alpha")
+        self.combo_axes.addItem("Qx vs Qz", "q")
+        fit_combo_popup(self.combo_axes)
+        self.combo_axes.setToolTip("α_i vs α_f and Qx vs Qz use this scan's angle calibration "
+                                   "(right-hand panel); Qx–Qz also uses λ")
+        lbl_axes.setBuddy(self.combo_axes)
+        self.combo_axes.currentIndexChanged.connect(self._on_axes_changed)
+        bar.addWidget(make_flow_group(lbl_axes, self.combo_axes, spacing=6))
         main.addWidget(bar)
 
         # Second control row: display options (Colormap + Smooth sit below Normalize / Axes)
@@ -1201,9 +1201,9 @@ class OffSpecularView(QWidget):
         self.btn_zoom_out.clicked.connect(lambda: self.plot.getViewBox().scaleBy((1.4, 1.4)))
         self.btn_fit = _tool_button("Fit the whole map")
         self.btn_fit.clicked.connect(lambda: self.plot.autoRange())
-        self.btn_export_png = _tool_button("Export the map as a PNG or SVG image")
-        self.btn_export_png.clicked.connect(self.export_image)
-        for btn in (self.btn_zoom_in, self.btn_zoom_out, self.btn_fit, self.btn_export_png):
+        self.btn_export_image = _tool_button("Export the map as a PNG or SVG image")
+        self.btn_export_image.clicked.connect(self.export_image)
+        for btn in (self.btn_zoom_in, self.btn_zoom_out, self.btn_fit, self.btn_export_image):
             tools.addWidget(btn)
         self.lbl_coords = QLabel("")
         self.lbl_coords.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -1372,10 +1372,10 @@ class OffSpecularView(QWidget):
 
         # Mode toggle at the top of the calibration card: Transmitted-beam fit vs pySAred geometry.
         mode_row = FlowLayout(margin=0, h_spacing=6, v_spacing=4)
-        self.btn_mode_direct_beam = QPushButton("Transmitted-beam fit")
-        self.btn_mode_direct_beam.setCheckable(True)
-        self.btn_mode_direct_beam.setChecked(True)
-        self.btn_mode_direct_beam.setToolTip(
+        self.btn_mode_transmitted_beam = QPushButton("Transmitted-beam fit")
+        self.btn_mode_transmitted_beam.setCheckable(True)
+        self.btn_mode_transmitted_beam.setChecked(True)
+        self.btn_mode_transmitted_beam.setToolTip(
             "Linear pixel-to-angle calibration fitted from the transmitted-beam streak (°/px)"
         )
         self.btn_mode_pysared = QPushButton("pySAred geometry")
@@ -1385,13 +1385,13 @@ class OffSpecularView(QWidget):
         )
         self.cal_mode_group = QButtonGroup(self)
         self.cal_mode_group.setExclusive(True)
-        self.cal_mode_group.addButton(self.btn_mode_direct_beam, 0)
+        self.cal_mode_group.addButton(self.btn_mode_transmitted_beam, 0)
         self.cal_mode_group.addButton(self.btn_mode_pysared, 1)
-        for btn in (self.btn_mode_direct_beam, self.btn_mode_pysared):
+        for btn in (self.btn_mode_transmitted_beam, self.btn_mode_pysared):
             btn.setStyleSheet("QPushButton { padding: 4px 8px; }")
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             mode_row.addWidget(btn)
-        self.btn_mode_direct_beam.clicked.connect(lambda: self._on_cal_mode_changed("direct_beam"))
+        self.btn_mode_transmitted_beam.clicked.connect(lambda: self._on_cal_mode_changed("transmitted_beam"))
         self.btn_mode_pysared.clicked.connect(lambda: self._on_cal_mode_changed("pysared"))
         outer.addLayout(mode_row)
 
@@ -1399,10 +1399,10 @@ class OffSpecularView(QWidget):
         self.cal_mode_stack = QStackedWidget()
         self.cal_mode_stack.setMinimumSize(0, 0)
 
-        page_db = QWidget()
-        db_grid = QGridLayout(page_db)
-        db_grid.setContentsMargins(0, 0, 0, 0)
-        db_grid.setHorizontalSpacing(6)
+        page_tb = QWidget()
+        tb_grid = QGridLayout(page_tb)
+        tb_grid.setContentsMargins(0, 0, 0, 0)
+        tb_grid.setHorizontalSpacing(6)
         self.spin_dpp = QDoubleSpinBox()
         self.spin_dpp.setMinimumWidth(65)
         self.spin_dpp.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -1414,10 +1414,10 @@ class OffSpecularView(QWidget):
         self.spin_dpp.setKeyboardTracking(False)
         self.spin_dpp.setToolTip("Exit-angle step per detector X pixel (from the transmitted-beam fit; editable)")
         self.spin_dpp.valueChanged.connect(lambda v: self._on_calibration_edited(deg_per_pixel=v))
-        self.btn_fit_db = QPushButton("Fit Transmitted Beam")
-        self.btn_fit_db.setToolTip("Refit °/pixel from the transmitted-beam streak and x₀ from the specular peak "
-                                   "(discards manual values for this scan)")
-        self.btn_fit_db.clicked.connect(self._refit_calibration)
+        self.btn_fit_transmitted_beam = QPushButton("Fit Transmitted Beam")
+        self.btn_fit_transmitted_beam.setToolTip("Refit °/pixel from the transmitted-beam streak and x₀ from the specular peak "
+                                                 "(discards manual values for this scan)")
+        self.btn_fit_transmitted_beam.clicked.connect(self._refit_calibration)
         self.lbl_distance = QLabel("—")
         _fixed_width_text(self.lbl_distance)
         self.lbl_distance.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -1428,14 +1428,14 @@ class OffSpecularView(QWidget):
         lbl_scale = QLabel("Scale:")
         lbl_scale.setBuddy(self.spin_dpp)
         self.spin_dpp.setAccessibleName("Calibration degrees per pixel")
-        db_grid.addWidget(lbl_scale, 0, 0)
-        db_grid.addWidget(self.spin_dpp, 0, 1)
-        db_grid.addWidget(self.btn_fit_db, 0, 2, 1, 2)
-        db_grid.addWidget(QLabel("Distance:"), 1, 0)
-        db_grid.addWidget(self.lbl_distance, 1, 1, 1, 3)
-        db_grid.setColumnStretch(1, 1)
-        db_grid.setColumnStretch(3, 1)
-        self.cal_mode_stack.addWidget(page_db)
+        tb_grid.addWidget(lbl_scale, 0, 0)
+        tb_grid.addWidget(self.spin_dpp, 0, 1)
+        tb_grid.addWidget(self.btn_fit_transmitted_beam, 0, 2, 1, 2)
+        tb_grid.addWidget(QLabel("Distance:"), 1, 0)
+        tb_grid.addWidget(self.lbl_distance, 1, 1, 1, 3)
+        tb_grid.setColumnStretch(1, 1)
+        tb_grid.setColumnStretch(3, 1)
+        self.cal_mode_stack.addWidget(page_tb)
 
         page_ps = QWidget()
         ps_grid = QGridLayout(page_ps)
@@ -1535,15 +1535,15 @@ class OffSpecularView(QWidget):
             "mode or if a different detector orientation mirrors α_f."
         )
         self.chk_af_increases.toggled.connect(lambda on: self._on_calibration_edited(sign=1 if on else -1))
-        self.chk_show_db = QCheckBox("Show fit / reference lines")
-        self.chk_show_db.setToolTip(
+        self.chk_show_ref_lines = QCheckBox("Show fit / reference lines")
+        self.chk_show_ref_lines.setToolTip(
             "Pixel axes: fitted transmitted-beam line. α / Q axes: specular line (α_f = α_i / Qx = 0), "
             "transmitted beam (α_f = −α_i), and Signal/BKG ROI overlays; untick for a clean angle or Q map"
         )
-        self.chk_show_db.setChecked(True)
-        self.chk_show_db.toggled.connect(self._draw_roi_overlay)
+        self.chk_show_ref_lines.setChecked(True)
+        self.chk_show_ref_lines.toggled.connect(self._draw_roi_overlay)
         checks_flow.addWidget(self.chk_af_increases)
-        checks_flow.addWidget(self.chk_show_db)
+        checks_flow.addWidget(self.chk_show_ref_lines)
         outer.addLayout(checks_flow)
 
         self.lbl_cal_summary = QLabel("")
@@ -1827,19 +1827,45 @@ class OffSpecularView(QWidget):
         return super().eventFilter(obj, event)
 
     def _set_enabled(self, enabled: bool) -> None:
-        for widget in (self.combo_spin, self.combo_y_source, self.combo_norm, self.combo_y_axis,
-                       self.btn_export_png):
+        for widget in (self.combo_spin, self.combo_y_source, self.combo_norm, self.combo_axes,
+                       self.btn_export_image):
             widget.setEnabled(enabled)
         for widget in (self.spin_y0, self.spin_y1, self.btn_crosshair, self.btn_drop_cuts,
                        self.btn_cut_h, self.btn_cut_v, self.chk_roi_sum_cut,
                        self.btn_export_cuts, self.btn_copy_cuts,
-                       self.btn_mode_direct_beam, self.btn_mode_pysared,
+                       self.btn_mode_transmitted_beam, self.btn_mode_pysared,
                        self.spin_dpp, self.spin_distance_mm, self.spin_det_width_mm, self.spin_x0,
-                       self.chk_af_increases, self.btn_fit_db, self.chk_show_db, self.spin_wavelength,
+                       self.chk_af_increases, self.btn_fit_transmitted_beam, self.chk_show_ref_lines, self.spin_wavelength,
                        self.spin_curvature, self.slider_curvature, self.btn_reset_curvature,
                        self.chk_smooth_map):
             widget.setEnabled(enabled)
         self.spin_smooth_sigma.setEnabled(enabled and self.chk_smooth_map.isChecked())
+
+    # Backward-compatible widget aliases for older callers/tests referencing previous names.
+    @property
+    def combo_y_axis(self) -> QComboBox:
+        """Backward-compatible alias for :attr:`combo_axes`."""
+        return self.combo_axes
+
+    @property
+    def btn_export_png(self) -> QPushButton:
+        """Backward-compatible alias for :attr:`btn_export_image`."""
+        return self.btn_export_image
+
+    @property
+    def btn_mode_direct_beam(self) -> QPushButton:
+        """Backward-compatible alias for :attr:`btn_mode_transmitted_beam`."""
+        return self.btn_mode_transmitted_beam
+
+    @property
+    def btn_fit_db(self) -> QPushButton:
+        """Backward-compatible alias for :attr:`btn_fit_transmitted_beam`."""
+        return self.btn_fit_transmitted_beam
+
+    @property
+    def chk_show_db(self) -> QCheckBox:
+        """Backward-compatible alias for :attr:`chk_show_ref_lines`."""
+        return self.chk_show_ref_lines
 
     # -------------------------------------------------------------- public API
     def set_data(self, scan_data: ScanData | None) -> None:
@@ -1901,7 +1927,7 @@ class OffSpecularView(QWidget):
         self.btn_zoom_out.setIcon(icons.get_icon("zoom_out", is_dark=is_dark))
         self.btn_fit.setIcon(icons.get_icon("maximize", is_dark=is_dark))
         self.btn_crosshair.setIcon(icons.get_icon("crosshair", is_dark=is_dark))
-        self.btn_export_png.setIcon(icons.get_icon("download", is_dark=is_dark))
+        self.btn_export_image.setIcon(icons.get_icon("download", is_dark=is_dark))
         self._apply_semantic_styles()
         font_pt = getattr(self, "_plot_font_size", None)
         for p in (self.plot, self.plot_row, self.plot_col):
@@ -2459,7 +2485,7 @@ class OffSpecularView(QWidget):
                 col_axis.setTicks(None)
                 self._last_tick_key = None
             return
-        mode = self.combo_y_axis.currentData()
+        mode = self.combo_axes.currentData()
         frames = self._norm.frame_indices
         if mode == "point":
             step = max(1, int(np.ceil(frames.size / 12)))
@@ -2534,7 +2560,7 @@ class OffSpecularView(QWidget):
             return
         cal = getattr(self.scan_data, "angle_calibration", None)
         tth = self._variable("tth")
-        if self.chk_show_db.isChecked() and cal is not None and cal.fit is not None and tth is not None:
+        if self.chk_show_ref_lines.isChecked() and cal is not None and cal.fit is not None and tth is not None:
             frames = self._norm.frame_indices
             ok = frames < tth.size
             xs = cal.fit.position_at(tth[frames[ok]])
@@ -2577,7 +2603,7 @@ class OffSpecularView(QWidget):
         sel_frames = self._norm.frame_indices[rows]
         cal = getattr(self.scan_data, "angle_calibration", None)
         tth = self._variable("tth")
-        if self.chk_show_db.isChecked() and cal is not None and cal.fit is not None and tth is not None:
+        if self.chk_show_ref_lines.isChecked() and cal is not None and cal.fit is not None and tth is not None:
             ok = sel_frames < tth.size
             xs = cal.fit.position_at(tth[sel_frames[ok]])
             ys = theta[ok]
@@ -3114,7 +3140,7 @@ class OffSpecularView(QWidget):
 
     def _default_export_name(self, kind: str, suffix: str) -> str:
         stem = Path(self.scan_data.file_path).stem if self.scan_data is not None and self.scan_data.file_path else "scan"
-        view = {"point": "", "th": "_theta", "alpha": "_alpha", "q": "_q"}.get(self.combo_y_axis.currentData(), "")
+        view = {"point": "", "th": "_theta", "alpha": "_alpha", "q": "_q"}.get(self.combo_axes.currentData(), "")
         return f"{stem}_{kind}{view}{suffix}"
 
     def has_export_data(self) -> bool:
@@ -3135,7 +3161,7 @@ class OffSpecularView(QWidget):
         scale and the asymmetry low-count blanking are display-only and not applied.
         """
         norm, omap = self._norm, self._map
-        axes = self.combo_y_axis.currentData()
+        axes = self.combo_axes.currentData()
         frames = norm.frame_indices
         rows = np.arange(frames.size)
         coords: dict[str, np.ndarray] = {}
@@ -3169,7 +3195,7 @@ class OffSpecularView(QWidget):
         elif summed:
             spin_note = f" (Frame = {lbl_a} frame, PartnerFrame = paired {lbl_b} frame; pooled {lbl_a} + {lbl_b} exposure)"
         header = [
-            f"Off-specular map: {self.combo_y_axis.currentText()}; detector frames integrated along Y, "
+            f"Off-specular map: {self.combo_axes.currentText()}; detector frames integrated along Y, "
             "displayed X pixel (90 deg CW + mirrored, as in the Detector Image tab).",
             f"Source: {self.scan_data.file_path}",
             f"Spin: {self.combo_spin.currentText()}" + spin_note,
@@ -3267,7 +3293,7 @@ class OffSpecularView(QWidget):
         header = [
             f"Off-specular 2D Map 1D cut export ({len(cuts)} cut{'s' if len(cuts) != 1 else ''}).",
             f"Source: {self.scan_data.file_path}",
-            f"Axes: {self.combo_y_axis.currentText()}",
+            f"Axes: {self.combo_axes.currentText()}",
             f"Spin: {self.combo_spin.currentText()}",
             f"Integrated Y rows: {'per-frame tracked ROI within ' if omap.y_varies else ''}[{y0}, {y1})",
             f"Normalization: {self.combo_norm.currentText()}; Value units: {norm.units}",
@@ -3345,14 +3371,14 @@ class OffSpecularView(QWidget):
 
     # ------------------------------------------------------------- α_i / α_f & θ
     def _theta_mode(self) -> bool:
-        return self.combo_y_axis.currentData() == "th"
+        return self.combo_axes.currentData() == "th"
 
     def _alpha_mode(self) -> bool:
         """Angle-space views (α_i–α_f and Qx–Qz) share the calibrated strip geometry."""
-        return self.combo_y_axis.currentData() in ("alpha", "q")
+        return self.combo_axes.currentData() in ("alpha", "q")
 
     def _q_mode(self) -> bool:
-        return self.combo_y_axis.currentData() == "q"
+        return self.combo_axes.currentData() == "q"
 
     def _to_view(self, alpha_i, alpha_f):
         """(α_i, α_f) in degrees → plot coordinates of the current angle-space view."""
@@ -3520,7 +3546,7 @@ class OffSpecularView(QWidget):
     def _sync_cal_controls(self) -> None:
         cal = getattr(self.scan_data, "angle_calibration", None) if self.scan_data is not None else None
         widgets = (
-            self.btn_mode_direct_beam,
+            self.btn_mode_transmitted_beam,
             self.btn_mode_pysared,
             self.spin_dpp,
             self.spin_distance_mm,
@@ -3535,7 +3561,7 @@ class OffSpecularView(QWidget):
         if cal is not None:
             is_pysared = cal.mode == "pysared"
             self.btn_mode_pysared.setChecked(is_pysared)
-            self.btn_mode_direct_beam.setChecked(not is_pysared)
+            self.btn_mode_transmitted_beam.setChecked(not is_pysared)
             self.cal_mode_stack.setCurrentIndex(1 if is_pysared else 0)
             self.spin_dpp.setValue(cal.deg_per_pixel)
             self.spin_distance_mm.setValue(cal.sample_detector_distance_mm)
@@ -3544,7 +3570,7 @@ class OffSpecularView(QWidget):
             self.chk_af_increases.setChecked(cal.sign > 0)
             self._show_calibration(cal)
         else:
-            self.btn_mode_direct_beam.setChecked(True)
+            self.btn_mode_transmitted_beam.setChecked(True)
             self.btn_mode_pysared.setChecked(False)
             self.cal_mode_stack.setCurrentIndex(0)
             self._show_calibration(None)
@@ -3571,7 +3597,7 @@ class OffSpecularView(QWidget):
             widget.blockSignals(False)
 
     def _on_cal_mode_changed(self, mode: str) -> None:
-        """Switch this scan's calibration between direct-beam fit and pySAred manual geometry."""
+        """Switch this scan's calibration between transmitted-beam fit and pySAred manual geometry."""
         is_pysared = mode == "pysared"
         self.cal_mode_stack.setCurrentIndex(1 if is_pysared else 0)
         scan = self.scan_data
@@ -3593,7 +3619,7 @@ class OffSpecularView(QWidget):
                     cal = cal.with_mode("pysared", nx=nx)
             else:
                 if cal is not None:
-                    cal = cal.with_mode("direct_beam", nx=nx)
+                    cal = cal.with_mode("transmitted_beam", nx=nx)
                 else:
                     cal = self._ensure_calibration()
         except ValueError as error:
@@ -4134,13 +4160,13 @@ class OffSpecularView(QWidget):
             return
         cal = g["cal"]
         a0, a1 = float(g["strips"][:, 0].min()), float(g["strips"][:, 1].max())
-        if not self.chk_show_db.isChecked():
+        if not self.chk_show_ref_lines.isChecked():
             return  # unticked: the map is shown without any overlay, ROI included
         ai = np.linspace(a0, a1, 200)
         spec_color = "#0f172a" if self._asym_mode() else "#ffffff"
         self._add_overlay(*self._to_view(ai, ai), spec_color, width=1.5, style=Qt.PenStyle.DashDotLine)  # specular: α_f = α_i (Qx = 0)
-        if not self._q_mode():  # in Q space the direct beam (α_f = −α_i) collapses to the origin
-            self._add_overlay(*self._to_view(ai, -ai), "#e879f9", width=1.5, style=Qt.PenStyle.DotLine)  # direct beam: α_f = −α_i
+        if not self._q_mode():  # in Q space the transmitted beam (α_f = −α_i) collapses to the origin
+            self._add_overlay(*self._to_view(ai, -ai), "#e879f9", width=1.5, style=Qt.PenStyle.DotLine)  # transmitted beam: α_f = −α_i
         if not self.chk_show_roi.isChecked():
             return
         bounds = self._scan_roi_bounds()
@@ -4182,10 +4208,10 @@ class OffSpecularView(QWidget):
             "y_source": str(self.combo_y_source.currentData() or "full"),
             "custom_y_rows": [int(self.spin_y0.value()), int(self.spin_y1.value())],
             "norm_mode": str(self.combo_norm.currentData() or "raw"),
-            "axes": str(self.combo_y_axis.currentData() or "th"),
+            "axes": str(self.combo_axes.currentData() or "th"),
             "log_scale": bool(self.chk_log.isChecked()),
             "show_roi": bool(self.chk_show_roi.isChecked()),
-            "show_ref_lines": bool(self.chk_show_db.isChecked()),
+            "show_ref_lines": bool(self.chk_show_ref_lines.isChecked()),
             "colormap": str(self.combo_cmap.currentText()),
             "smooth_enabled": bool(self.chk_smooth_map.isChecked()),
             "smooth_sigma": float(self.spin_smooth_sigma.value()),
@@ -4246,10 +4272,10 @@ class OffSpecularView(QWidget):
             self.spin_y0,
             self.spin_y1,
             self.combo_norm,
-            self.combo_y_axis,
+            self.combo_axes,
             self.chk_log,
             self.chk_show_roi,
-            self.chk_show_db,
+            self.chk_show_ref_lines,
             self.combo_cmap,
             self.chk_smooth_map,
             self.spin_smooth_sigma,
@@ -4298,16 +4324,16 @@ class OffSpecularView(QWidget):
 
             axes = state.get("axes")
             if isinstance(axes, str):
-                idx = self.combo_y_axis.findData(axes)
+                idx = self.combo_axes.findData(axes)
                 if idx >= 0:
-                    self.combo_y_axis.setCurrentIndex(idx)
+                    self.combo_axes.setCurrentIndex(idx)
 
             if "log_scale" in state:
                 self.chk_log.setChecked(bool(state["log_scale"]))
             if "show_roi" in state:
                 self.chk_show_roi.setChecked(bool(state["show_roi"]))
             if "show_ref_lines" in state:
-                self.chk_show_db.setChecked(bool(state["show_ref_lines"]))
+                self.chk_show_ref_lines.setChecked(bool(state["show_ref_lines"]))
 
             cmap = state.get("colormap")
             if isinstance(cmap, str):

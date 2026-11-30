@@ -181,7 +181,7 @@ class ScanData:
     # used for reversible curvature correction and background ROI integration.
     roi_y_map_cache: Any = None
     roi_y_map_bounds: tuple[int, int] | None = None
-    # In-memory integrated counts for this scan's background ROI (same Y as signal ROI).
+    # In-memory integrated counts for this scan's background ROI (independent 2D bounds or matched Y).
     working_bkg_counts: np.ndarray | None = None
     # Boolean mask (length n_frames) marking detector chunks written to disk (None if unknown/all written).
     written_frames: np.ndarray | None = None

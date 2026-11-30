@@ -14,7 +14,7 @@ Note explicitly that this Qx convention is **opposite in sign** to Gibaud et al.
 (1993), Eq. 15a (which writes ``Qx = k0 * (cos(alpha_i) - cos(alpha_f))``).
 ``pySAred`` plots ``-Qx``; pySAview reports ``Qx`` directly as defined above.
 The specular ridge (``alpha_f = alpha_i``) lies at ``Qx = 0`` with
-``Qz = (4π / λ) sin(alpha_i)``, and the direct beam (``alpha_f = -alpha_i``)
+``Qz = (4π / λ) sin(alpha_i)``, and the transmitted beam (``alpha_f = -alpha_i``)
 lies at ``Qz = 0, Qx = 0``.
 """
 
@@ -52,7 +52,7 @@ def q_from_angles(alpha_i, alpha_f, wavelength: float):
 
     Note: ``Qx`` here has the opposite sign to Gibaud et al. (1993) Eq. 15a
     (``Qx = k0 * (cos(alpha_i) - cos(alpha_f))``); ``pySAred`` plots ``-Qx``.
-    The specular condition ``alpha_f = alpha_i`` gives ``Qx = 0``; the direct
+    The specular condition ``alpha_f = alpha_i`` gives ``Qx = 0``; the transmitted
     beam (``alpha_f = -alpha_i``) gives ``Qz = 0``.
     """
     lam = _validate_wavelength(wavelength)
@@ -74,7 +74,7 @@ def angles_from_q(qx, qz, wavelength: float):
         s = 2 * arcsin(A / (2 * cos(d / 2)))
 
     Because ``|d / 2| < 90°``, the plain ``arctan`` (not ``atan2``) remains valid
-    below the horizon (``Qz < 0``). The direct-beam line ``alpha_f = -alpha_i``
+    below the horizon (``Qz < 0``). The transmitted-beam line ``alpha_f = -alpha_i``
     maps to ``Q = 0`` and has no unique inverse; it is returned as
     ``alpha_i = alpha_f = 0``.
     """

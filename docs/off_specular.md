@@ -17,10 +17,13 @@ zero and invalid pixels blank; it never substitutes a value.
 ## α_i / α_f geometry
 
 Two per-scan calibration modes are available in `AngleCalibration` and in the
-Off-Specular calibration panel:
+2D Map calibration panel:
 
-1. **Transmitted-beam fit (`mode="direct_beam"`, default)** — linear pixel-to-angle
-   mapping calibrated directly from the transmitted beam streak:
+1. **Transmitted-beam fit (`mode="transmitted_beam"`, default)** — linear
+   pixel-to-angle mapping calibrated from the unreflected **transmitted beam**
+   streak visible inside the reflectometry scan itself (not a separate
+   sample-out direct-beam scan; legacy alias `mode="direct_beam"` is still
+   accepted for backward compatibility):
 
    ```
    α_i     = θ
@@ -40,30 +43,31 @@ Off-Specular calibration panel:
    Its exact inverse `pixel_for_alpha_f_offset(offset_deg, nx, calibration)`
    uses `x₀ + s · (L / mm_per_pix) · tan(radians(offset_deg))` for
    `|offset_deg| < 90°` (returning `NaN` outside that range) and
-   `x₀ + s · offset_deg / Δ` in `direct_beam` mode, keeping crosshair selection
+   `x₀ + s · offset_deg / Δ` in `transmitted_beam` mode, keeping crosshair selection
    and constant-`Q` cuts exact in both modes. Switching modes preserves any
-   stored `DirectBeamFit`, `x₀`, `s`, and manual `L`/`W` values for that scan.
+   stored `TransmittedBeamFit`, `x₀`, `s`, and manual `L`/`W` values for that scan.
 
 | Symbol | Meaning | Source |
 | --- | --- | --- |
 | θ, 2θ | sample and detector angles of the frame | scan channels `th`, `tth` |
-| Δ | exit-angle step per displayed X pixel (°/px) | direct-beam fit (`direct_beam` mode) or effective `atan((W/nx)/L)` (`pysared` mode) |
+| Δ | exit-angle step per displayed X pixel (°/px) | transmitted-beam fit (`transmitted_beam` mode) or effective `atan((W/nx)/L)` (`pysared` mode) |
 | L, W | sample-to-detector distance and detector width (mm) | manual geometry (`pysared` mode; defaults `2500 mm`, `300 mm`) |
-| s | +1 if α_f increases with X, −1 if it decreases | sign of the direct-beam fit (or manual) |
+| s | +1 if α_f increases with X, −1 if it decreases | sign of the transmitted-beam fit (or manual) |
 | x₀ | pixel whose exit angle is 2θ − θ | specular peak (or manual) |
 
 The SuperADAM NeXus files contain `Detector1/sample_distance` and
 `Detector1/angular_width`, but in the example files both are written as 0, so
 the calibration is measured from the data.
 
-**Direct beam → Δ and s.** Part of the beam passes the sample without
-reflecting and stays at lab angle 0, i.e. at an angular offset −2θ from the
-detector reference direction. Its X position therefore moves linearly with 2θ.
+**Transmitted beam → Δ and s.** With the sample in the beam during a
+reflectometry scan, part of the beam passes the sample unreflected and stays at
+lab angle 0, i.e. at an angular offset −2θ from the detector reference
+direction. Its X position therefore moves linearly with 2θ.
 Frames that were not written to disk (e.g. an aborted scan) are skipped, and
 frames with |2θ| < 0.40° (`min_tth`) are excluded because grazing-angle sample
-masking shifts the transmitted direct-beam centroid toward the specular ridge
+masking shifts the transmitted-beam centroid toward the specular ridge
 (Gibaud, Vignaud & Sinha 1993, *Acta Cryst.* A49, Eq. 13 & Fig. 4) and the
-direct beam overlaps the specular ROI. For each remaining frame, the strongest
+transmitted beam overlaps the specular ROI. For each remaining frame, the strongest
 peak outside a ±15 px band around the specular peak and at least `edge_margin`
 (20 px) from the detector array borders is located (it must exceed 50 counts
 and 8× the frame's median + 1). Its centroid is computed after subtracting a
@@ -78,7 +82,7 @@ valid frames have predicted positions past the end of the inlier streak yet
 inside the detector array, that terminal pixel is treated as an active-edge
 cutoff, inliers within `edge_margin` (20 px) of it are removed, and the line
 is refitted on the clean interior. Scans that end before reaching an edge are
-not trimmed. Δ = 1 / |slope|. The direct beam lies at lower α_f than the
+not trimmed. Δ = 1 / |slope|. The transmitted beam lies at lower α_f than the
 reflection, so s = −sign(slope). At least five frames are required; otherwise
 Δ must be entered manually.
 
@@ -90,21 +94,21 @@ and α_f decreasing with X.
 **Specular peak → x₀.** x₀ is the median, over measured frames with at least
 200 counts in the scan's ROI X range, of the intensity centroid in that range.
 When 2θ is available, frames with |2θ| ≥ `min_tth` (0.40°) are preferred so
-low-angle direct-beam overlap inside the specular ROI cannot bias x₀ (falling
+low-angle transmitted-beam overlap inside the specular ROI cannot bias x₀ (falling
 back to all measured frames only if none at |2θ| ≥ `min_tth` meet the count
 threshold). Centroids use pixel-centre coordinates (pixel *i* spans [*i*, *i* + 1)),
 the same coordinates as the map and the α_f formula.
 Using the specular peak puts the specular ridge on α_i = α_f even when the
-recorded θ/2θ have a small misalignment. In the example scans the direct-beam
+recorded θ/2θ have a small misalignment. In the example scans the transmitted-beam
 line extrapolates to about 6 px (≈0.05°) below the specular peak at 2θ = 0,
 consistent with such an offset.
 
-In **Transmitted-beam fit** (`mode="direct_beam"`, default) mode, the mapping from
-pixel to angle is linear — the exact form the direct-beam calibration fits — whereas
+In **Transmitted-beam fit** (`mode="transmitted_beam"`, default) mode, the mapping from
+pixel to angle is linear — the exact form the transmitted-beam calibration fits — whereas
 **pySAred geometry** (`mode="pysared"`) uses the flat-detector `arctan` mapping above.
 In the example scans the detector covers about −3° to +5.4° around x₀; over that range
 the linear mapping differs from flat-detector `arctan` geometry by at most ~0.006°,
-less than one pixel (0.0082°). Fitting the direct beam with `arctan` geometry instead
+less than one pixel (0.0082°). Fitting the transmitted beam with `arctan` geometry instead
 does not reduce the residuals, so the data cannot tell the two apart.
 
 ## Sample curvature and background ROI overlay
@@ -169,11 +173,12 @@ for backward compatibility):
 
 * `roi_extraction.py` — whole-pixel ROI bounds, 2D and Y-axis integration, and
   reflection peak tracking.
-* `angle_calibration.py` — direct-beam fit and classic `pySAred` flat-detector
-  pixel-to-angle calibration (`AngleCalibration`, `DirectBeamFit`,
-  `find_direct_beam`, `fit_direct_beam`, `specular_center`, `calibrate`,
+* `angle_calibration.py` — transmitted-beam fit and classic `pySAred` flat-detector
+  pixel-to-angle calibration (`AngleCalibration`, `TransmittedBeamFit`,
+  `find_transmitted_beam`, `fit_transmitted_beam`, `specular_center`, `calibrate`,
   `alpha_f_offsets`, `alpha_f_offset_for_pixel`, `pixel_for_alpha_f_offset`,
-  `effective_deg_per_pixel`, `(α_i, α_f)` strip coordinates).
+  `effective_deg_per_pixel`, `(α_i, α_f)` strip coordinates; legacy aliases
+  `DirectBeamFit`, `find_direct_beam`, `fit_direct_beam` are also re-exported).
 * `kinematics.py` — specular `Q`, off-specular `(Qx, Qz)` and inverse
   `(α_i, α_f)` mapping, pixel `Qz` step, and constant-`Qz` / constant-`Qx`
   iso-contours.
@@ -205,9 +210,9 @@ for backward compatibility):
     SF `(ud − du)/(ud + du)`).
   Frames whose detector chunk was never written (for example an aborted scan) are omitted
   and counted in a notice above the map.
-* **Show fit / reference lines** draws the fitted direct-beam line (dotted magenta) on
+* **Show fit / reference lines** draws the fitted transmitted-beam line (dotted magenta) on
   the pixel/θ maps, and the specular line α_f = α_i / Qx = 0 (dash-dot; high-contrast
-  dark slate on Spin Asymmetry maps, white otherwise) plus the direct-beam line α_f = −α_i
+  dark slate on Spin Asymmetry maps, white otherwise) plus the transmitted-beam line α_f = −α_i
   on the α map. Overlays use distinct pen styles as well as colours (solid yellow Signal
   ROI, dashed cyan Background ROI, dashed sky horizontal cut, dash-dot rose vertical cut).
   In **α_i vs α_f** and **Qx vs Qz** modes, unticking **Show fit / reference lines** hides
@@ -238,7 +243,7 @@ plots −Qx), in units of 10⁻³ Å⁻¹ because it is about 100× smaller than
 the axes are not aspect-locked. In the default exact-cell mode (with `γ = 0` and
 **Smooth** off), each pixel cell is drawn exactly by mapping its four (α_i, α_f)
 corners to Q, so cells are slightly curved quadrilaterals and nothing is interpolated
-or regridded. The specular rod lies on Qx = 0 (dash-dot reference line). The direct
+or regridded. The specular rod lies on Qx = 0 (dash-dot reference line). The transmitted
 beam (α_f = −α_i) collapses to the origin and has no reference line in this view.
 
 Drawing ~150 000 cell polygons on every repaint makes panning slow, so in exact-cell
@@ -285,7 +290,7 @@ SA assumes equal exposure in both states (in the example files the monitor ratio
 ≈ 0.99), so **Counts / Monitor1** is recommended. Pixels with S ≤ 0 are undefined. Pixels
 with fewer raw counts in the paired sum than the threshold (default 10) are blanked on
 the map and cuts only; the values themselves are unchanged. The colour scale is diverging
-(`RdBu_r`) and symmetric about zero. Log scaling does not apply. The direct beam, which
+(`RdBu_r`) and symmetric about zero. Log scaling does not apply. The transmitted beam, which
 does not interact with the sample, shows SA ≈ 0 and is a useful check.
 
 ## Export

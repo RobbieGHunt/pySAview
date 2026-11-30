@@ -859,8 +859,8 @@ def test_cut_lines_drop_buttons_and_draggable_lines_all_modes(qtbot, window):
     assert not view._row_curve.isVisible() and not view._col_curve.isVisible()
 
 
-def test_calibration_mode_toggle_direct_beam_vs_pysared_per_scan(qtbot, window):
-    """Calibration mode toggle switches the card layout cleanly between Direct-beam fit
+def test_calibration_mode_toggle_transmitted_beam_vs_pysared_per_scan(qtbot, window):
+    """Calibration mode toggle switches the card layout cleanly between Transmitted-beam fit
     and pySAred geometry, updates α_f and Qx-Qz live using exact arctan/tan mappings,
     exports pySAred metadata, and stays strictly per-scan."""
     from pySAview.core.angle_calibration import (
@@ -871,26 +871,33 @@ def test_calibration_mode_toggle_direct_beam_vs_pysared_per_scan(qtbot, window):
     )
 
     view = window.view_offspec
+    # Backward-compatible widget aliases point to canonical renamed controls.
+    assert view.btn_mode_direct_beam is view.btn_mode_transmitted_beam
+    assert view.btn_fit_db is view.btn_fit_transmitted_beam
+    assert view.chk_show_db is view.chk_show_ref_lines
+    assert view.combo_y_axis is view.combo_axes
+    assert view.btn_export_png is view.btn_export_image
+
     window.tabs.setCurrentWidget(view)
     view._request_compute()
     _wait_for_map(qtbot, view)
     first_path = str(EXAMPLE.resolve())
     first_scan = window.loaded_scans[first_path]
 
-    # 1. Default mode is Direct-beam fit on stack page 0.
-    assert view.btn_mode_direct_beam.isChecked() and not view.btn_mode_pysared.isChecked()
+    # 1. Default mode is Transmitted-beam fit on stack page 0.
+    assert view.btn_mode_transmitted_beam.isChecked() and not view.btn_mode_pysared.isChecked()
     assert view.cal_mode_stack.currentIndex() == 0
-    assert first_scan.angle_calibration.mode == "direct_beam"
-    db_dpp = first_scan.angle_calibration.deg_per_pixel
+    assert first_scan.angle_calibration.mode == "transmitted_beam"
+    tb_dpp = first_scan.angle_calibration.deg_per_pixel
 
-    view.combo_y_axis.setCurrentIndex(view.combo_y_axis.findData("alpha"))
-    ext_db_alpha = view._map_extent()
-    view.combo_y_axis.setCurrentIndex(view.combo_y_axis.findData("q"))
-    ext_db_q = view._map_extent()
+    view.combo_axes.setCurrentIndex(view.combo_axes.findData("alpha"))
+    ext_tb_alpha = view._map_extent()
+    view.combo_axes.setCurrentIndex(view.combo_axes.findData("q"))
+    ext_tb_q = view._map_extent()
 
     # 2. Switch to pySAred geometry: stack switches to page 1 with default L=2500 mm, width=300 mm.
     view.btn_mode_pysared.click()
-    assert view.btn_mode_pysared.isChecked() and not view.btn_mode_direct_beam.isChecked()
+    assert view.btn_mode_pysared.isChecked() and not view.btn_mode_transmitted_beam.isChecked()
     assert view.cal_mode_stack.currentIndex() == 1
     assert view.spin_distance_mm.value() == pytest.approx(PYSARED_DEFAULT_DISTANCE_MM)
     assert view.spin_det_width_mm.value() == pytest.approx(DETECTOR_WIDTH_MM)
@@ -902,7 +909,7 @@ def test_calibration_mode_toggle_direct_beam_vs_pysared_per_scan(qtbot, window):
 
     # Larger L (2500 mm vs implied ~2051 mm) narrows the Qz span live.
     ext_ps_q = view._map_extent()
-    assert ext_ps_q[3] < ext_db_q[3]
+    assert ext_ps_q[3] < ext_tb_q[3]
 
     # Exact arctan / tan round-trip in Qx-Qz mode (including edge pixels far from x0).
     for row, x in ((10, 20), (40, 370), (100, 600), (80, 1000)):
@@ -916,9 +923,9 @@ def test_calibration_mode_toggle_direct_beam_vs_pysared_per_scan(qtbot, window):
     assert any("pySAred geometry" in line and "2500.0 mm" in line for line in header)
 
     # 3. Editing L and detector width updates α_f and Qx-Qz live.
-    view.combo_y_axis.setCurrentIndex(view.combo_y_axis.findData("alpha"))
+    view.combo_axes.setCurrentIndex(view.combo_axes.findData("alpha"))
     ext_2500_alpha = view._map_extent()
-    assert (ext_2500_alpha[3] - ext_2500_alpha[2]) < (ext_db_alpha[3] - ext_db_alpha[2])
+    assert (ext_2500_alpha[3] - ext_2500_alpha[2]) < (ext_tb_alpha[3] - ext_tb_alpha[2])
     view.spin_distance_mm.setValue(1800.0)
     assert first_scan.angle_calibration.sample_detector_distance_mm == pytest.approx(1800.0)
     ext_1800_alpha = view._map_extent()
@@ -938,8 +945,8 @@ def test_calibration_mode_toggle_direct_beam_vs_pysared_per_scan(qtbot, window):
     view._request_compute()
     _wait_for_map(qtbot, view)
     second_scan = window.loaded_scans[str(second_file.resolve())]
-    assert second_scan.angle_calibration.mode == "direct_beam"
-    assert view.btn_mode_direct_beam.isChecked() and view.cal_mode_stack.currentIndex() == 0
+    assert second_scan.angle_calibration.mode == "transmitted_beam"
+    assert view.btn_mode_transmitted_beam.isChecked() and view.cal_mode_stack.currentIndex() == 0
 
     # Switching back to 005572.nxs restores its pySAred mode, L=1800 mm, and width=280 mm.
     window.set_active_file(EXAMPLE)
@@ -949,12 +956,12 @@ def test_calibration_mode_toggle_direct_beam_vs_pysared_per_scan(qtbot, window):
     assert view.spin_distance_mm.value() == pytest.approx(1800.0)
     assert view.spin_det_width_mm.value() == pytest.approx(280.0)
 
-    # 5. Switching back to Direct-beam fit restores fitted °/px while remembering pySAred L/width.
-    view.btn_mode_direct_beam.click()
-    assert view.btn_mode_direct_beam.isChecked() and view.cal_mode_stack.currentIndex() == 0
-    assert first_scan.angle_calibration.mode == "direct_beam"
-    assert first_scan.angle_calibration.deg_per_pixel == pytest.approx(db_dpp)
-    assert view.spin_dpp.value() == pytest.approx(db_dpp, abs=1e-6)
+    # 5. Switching back to Transmitted-beam fit restores fitted °/px while remembering pySAred L/width.
+    view.btn_mode_transmitted_beam.click()
+    assert view.btn_mode_transmitted_beam.isChecked() and view.cal_mode_stack.currentIndex() == 0
+    assert first_scan.angle_calibration.mode == "transmitted_beam"
+    assert first_scan.angle_calibration.deg_per_pixel == pytest.approx(tb_dpp)
+    assert view.spin_dpp.value() == pytest.approx(tb_dpp, abs=1e-6)
 
     view.btn_mode_pysared.click()
     assert view.spin_distance_mm.value() == pytest.approx(1800.0)

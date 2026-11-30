@@ -364,8 +364,8 @@ def test_window_title_transmitted_beam_label_and_pysared_smooth_switch(qtbot):
     try:
         assert win.windowTitle() == "pySAview"
         offspec = win.view_offspec
-        assert offspec.btn_mode_direct_beam.text() == "Transmitted-beam fit"
-        assert offspec.btn_fit_db.text() == "Fit Transmitted Beam"
+        assert offspec.btn_mode_transmitted_beam.text() == "Transmitted-beam fit"
+        assert offspec.btn_fit_transmitted_beam.text() == "Fit Transmitted Beam"
 
         win.load_file(EXAMPLE_5572)
         assert win.windowTitle().startswith("pySAview — ")
@@ -377,7 +377,7 @@ def test_window_title_transmitted_beam_label_and_pysared_smooth_switch(qtbot):
         # Switching Transmitted-beam fit <-> pySAred geometry in Qx vs Qz and alpha views
         # with Smooth enabled must render cleanly without NaN-cast IndexError crashes
         for axes in ("q", "alpha", "th"):
-            offspec.combo_y_axis.setCurrentIndex(offspec.combo_y_axis.findData(axes))
+            offspec.combo_axes.setCurrentIndex(offspec.combo_axes.findData(axes))
             if axes in ("q", "alpha"):
                 offspec.chk_smooth_map.setChecked(True)
             offspec.btn_mode_pysared.click()
@@ -385,10 +385,10 @@ def test_window_title_transmitted_beam_label_and_pysared_smooth_switch(qtbot):
             offspec.grab()  # forces full SmoothResampledMapItem.paint() + _ensure_overview()
             assert win.loaded_scans[str(EXAMPLE_5572)].angle_calibration.mode == "pysared"
 
-            offspec.btn_mode_direct_beam.click()
+            offspec.btn_mode_transmitted_beam.click()
             QApplication.processEvents()
             offspec.grab()
-            assert win.loaded_scans[str(EXAMPLE_5572)].angle_calibration.mode == "direct_beam"
+            assert win.loaded_scans[str(EXAMPLE_5572)].angle_calibration.mode == "transmitted_beam"
     finally:
         win.view_offspec.shutdown()
 

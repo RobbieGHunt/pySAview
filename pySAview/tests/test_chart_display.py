@@ -270,7 +270,7 @@ def test_scan_plot_view_session_state_roundtrip(qtbot):
 
     first.combo_x.setCurrentIndex(first.combo_x.findData("Q"))
     first.combo_y.setCurrentIndex(first.combo_y.findData("Detector1"))
-    first.combo_norm.setCurrentIndex(first.combo_norm.findData("monitor_time"))
+    first.combo_norm.setCurrentIndex(first.combo_norm.findData("monitor_cps"))
     first.spin_reference_rate.setValue(2500.0)
     first.combo_sigma.setCurrentIndex(first.combo_sigma.findData(3))
     first.spin_wavelength.setValue(4.95)
@@ -304,7 +304,15 @@ def test_scan_plot_view_session_state_roundtrip(qtbot):
 
     assert second.combo_x.currentData() == "Q"
     assert second.combo_y.currentData() == "Detector1"
-    assert second.combo_norm.currentData() == "monitor_time"
+    assert second.combo_norm.currentData() == "monitor_cps"
+
+    # Legacy saved session using "monitor_time" migrates cleanly to "monitor_cps".
+    legacy_state = dict(reloaded, normalization="monitor_time")
+    third = ScanPlotView()
+    qtbot.addWidget(third)
+    third.add_scan(data)
+    third.apply_session_state(legacy_state)
+    assert third.combo_norm.currentData() == "monitor_cps"
     assert second.spin_reference_rate.value() == pytest.approx(2500.0)
     assert second.combo_sigma.currentData() == 3
     assert second.spin_wavelength.value() == pytest.approx(4.95)

@@ -27,8 +27,9 @@ It does not estimate `mean(M)` or `sum(M) / sum(t)` separately for each file.
 No uncertainty is assigned to this chosen display convention. If a physical
 reference-rate calibration has uncertainty, that needs a separate model.
 
-`monitor_time` and `monitor_cps` are internal names retained for the last
-mode; it requires monitor counts but not a second division by dwell time.
+`monitor_cps` is the canonical internal key for this mode (`monitor_time` is
+retained as a backward-compatible alias); it requires monitor counts and never
+performs a second division by dwell time.
 
 ## pySAred 1.5.3 uncertainty convention (Scan Charts)
 

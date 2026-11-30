@@ -8,7 +8,7 @@ NumPy/SciPy (with zero ``PyQt6``, ``pyqtgraph``, or ``h5py`` dependencies):
    Detector ROI whole-pixel bounds, 2D and Y-axis integration, and reflection
    peak tracking across scan frames.
 2. :mod:`~pySAview.core.reduction.angle_calibration`
-   Direct-beam and specular pixel-to-angle calibration (``deg_per_pixel``,
+   Transmitted-beam and specular pixel-to-angle calibration (``deg_per_pixel``,
    specular reference ``x0``, detector orientation ``sign``, and
    ``(alpha_i, alpha_f)`` coordinates).
 3. :mod:`~pySAview.core.reduction.kinematics`
@@ -30,8 +30,9 @@ NumPy/SciPy (with zero ``PyQt6``, ``pyqtgraph``, or ``h5py`` dependencies):
    Reversible per-spin ROI shear-and-regrid sample curvature correction
    following pySAred 1.5.3.
 8. :mod:`~pySAview.core.reduction.background`
-   Width- and Y-locked background ROI geometry, overlap check, and pySAred
-   1.5.3 background subtraction with ``Qz`` skip cutoff.
+   Freely resizable (default width- and Y-matched) background ROI geometry with
+   exact pixel-area scaling, overlap check, and pySAred 1.5.3 background
+   subtraction with ``Qz`` skip cutoff.
 9. :mod:`~pySAview.core.reduction.resolution`
    Gaussian 1-sigma angular and ``Qz`` resolution in both ``pySAred``
    (``FWHM_proj``) and Gunnar ``Sared`` (``0.68``) modes.
@@ -40,7 +41,7 @@ NumPy/SciPy (with zero ``PyQt6``, ``pyqtgraph``, or ``h5py`` dependencies):
     and per-curve point trimming.
 11. :mod:`~pySAview.core.reduction.plateau`
     Automated pre-critical-edge (total reflection plateau -> 1) scale-factor
-    estimation robust to imperfect overillumination and direct-beam spillover.
+    estimation robust to imperfect overillumination and transmitted-beam spillover.
 """
 
 from pySAview.core.reduction.angle_calibration import (
@@ -49,6 +50,7 @@ from pySAview.core.reduction.angle_calibration import (
     AngleCalibration,
     CalibrationError,
     DirectBeamFit,
+    TransmittedBeamFit,
     alpha_angles,
     alpha_f_offset_for_pixel,
     alpha_f_offsets,
@@ -56,7 +58,9 @@ from pySAview.core.reduction.angle_calibration import (
     calibrate,
     effective_deg_per_pixel,
     find_direct_beam,
+    find_transmitted_beam,
     fit_direct_beam,
+    fit_transmitted_beam,
     implied_distance_mm,
     pixel_for_alpha_f_offset,
     pixel_pitch_mm,
@@ -162,6 +166,7 @@ __all__ = [
     "DETECTOR_WIDTH_MM",
     "DirectBeamFit",
     "PYSARED_DEFAULT_DISTANCE_MM",
+    "TransmittedBeamFit",
     "alpha_angles",
     "alpha_f_offset_for_pixel",
     "alpha_f_offsets",
@@ -169,7 +174,9 @@ __all__ = [
     "calibrate",
     "effective_deg_per_pixel",
     "find_direct_beam",
+    "find_transmitted_beam",
     "fit_direct_beam",
+    "fit_transmitted_beam",
     "implied_distance_mm",
     "pixel_for_alpha_f_offset",
     "pixel_pitch_mm",

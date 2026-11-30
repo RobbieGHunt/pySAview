@@ -109,7 +109,7 @@ def test_raw_motor_channel_has_no_poisson_error_bars(view):
 def test_fixed_reference_rate_applies_identically_to_overlays(view):
     view.add_scan(scan())
     view.add_scan(scan("second.nxs", detector=(0, 100, 200), monitor=(2000, 1000, 1000)))
-    set_mode(view, "monitor_time")
+    set_mode(view, "monitor_cps")
     view.spin_reference_rate.setValue(250)
     assert len(view._current_curves) == 2
     assert view._current_curves[0].y[1] == view._current_curves[1].y[1] == 25
@@ -142,7 +142,7 @@ def test_export_retains_interval_precision_method_and_processing(view, tmp_path,
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(target), "Tab-delimited text (*.txt)"))
     monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: None)
     view.add_scan(scan())
-    set_mode(view, "monitor_time")
+    set_mode(view, "monitor_cps")
     view.spin_reference_rate.setValue(123.456789)
     view.export_data()
     header, rows = read_table(target)
@@ -151,7 +151,7 @@ def test_export_retains_interval_precision_method_and_processing(view, tmp_path,
     assert float(rows[0]["UpperBound"]) == view._current_curves[0].y_upper[0]
     assert float(rows[0]["StdUncertainty"]) == view._current_curves[0].y_err[0]
     text = " ".join(header)
-    assert "Normalization: monitor_time" in text
+    assert "Normalization: monitor_cps" in text
     assert "Reference monitor rate: 123.456789" in text
     assert "pySAred 1.5.3" in text and "source: first.nxs" in text
     assert "Log axes hide" in view.processing_status

@@ -1,4 +1,4 @@
-"""SuperADAM NeXus Explorer (pySAview).
+"""pySAview — SuperADAM Neutron Reflectometry Viewer & Reduction Suite.
 
 Explorer for ILL SuperADAM polarized neutron reflectometry NeXus files.
 """

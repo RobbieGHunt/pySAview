@@ -1,4 +1,4 @@
-"""Application entry point and lifecycle manager for SuperADAM NeXus Explorer."""
+"""Application entry point and lifecycle manager for pySAview."""
 
 from __future__ import annotations
 
