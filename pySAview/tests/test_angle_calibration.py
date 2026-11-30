@@ -958,5 +958,152 @@ def test_transmitted_beam_backward_compatible_aliases():
     assert fit_new == fit_old
 
 
+def test_tier2_left_side_transmitted_beam_ignores_brighter_right_static_artifact():
+    """Tier 2 per-side search recovers a left-moving transmitted beam even when a brighter
+    static artifact on the right side dominates the full-detector peak search."""
+    rng = np.random.default_rng(21)
+    nx = 1024
+    x = np.arange(nx, dtype=float) + 0.5
+    tth = np.linspace(0.0, 2.6, 53)  # 0.05° steps
+    slope_true, intercept_true, x0_true = -125.0, 598.0, 600.5
+
+    expected = np.full((tth.size, nx), 1.0, dtype=float)
+    expected += 3000.0 * np.exp(-0.5 * ((x - x0_true) / 2.5) ** 2)  # specular peak
+    expected += 1200.0 * np.exp(-0.5 * ((x - 760.5) / 2.0) ** 2)  # brighter static artifact on right
+    for i, t in enumerate(tth):
+        centre = intercept_true + slope_true * t
+        expected[i] += 350.0 * np.exp(-0.5 * ((x - centre) / 2.0) ** 2)  # left-side transmitted beam
+    counts = rng.poisson(expected).astype(float)
+
+    cal = calibrate(counts, tth, np.tile([585.0, 615.0], (tth.size, 1)))
+    assert cal.fit is not None
+    assert cal.sign == 1  # negative slope -> α_f increases with X
+    assert cal.fit.slope_px_per_deg == pytest.approx(slope_true, rel=1e-2)
+    assert cal.deg_per_pixel == pytest.approx(1.0 / abs(slope_true), rel=1e-2)
+    assert cal.fit.rms_px < 0.5
+    assert cal.fit.min_tth_used >= 0.40
+    assert np.all(cal.fit.positions_px < 585.0)
+
+
+def test_tier3_low_tth_analyzer_mode_ignores_yoneda_wing():
+    """Tier 3 low-2θ fallback recovers an analyzer-cutoff transmitted beam (0.18°–0.30°,
+    lower counts) on the left side while ignoring a denser competing Yoneda wing (0.42°–0.62°)."""
+    rng = np.random.default_rng(31)
+    nx = 1024
+    x = np.arange(nx, dtype=float) + 0.5
+    tth = np.repeat(np.round(np.arange(0.0, 1.501, 0.02), 4), 2)  # 2 active channels per 2θ step
+    slope_true, intercept_true, x0_true = -150.0, 249.0, 245.5
+
+    expected = np.full((tth.size, nx), 0.15, dtype=float)
+    expected += 1500.0 * np.exp(-0.5 * ((x - x0_true) / 2.5) ** 2)  # specular peak
+    for i, t in enumerate(tth):
+        if 0.18 <= t <= 0.30:
+            # Lower-count transmitted beam cutting off near 2θ ≈ 0.30° (below Tier 1/2's 50-count threshold).
+            amp = 18.0 - 75.0 * (t - 0.18)  # 18 -> 9 counts
+            centre = intercept_true + slope_true * t
+            expected[i] += amp * np.exp(-0.5 * ((x - centre) / 1.6) ** 2)
+        if 0.42 <= t <= 0.62:
+            # Competing Yoneda / diffuse wing on the same left side (22 frames > 14 TB frames).
+            expected[i] += 10.0 * np.exp(-0.5 * ((x - 222.0) / 2.5) ** 2)
+    counts = rng.poisson(expected).astype(float)
+
+    roi_x = np.tile([228.0, 258.0], (tth.size, 1))
+    cal = calibrate(counts, tth, roi_x)
+    assert cal.fit is not None
+    assert cal.sign == 1
+    assert cal.fit.slope_px_per_deg == pytest.approx(slope_true, rel=0.05)
+    assert cal.deg_per_pixel == pytest.approx(1.0 / abs(slope_true), rel=0.05)
+    assert cal.fit.rms_px < 1.0
+    assert 0.16 <= cal.fit.min_tth_used <= 0.20
+    assert cal.fit.max_tth_used <= 0.32
+    assert np.all(cal.fit.positions_px < 228.0)
+
+    # Adding a bright noisy static artifact on the opposite side must not block Tier 3 fallback.
+    counts_with_static = counts + rng.poisson(
+        400.0 * np.exp(-0.5 * ((x - 700.5) / 2.0) ** 2), size=(tth.size, nx)
+    ).astype(float)
+    cal_with_static = calibrate(counts_with_static, tth, roi_x)
+    assert cal_with_static.fit is not None
+    assert cal_with_static.sign == 1
+    assert cal_with_static.fit.slope_px_per_deg == pytest.approx(slope_true, rel=0.05)
+    assert cal_with_static.fit.rms_px < 1.0
+    assert cal_with_static.fit.max_tth_used <= 0.32
+
+    # An explicit stricter min_tth (> 0.40°) must not silently fall back to low-2θ Tier 3.
+    with pytest.raises(CalibrationError):
+        calibrate(counts, tth, roi_x, min_tth=0.50)
+
+
+def test_noise_and_static_spikes_raise_calibration_error():
+    """Pure Poisson noise, static spikes (exact or noisy), and diffuse Yoneda bands without
+    a transmitted beam must raise CalibrationError rather than producing false positives."""
+    nx = 1024
+    x = np.arange(nx, dtype=float) + 0.5
+    tth = np.linspace(0.0, 3.0, 80)
+    spec_roi = np.tile([385.0, 415.0], (tth.size, 1))
+    spec = 2500.0 * np.exp(-0.5 * ((x - 400.5) / 2.5) ** 2)
+
+    # 1. Pure Poisson noise across several background rates.
+    for seed, bg in ((101, 0.2), (102, 1.0), (103, 5.0)):
+        rng = np.random.default_rng(seed)
+        counts = rng.poisson(bg + spec[None, :], size=(tth.size, nx)).astype(float)
+        with pytest.raises(CalibrationError):
+            calibrate(counts, tth, spec_roi)
+
+    # 2. Exact flat/static spikes (high-count Tier 1/2 regime and low-count Tier 3 regime).
+    for amp, pos in ((600.0, 700.5), (15.0, 180.5)):
+        counts_flat = np.full((tth.size, nx), 0.5, dtype=float) + spec[None, :]
+        counts_flat += amp * np.exp(-0.5 * ((x - pos) / 2.0) ** 2)[None, :]
+        with pytest.raises(CalibrationError):
+            calibrate(counts_flat, tth, spec_roi)
+
+    # 3. Realistic Poisson-noisy static spikes (small frame-to-frame centroid jitter).
+    rng_static = np.random.default_rng(104)
+    for amp, pos in ((600.0, 700.5), (15.0, 180.5)):
+        expected = np.full((tth.size, nx), 0.5, dtype=float) + spec[None, :]
+        expected += amp * np.exp(-0.5 * ((x - pos) / 2.0) ** 2)[None, :]
+        counts_noisy_static = rng_static.poisson(expected).astype(float)
+        with pytest.raises(CalibrationError):
+            calibrate(counts_noisy_static, tth, spec_roi)
+
+    # 4. Yoneda-like static diffuse band at 0.42°–0.62° with no transmitted beam.
+    rng_yoneda = np.random.default_rng(105)
+    tth_y = np.repeat(np.round(np.arange(0.0, 1.501, 0.02), 4), 2)
+    exp_y = np.full((tth_y.size, nx), 0.15, dtype=float)
+    exp_y += 1500.0 * np.exp(-0.5 * ((x - 245.5) / 2.5) ** 2)
+    for i, t in enumerate(tth_y):
+        if 0.42 <= t <= 0.62:
+            exp_y[i] += 12.0 * np.exp(-0.5 * ((x - 222.0) / 2.5) ** 2)
+    counts_y = rng_yoneda.poisson(exp_y).astype(float)
+    with pytest.raises(CalibrationError):
+        calibrate(counts_y, tth_y, np.tile([228.0, 258.0], (tth_y.size, 1)))
+
+
+@pytest.mark.parametrize("fname", ("005790.nxs", "005791.nxs"))
+def test_real_analyzer_scans_recover_left_moving_transmitted_beam(fname):
+    """Real 4-channel analyzer-mode scans recover the left-moving transmitted beam streak."""
+    from pySAview.core.nexus_reader import NexusReader
+    from pySAview.core.off_specular import DETECTOR_PATH, compute_off_specular_map
+
+    path = DATA / fname
+    if not path.exists():
+        pytest.skip(f"{fname} not present in {DATA}")
+
+    with NexusReader(path) as reader:
+        scan = reader.parse_scan()
+        omap = compute_off_specular_map(reader.file[DETECTOR_PATH], None, source_path=path)
+    tth = np.asarray(scan.variables["tth"].data, dtype=float)
+    roi = scan.detector_roi
+    roi_x = np.tile([roi[0], roi[1]], (omap.n_frames, 1)).astype(float)
+
+    cal = calibrate(omap.counts, tth, roi_x, written=omap.written)
+    assert cal.fit is not None
+    assert cal.sign == 1
+    assert cal.fit.slope_px_per_deg < -100.0
+    assert np.all(cal.fit.positions_px < cal.x0)
+    assert cal.fit.rms_px < 1.2
+
+
+
 
 

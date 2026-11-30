@@ -64,27 +64,50 @@ reflectometry scan, part of the beam passes the sample unreflected and stays at
 lab angle 0, i.e. at an angular offset −2θ from the detector reference
 direction. Its X position therefore moves linearly with 2θ.
 Frames that were not written to disk (e.g. an aborted scan) are skipped, and
-frames with |2θ| < 0.40° (`min_tth`) are excluded because grazing-angle sample
-masking shifts the transmitted-beam centroid toward the specular ridge
-(Gibaud, Vignaud & Sinha 1993, *Acta Cryst.* A49, Eq. 13 & Fig. 4) and the
-transmitted beam overlaps the specular ROI. For each remaining frame, the strongest
-peak outside a ±15 px band around the specular peak and at least `edge_margin`
-(20 px) from the detector array borders is located (it must exceed 50 counts
-and 8× the frame's median + 1). Its centroid is computed after subtracting a
-local sideband median background around the peak window. A Theil–Sen line is
-fitted to these centroids, then refined by least squares with iterative
-rejection of points further than max(3 px, 3 robust σ) from the line.
+the primary pass excludes frames with |2θ| < 0.40° (`min_tth`) because
+grazing-angle sample masking shifts the transmitted-beam centroid toward the
+specular ridge (Gibaud, Vignaud & Sinha 1993, *Acta Cryst.* A49, Eq. 13 &
+Fig. 4) and the transmitted beam overlaps the specular ROI. For each remaining
+frame, the strongest peak outside a ±15 px band around the specular peak and at
+least `edge_margin` (20 px) from the detector array borders is located (it must
+exceed 50 counts and 8× the frame's median + 1). Its centroid is computed after
+subtracting a local sideband median background around the peak window. A
+Theil–Sen line is fitted to these centroids, then refined by least squares with
+iterative rejection of points further than max(3 px, 3 robust σ) from the line.
+
+To handle opposite detector orientations, competing static features, and
+analyzer setups automatically, `fit_transmitted_beam` uses a three-tier
+strategy:
+
+1. **Primary full-detector pass** at `min_tth` (default 0.40°), requiring a
+   moving streak (span ≥ 5 px and |slope| ≥ 5 px/°).
+2. **Independent left/right per-side search** at `min_tth`: if the primary pass
+   finds no moving streak (for example, when a brighter static leakage or
+   diffuse band on one side of specular masks a moving transmitted beam on the
+   opposite side), pixels strictly left (`x < x₀ − 15`) and strictly right
+   (`x ≥ x₀ + 15`) of the specular band are searched independently, keeping only
+   streaks that diverge from the specular peak.
+3. **Low-2θ analyzer-mode fallback** (when the default `min_tth ≤ 0.40°` still
+   yields no streak): designed for supermirror-analyzer 4-channel scans where
+   angular acceptance attenuates the transmitted beam and cuts it off near
+   2θ ≈ 0.30° while Yoneda/diffuse features can appear at 2θ ≈ 0.42°–0.62°.
+   Each side of specular is searched independently down to |2θ| ≥ 0.16° with
+   lower per-frame thresholds (peak ≥ 3 counts, ≥ 3× median + 1, window sum
+   ≥ 10 counts) and deterministic pairwise-line consensus to reject competing
+   Yoneda or diffuse clusters. Strict validation (divergence from `x₀`, span
+   ≥ 6 px, |slope| ≥ 20 px/°, ≥ 3 distinct 2θ values, and RMS ≤ 1.5 px) ensures
+   pure noise and static artifacts still raise `CalibrationError`.
 
 To guard against internal active-detector cutoffs (such as SuperADAM's 1024 px
-TDC readout whose active cathode ends near x ≈ 912 px), valid measured frames
-not in the inlier set are checked against the fitted line: if at least two
-valid frames have predicted positions past the end of the inlier streak yet
-inside the detector array, that terminal pixel is treated as an active-edge
-cutoff, inliers within `edge_margin` (20 px) of it are removed, and the line
-is refitted on the clean interior. Scans that end before reaching an edge are
-not trimmed. Δ = 1 / |slope|. The transmitted beam lies at lower α_f than the
-reflection, so s = −sign(slope). At least five frames are required; otherwise
-Δ must be entered manually.
+TDC readout whose active cathode ends near x ≈ 912 px), in the standard passes
+valid measured frames not in the inlier set are checked against the fitted line:
+if at least two valid frames have predicted positions past the end of the inlier
+streak yet inside the detector array, that terminal pixel is treated as an
+active-edge cutoff, inliers within `edge_margin` (20 px) of it are removed, and
+the line is refitted on the clean interior. Scans that end before reaching an
+edge are not trimmed. Δ = 1 / |slope|. The transmitted beam lies at lower α_f
+than the reflection, so s = −sign(slope). At least five frames are required;
+otherwise Δ must be entered manually.
 
 On the example scans 5572 and 5594 the fit gives 122.17 px/° and 122.16 px/°
 (Δ = 0.008185°/px and 0.008186°/px, agreeing to <0.01%, with 1024 px ≈ 8.4°),

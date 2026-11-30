@@ -477,13 +477,17 @@ def _find_transmitted_beam_candidates(
     max_tth: float | None = None,
     min_counts: float = 50.0,
     contrast: float = 8.0,
+    min_window_sum: float = 0.0,
     half_width: int = 6,
     edge_margin: int = 20,
     written: np.ndarray | None = None,
+    side: Literal["both", "left", "right"] = "both",
 ) -> tuple[np.ndarray, np.ndarray, int, dict[int, int]]:
     min_tth, max_tth = _validate_tth_bounds(min_tth, max_tth)
     edge_margin = _validate_edge_margin(edge_margin)
     written_arr = _validate_written(written)
+    if side not in ("both", "left", "right"):
+        raise ValueError("side must be 'both', 'left', or 'right'")
     counts = np.asarray(counts, dtype=float)
     tth = np.asarray(tth, dtype=float)
     nx = counts.shape[1]
@@ -491,6 +495,7 @@ def _find_transmitted_beam_candidates(
         return np.zeros(0, dtype=int), np.zeros(0, dtype=float), 0, {}
 
     lo, hi = int(np.floor(min(exclude))), int(np.ceil(max(exclude)))
+    lo_c, hi_c = max(lo, 0), max(hi, 0)
     x = np.arange(nx, dtype=float) + 0.5  # pixel i spans [i, i + 1)
     n = min(counts.shape[0], tth.size)
     if written_arr is not None:
@@ -514,7 +519,12 @@ def _find_transmitted_beam_candidates(
             continue
         profile = np.nan_to_num(counts[i], nan=0.0, posinf=0.0, neginf=0.0)
         outside = profile.copy()
-        outside[max(lo, 0):max(hi, 0)] = 0.0
+        if side == "left":
+            outside[lo_c:] = 0.0
+        elif side == "right":
+            outside[:hi_c] = 0.0
+        else:
+            outside[lo_c:hi_c] = 0.0
         j = int(np.argmax(outside))
         peak = outside[j]
         if peak < min_counts or peak < contrast * (np.median(profile) + 1.0):
@@ -544,7 +554,7 @@ def _find_transmitted_beam_candidates(
         if w.sum() <= 0:
             w = np.clip(outside[a:b], 0.0, None)
         w_sum = float(w.sum())
-        if w_sum <= 0:
+        if w_sum <= 0 or w_sum < min_window_sum:
             continue
         frames.append(i)
         positions.append(float(np.sum(x[a:b] * w) / w_sum))
@@ -601,6 +611,365 @@ def find_transmitted_beam(
     return frames, positions
 
 
+def _fit_transmitted_beam_pass(
+    counts: np.ndarray,
+    tth: np.ndarray,
+    exclude: tuple[float, float],
+    *,
+    min_frames: int,
+    reject_px: float,
+    min_tth: float,
+    max_tth: float | None,
+    min_counts: float,
+    contrast: float,
+    min_window_sum: float,
+    half_width: int,
+    edge_margin: int,
+    written_arr: np.ndarray | None,
+    side: Literal["both", "left", "right"],
+    trim_internal_edge: bool = True,
+    require_away_from_specular: bool = False,
+    min_span_px: float = 0.0,
+    min_slope_px_per_deg: float = 0.0,
+    max_rms_px: float | None = None,
+    min_distinct_tth: int = 2,
+) -> TransmittedBeamFit:
+    frames, pos, excluded_low_tth, border_peaks = _find_transmitted_beam_candidates(
+        counts,
+        tth,
+        exclude,
+        min_tth=min_tth,
+        max_tth=max_tth,
+        min_counts=min_counts,
+        contrast=contrast,
+        min_window_sum=min_window_sum,
+        half_width=half_width,
+        edge_margin=edge_margin,
+        written=written_arr,
+        side=side,
+    )
+    nx = counts.shape[1]
+    x_mid = 0.5 * (float(min(exclude)) + float(max(exclude)))
+    max_intercept_offset = max(80.0, 0.25 * nx)
+
+    def _refine_line(
+        init_slope: float,
+        init_intercept: float,
+        init_keep: np.ndarray | None = None,
+    ) -> tuple[float, float, np.ndarray]:
+        sl, ic = float(init_slope), float(init_intercept)
+        kp = (
+            np.ones(frames.size, dtype=bool)
+            if init_keep is None
+            else np.asarray(init_keep, dtype=bool).copy()
+        )
+        for it in range(10):
+            if kp.sum() < min_frames:
+                break
+            resid = pos - (ic + sl * t_all)
+            rk = resid[kp]
+            sigma = 1.4826 * np.median(np.abs(rk - np.median(rk)))
+            new_kp = np.abs(resid) <= max(reject_px, 3.0 * sigma)
+            if new_kp.sum() < min_frames or np.ptp(t_all[new_kp]) <= 0:
+                kp = new_kp
+                break
+            tx = t_all[new_kp]
+            tx_mean = float(np.mean(tx))
+            dx = tx - tx_mean
+            denom = float(np.dot(dx, dx))
+            if denom <= 0.0:
+                kp = new_kp
+                break
+            px = pos[new_kp]
+            px_mean = float(np.mean(px))
+            sl = float(np.dot(dx, px - px_mean) / denom)
+            ic = px_mean - sl * tx_mean
+            if np.array_equal(new_kp, kp) and (init_keep is None or it > 0):
+                break
+            kp = new_kp
+        return float(sl), float(ic), kp
+
+    slope = intercept = np.nan
+    keep = np.zeros(frames.size, dtype=bool)
+    t_all = tth[frames]
+    if frames.size >= min_frames and np.ptp(t_all) > 0:
+        # Theil–Sen start: median pairwise slope is not dragged by a few strong outliers.
+        i, j = np.triu_indices(frames.size, k=1)
+        dt = t_all[j] - t_all[i]
+        ok = dt != 0
+        if np.any(ok):
+            cand_slopes = (pos[j] - pos[i])[ok] / dt[ok]
+            slope = float(np.median(cand_slopes))
+            intercept = float(np.median(pos - slope * t_all))
+            slope, intercept, keep = _refine_line(slope, intercept)
+
+            # When a competing cluster (e.g. a Yoneda wing or diffuse band) outnumbers
+            # the transmitted-beam pairs in Theil-Sen, use deterministic pairwise-line
+            # consensus restricted to physically diverging streaks.
+            t_round = np.round(t_all, 4)
+            need_consensus = (
+                keep.sum() < min_frames
+                or not np.any(keep)
+                or not np.isfinite(slope)
+                or slope == 0
+                or not np.isfinite(1.0 / abs(slope))
+                or np.ptp(pos[keep]) < max(min_span_px, 1e-9)
+                or abs(slope) < min_slope_px_per_deg
+                or (min_distinct_tth > 1 and np.unique(t_round[keep]).size < min_distinct_tth)
+            )
+            if not need_consensus and max_rms_px is not None:
+                pred_k = intercept + slope * t_all[keep]
+                if float(np.sqrt(np.mean((pos[keep] - pred_k) ** 2))) > max_rms_px:
+                    need_consensus = True
+            if not need_consensus and require_away_from_specular:
+                t_abs_k = np.abs(t_all[keep])
+                pred_k = intercept + slope * t_all[keep]
+                d_lo = abs(float(pred_k[int(np.argmin(t_abs_k))]) - x_mid)
+                d_hi = abs(float(pred_k[int(np.argmax(t_abs_k))]) - x_mid)
+                if d_hi <= d_lo + 2.0 or abs(intercept - x_mid) > max_intercept_offset:
+                    need_consensus = True
+
+            if need_consensus and require_away_from_specular:
+                # Cap pair evaluations deterministically for very large scans.
+                if frames.size > 96:
+                    sub = np.linspace(0, frames.size - 1, 96, dtype=int)
+                    pi, pj = np.triu_indices(sub.size, k=1)
+                    ia, ib = sub[pi], sub[pj]
+                else:
+                    ia, ib = i, j
+                dt_p = t_all[ib] - t_all[ia]
+                valid_p = np.abs(dt_p) > 1e-6
+                if np.any(valid_p):
+                    ia, ib, dt_p = ia[valid_p], ib[valid_p], dt_p[valid_p]
+                    sl_p = (pos[ib] - pos[ia]) / dt_p
+                    ic_p = pos[ia] - sl_p * t_all[ia]
+                    # Pair must diverge from specular and extrapolate near x_mid at 2θ = 0.
+                    d_a = np.abs(pos[ia] - x_mid)
+                    d_b = np.abs(pos[ib] - x_mid)
+                    t_a = np.abs(t_all[ia])
+                    t_b = np.abs(t_all[ib])
+                    diverging = ((t_b > t_a) & (d_b > d_a)) | ((t_a > t_b) & (d_a > d_b))
+                    phys = (
+                        diverging
+                        & (np.abs(sl_p) >= max(min_slope_px_per_deg, 5.0))
+                        & (np.abs(ic_p - x_mid) <= max_intercept_offset)
+                    )
+                    if np.any(phys):
+                        sl_p, ic_p = sl_p[phys], ic_p[phys]
+                        # Evaluate all candidate lines against every candidate frame in one matrix op.
+                        resid_mat = np.abs(pos[None, :] - (ic_p[:, None] + sl_p[:, None] * t_all[None, :]))
+                        inlier_mat = resid_mat <= reject_px
+                        counts_in = inlier_mat.sum(axis=1)
+                        enough = counts_in >= min_frames
+                        if np.any(enough):
+                            sl_p = sl_p[enough]
+                            ic_p = ic_p[enough]
+                            resid_mat = resid_mat[enough]
+                            inlier_mat = inlier_mat[enough]
+                            counts_in = counts_in[enough]
+
+                            pos_hi = np.where(inlier_mat, pos[None, :], -np.inf).max(axis=1)
+                            pos_lo = np.where(inlier_mat, pos[None, :], np.inf).min(axis=1)
+                            t_hi = np.where(inlier_mat, t_all[None, :], -np.inf).max(axis=1)
+                            t_lo = np.where(inlier_mat, t_all[None, :], np.inf).min(axis=1)
+                            span_ok = ((pos_hi - pos_lo) >= max(min_span_px, 1e-9)) & ((t_hi - t_lo) > 0)
+                            if np.any(span_ok):
+                                sl_p = sl_p[span_ok]
+                                ic_p = ic_p[span_ok]
+                                resid_mat = resid_mat[span_ok]
+                                inlier_mat = inlier_mat[span_ok]
+                                counts_in = counts_in[span_ok]
+
+                                inlier_mean_resid = np.where(inlier_mat, resid_mat, 0.0).sum(axis=1) / counts_in
+                                best_candidates = np.lexsort((inlier_mean_resid, -counts_in))
+                                packed_masks = np.packbits(inlier_mat, axis=1)
+                                seen_masks: set[bytes] = set()
+                                valid_checked = 0
+                                refined_checked = 0
+                                best_tuple: tuple[int, float, float, float, np.ndarray] | None = None
+                                for idx_c in best_candidates:
+                                    mask_key = packed_masks[idx_c].tobytes()
+                                    if mask_key in seen_masks:
+                                        continue
+                                    seen_masks.add(mask_key)
+                                    mask_c = inlier_mat[idx_c]
+                                    if min_distinct_tth > 1 and np.unique(t_round[mask_c]).size < min_distinct_tth:
+                                        continue
+                                    if refined_checked >= 512:
+                                        break
+                                    refined_checked += 1
+                                    sl_r, ic_r, kp_r = _refine_line(
+                                        float(sl_p[idx_c]),
+                                        float(ic_p[idx_c]),
+                                        init_keep=mask_c,
+                                    )
+                                    n_in = int(kp_r.sum())
+                                    if (
+                                        n_in < min_frames
+                                        or not np.isfinite(sl_r)
+                                        or sl_r == 0
+                                        or not np.isfinite(1.0 / abs(sl_r))
+                                        or abs(sl_r) < min_slope_px_per_deg
+                                    ):
+                                        continue
+                                    if np.ptp(t_all[kp_r]) <= 0 or float(np.ptp(pos[kp_r])) < max(min_span_px, 1e-9):
+                                        continue
+                                    if min_distinct_tth > 1 and np.unique(t_round[kp_r]).size < min_distinct_tth:
+                                        continue
+                                    t_ak = np.abs(t_all[kp_r])
+                                    pr_k = ic_r + sl_r * t_all[kp_r]
+                                    d0 = abs(float(pr_k[int(np.argmin(t_ak))]) - x_mid)
+                                    d1 = abs(float(pr_k[int(np.argmax(t_ak))]) - x_mid)
+                                    if d1 <= d0 + 2.0 or abs(ic_r - x_mid) > max_intercept_offset:
+                                        continue
+                                    rms_r = float(np.sqrt(np.mean((pos[kp_r] - pr_k) ** 2)))
+                                    if max_rms_px is not None and rms_r > max_rms_px:
+                                        continue
+                                    valid_checked += 1
+                                    cand_key = (n_in, -rms_r)
+                                    if best_tuple is None or cand_key > (best_tuple[0], -best_tuple[1]):
+                                        best_tuple = (n_in, rms_r, sl_r, ic_r, kp_r)
+                                    if valid_checked >= 12:
+                                        break
+                                if best_tuple is not None:
+                                    _, _, slope, intercept, keep = best_tuple
+    if (
+        keep.sum() < min_frames
+        or not np.isfinite(slope)
+        or slope == 0
+        or np.ptp(pos[keep]) == 0
+        or not np.isfinite(1.0 / abs(slope))
+    ):
+        raise CalibrationError(
+            f"No transmitted-beam streak found ({int(keep.sum())} usable frames, {min_frames} needed). "
+            "Enter °/pixel manually."
+        )
+
+    # Data-driven terminal active-detector cutoff detection.
+    used_set = set(frames[keep].tolist())
+    lo, hi = int(np.floor(min(exclude))), int(np.ceil(max(exclude)))
+    n = min(counts.shape[0], tth.size)
+    if written_arr is not None:
+        n = min(n, written_arr.size)
+
+    border_tol = max(reject_px, float(edge_margin))
+    on_line_border = {
+        k for k, j_pk in border_peaks.items()
+        if abs((j_pk + 0.5) - (intercept + slope * tth[k])) <= border_tol
+    }
+
+    detected_edge_px: float | None = None
+    trimmed_edge = 0
+    if trim_internal_edge:
+        probe_x_pred: list[float] = []
+        for k in range(n):
+            if written_arr is not None and not written_arr[k]:
+                continue
+            if not np.isfinite(tth[k]):
+                continue
+            angle = abs(tth[k])
+            if angle < min_tth or (max_tth is not None and angle > max_tth):
+                continue
+            if k in used_set or k in on_line_border:
+                continue
+            xp = float(intercept + slope * tth[k])
+            if (lo - half_width - 1) <= xp <= (hi + half_width + 1):
+                continue
+            probe_x_pred.append(xp)
+
+        probe_x = np.asarray(probe_x_pred, dtype=float)
+        x_hi = float(np.max(pos[keep]))
+        x_lo = float(np.min(pos[keep]))
+        upper_border = [border_peaks[k] + 0.5 for k in on_line_border if border_peaks[k] >= nx - edge_margin]
+        lower_border = [border_peaks[k] + 0.5 for k in on_line_border if border_peaks[k] < edge_margin]
+        x_hi_edge = max(x_hi, max(upper_border)) if upper_border else x_hi
+        x_lo_edge = min(x_lo, min(lower_border)) if lower_border else x_lo
+
+        has_upper_edge = int(np.sum((probe_x > x_hi_edge + 2.0) & (probe_x < nx - 1.0))) >= 2
+        has_lower_edge = int(np.sum((probe_x > 1.0) & (probe_x < x_lo_edge - 2.0))) >= 2
+
+        trimmed_mask = np.zeros(frames.size, dtype=bool)
+        if has_upper_edge:
+            detected_edge_px = x_hi_edge
+            if edge_margin > 0:
+                cand_trim = keep & (pos > x_hi_edge - edge_margin)
+                remaining = keep & ~cand_trim
+                if remaining.sum() >= min_frames and np.ptp(t_all[remaining]) > 0:
+                    trimmed_mask |= cand_trim
+        if has_lower_edge:
+            if detected_edge_px is None or slope < 0:
+                detected_edge_px = x_lo_edge
+            if edge_margin > 0:
+                cand_trim = keep & ~trimmed_mask & (pos < x_lo_edge + edge_margin)
+                remaining = keep & ~(trimmed_mask | cand_trim)
+                if remaining.sum() >= min_frames and np.ptp(t_all[remaining]) > 0:
+                    trimmed_mask |= cand_trim
+
+        trimmed_edge = int(trimmed_mask.sum())
+        if trimmed_edge > 0:
+            keep = keep & ~trimmed_mask
+            if np.ptp(pos[keep]) == 0:
+                raise CalibrationError(
+                    f"No transmitted-beam streak found ({int(keep.sum())} usable frames after edge trim, "
+                    f"{min_frames} needed). Enter °/pixel manually."
+                )
+            new_slope, new_intercept = np.polyfit(t_all[keep], pos[keep], 1)
+            if not np.isfinite(new_slope) or new_slope == 0 or not np.isfinite(1.0 / abs(new_slope)):
+                raise CalibrationError(
+                    f"No transmitted-beam streak found ({int(keep.sum())} usable frames after edge trim, "
+                    f"{min_frames} needed). Enter °/pixel manually."
+                )
+            slope, intercept = float(new_slope), float(new_intercept)
+
+    used = frames[keep]
+    tth_used = tth[used]
+    pos_used = pos[keep]
+    resid = pos_used - (intercept + slope * tth_used)
+    rms_px = float(np.sqrt(np.mean(resid**2)))
+
+    if min_distinct_tth > 1 and np.unique(np.round(tth_used, 4)).size < min_distinct_tth:
+        raise CalibrationError(
+            "No transmitted-beam streak found (insufficient distinct 2θ values). Enter °/pixel manually."
+        )
+    if min_span_px > 0 and float(np.ptp(pos_used)) < min_span_px:
+        raise CalibrationError(
+            "No transmitted-beam streak found (peak does not move across detector). Enter °/pixel manually."
+        )
+    if min_slope_px_per_deg > 0 and abs(slope) < min_slope_px_per_deg:
+        raise CalibrationError(
+            "No transmitted-beam streak found (fitted slope too shallow). Enter °/pixel manually."
+        )
+    if max_rms_px is not None and rms_px > max_rms_px:
+        raise CalibrationError(
+            f"No transmitted-beam streak found (fit RMS {rms_px:.2f} px exceeds limit). Enter °/pixel manually."
+        )
+    if require_away_from_specular:
+        x_mid = 0.5 * (float(min(exclude)) + float(max(exclude)))
+        t_abs = np.abs(tth_used)
+        pos_pred = intercept + slope * tth_used
+        d_min = abs(float(pos_pred[int(np.argmin(t_abs))]) - x_mid)
+        d_max = abs(float(pos_pred[int(np.argmax(t_abs))]) - x_mid)
+        if d_max <= d_min + 2.0 or abs(intercept - x_mid) > max(80.0, 0.25 * nx):
+            raise CalibrationError(
+                "No transmitted-beam streak found (candidate does not diverge from specular peak). "
+                "Enter °/pixel manually."
+            )
+
+    return TransmittedBeamFit(
+        float(slope),
+        float(intercept),
+        rms_px,
+        used,
+        pos_used,
+        tth_used,
+        min_tth_used=float(np.min(tth_used)),
+        max_tth_used=float(np.max(tth_used)),
+        excluded_low_tth=int(excluded_low_tth),
+        excluded_edge=int(len(on_line_border) + trimmed_edge),
+        detected_edge_px=detected_edge_px,
+    )
+
+
 def fit_transmitted_beam(
     counts: np.ndarray,
     tth: np.ndarray,
@@ -620,9 +989,20 @@ def fit_transmitted_beam(
     Below ``min_tth`` (default 0.40°), grazing-angle sample masking shifts the
     transmitted-beam centre toward the specular ridge (Gibaud, Vignaud & Sinha
     1993, *Acta Cryst.* A49, Eq. 13 & Fig. 4) and contaminates the specular ROI;
-    those frames are excluded. Outliers (other scattering features winning the
-    per-frame peak search) are removed iteratively at ``max(reject_px, 3 ×
-    robust σ)`` from the line.
+    those frames are excluded in the primary pass. Outliers (other scattering
+    features winning the per-frame peak search) are removed iteratively at
+    ``max(reject_px, 3 × robust σ)`` from the line.
+
+    For robustness across detector orientations and analyzer setups:
+    1. First fits across both sides of the specular band at ``min_tth``.
+    2. If no moving transmitted-beam streak is found (for example when a static
+       leakage feature on one side of specular masks the moving beam on the
+       other side), searches strictly left (``x < exclude[0]``) and strictly
+       right (``x >= exclude[1]``) of the specular band independently.
+    3. When the default ``min_tth`` (0.40°) still yields no streak (for example
+       supermirror-analyzer 4-channel scans whose angular acceptance cuts off
+       the transmitted beam near 2θ ≈ 0.30° with lower counts), falls back to a
+       strictly validated per-side search down to 2θ ≥ 0.16°.
 
     After the initial robust fit, valid measured frames whose predicted
     transmitted-beam position lies past the inlier streak yet inside the
@@ -635,137 +1015,108 @@ def fit_transmitted_beam(
     edge_margin = _validate_edge_margin(edge_margin)
     written_arr = _validate_written(written)
     half_width = 6
+    counts_arr = np.asarray(counts, dtype=float)
+    tth_arr = np.asarray(tth, dtype=float)
 
-    frames, pos, excluded_low_tth, border_peaks = _find_transmitted_beam_candidates(
-        counts,
-        tth,
-        exclude,
-        min_tth=min_tth,
-        max_tth=max_tth,
-        half_width=half_width,
-        edge_margin=edge_margin,
-        written=written_arr,
-    )
-    counts = np.asarray(counts, dtype=float)
-    tth = np.asarray(tth, dtype=float)
-    nx = counts.shape[1]
-    slope = intercept = np.nan
-    keep = np.zeros(frames.size, dtype=bool)
-    t_all = tth[frames]
-    if frames.size >= min_frames and np.ptp(t_all) > 0:
-        # Theil–Sen start: median pairwise slope is not dragged by a few strong outliers.
-        i, j = np.triu_indices(frames.size, k=1)
-        dt = t_all[j] - t_all[i]
-        ok = dt != 0
-        slope = float(np.median((pos[j] - pos[i])[ok] / dt[ok]))
-        intercept = float(np.median(pos - slope * t_all))
-        keep = np.ones(frames.size, dtype=bool)
-    for _ in range(10):
-        if keep.sum() < min_frames:
-            break
-        resid = pos - (intercept + slope * t_all)
-        sigma = 1.4826 * np.median(np.abs(resid[keep] - np.median(resid[keep])))
-        new_keep = np.abs(resid) <= max(reject_px, 3.0 * sigma)
-        if new_keep.sum() < min_frames or np.ptp(t_all[new_keep]) <= 0:
-            keep = new_keep
-            break
-        slope, intercept = np.polyfit(t_all[new_keep], pos[new_keep], 1)
-        if np.array_equal(new_keep, keep):
-            break
-        keep = new_keep
-    if (keep.sum() < min_frames or not np.isfinite(slope) or slope == 0
-            or np.ptp(pos[keep]) == 0 or not np.isfinite(1.0 / abs(slope))):
-        raise CalibrationError(
-            f"No transmitted-beam streak found ({int(keep.sum())} usable frames, {min_frames} needed). "
-            "Enter °/pixel manually.")
+    # Tier 1: primary full-detector pass at caller's min_tth (preserves exact behavior on standard scans).
+    primary_err: CalibrationError | None = None
+    try:
+        primary_fit = _fit_transmitted_beam_pass(
+            counts_arr,
+            tth_arr,
+            exclude,
+            min_frames=min_frames,
+            reject_px=reject_px,
+            min_tth=min_tth,
+            max_tth=max_tth,
+            min_counts=50.0,
+            contrast=8.0,
+            min_window_sum=0.0,
+            half_width=half_width,
+            edge_margin=edge_margin,
+            written_arr=written_arr,
+            side="both",
+        )
+        if float(np.ptp(primary_fit.positions_px)) >= 5.0 and abs(primary_fit.slope_px_per_deg) >= 5.0:
+            return primary_fit
+        primary_err = CalibrationError(
+            "No transmitted-beam streak found (peak does not move across detector). Enter °/pixel manually."
+        )
+    except CalibrationError as exc:
+        primary_err = exc
 
-    # Data-driven terminal active-detector cutoff detection.
-    used_set = set(frames[keep].tolist())
-    lo, hi = int(np.floor(min(exclude))), int(np.ceil(max(exclude)))
-    n = min(counts.shape[0], tth.size)
-    if written_arr is not None:
-        n = min(n, written_arr.size)
+    # Tier 2: search left and right of specular independently at caller's min_tth so a static
+    # feature on one side cannot drown out a moving transmitted beam on the opposite side.
+    side_fits: list[TransmittedBeamFit] = []
+    for side in ("left", "right"):
+        try:
+            fit = _fit_transmitted_beam_pass(
+                counts_arr,
+                tth_arr,
+                exclude,
+                min_frames=min_frames,
+                reject_px=reject_px,
+                min_tth=min_tth,
+                max_tth=max_tth,
+                min_counts=50.0,
+                contrast=8.0,
+                min_window_sum=0.0,
+                half_width=half_width,
+                edge_margin=edge_margin,
+                written_arr=written_arr,
+                side=side,
+                require_away_from_specular=True,
+                min_span_px=5.0,
+                min_slope_px_per_deg=5.0,
+            )
+            side_fits.append(fit)
+        except CalibrationError:
+            pass
 
-    border_tol = max(reject_px, float(edge_margin))
-    on_line_border = {
-        k for k, j_pk in border_peaks.items()
-        if abs((j_pk + 0.5) - (intercept + slope * tth[k])) <= border_tol
-    }
+    if side_fits:
+        side_fits.sort(key=lambda f: (-f.frames.size, f.rms_px))
+        return side_fits[0]
 
-    probe_x_pred: list[float] = []
-    for k in range(n):
-        if written_arr is not None and not written_arr[k]:
-            continue
-        if not np.isfinite(tth[k]):
-            continue
-        angle = abs(tth[k])
-        if angle < min_tth or (max_tth is not None and angle > max_tth):
-            continue
-        if k in used_set or k in on_line_border:
-            continue
-        xp = float(intercept + slope * tth[k])
-        if (lo - half_width - 1) <= xp <= (hi + half_width + 1):
-            continue
-        probe_x_pred.append(xp)
+    # Tier 3: low-2θ / analyzer-cutoff per-side fallback (e.g. 4-channel supermirror analyzer scans
+    # where the transmitted beam sits on the opposite side with lower counts and cuts off near 2θ ≈ 0.30°).
+    low_tth_floor = 0.16
+    if min_tth <= 0.40 + 1e-9 and (max_tth is None or max_tth > low_tth_floor):
+        fallback_min_tth = min(min_tth, low_tth_floor)
+        fallback_fits: list[TransmittedBeamFit] = []
+        for side in ("left", "right"):
+            try:
+                fit = _fit_transmitted_beam_pass(
+                    counts_arr,
+                    tth_arr,
+                    exclude,
+                    min_frames=min_frames,
+                    reject_px=reject_px,
+                    min_tth=fallback_min_tth,
+                    max_tth=max_tth,
+                    min_counts=3.0,
+                    contrast=3.0,
+                    min_window_sum=10.0,
+                    half_width=half_width,
+                    edge_margin=edge_margin,
+                    written_arr=written_arr,
+                    side=side,
+                    trim_internal_edge=False,
+                    require_away_from_specular=True,
+                    min_span_px=6.0,
+                    min_slope_px_per_deg=20.0,
+                    max_rms_px=1.5,
+                    min_distinct_tth=3,
+                )
+                fallback_fits.append(fit)
+            except CalibrationError:
+                pass
+        if fallback_fits:
+            fallback_fits.sort(key=lambda f: (-f.frames.size, f.rms_px))
+            return fallback_fits[0]
 
-    probe_x = np.asarray(probe_x_pred, dtype=float)
-    x_hi = float(np.max(pos[keep]))
-    x_lo = float(np.min(pos[keep]))
-    upper_border = [border_peaks[k] + 0.5 for k in on_line_border if border_peaks[k] >= nx - edge_margin]
-    lower_border = [border_peaks[k] + 0.5 for k in on_line_border if border_peaks[k] < edge_margin]
-    x_hi_edge = max(x_hi, max(upper_border)) if upper_border else x_hi
-    x_lo_edge = min(x_lo, min(lower_border)) if lower_border else x_lo
-
-    has_upper_edge = int(np.sum((probe_x > x_hi_edge + 2.0) & (probe_x < nx - 1.0))) >= 2
-    has_lower_edge = int(np.sum((probe_x > 1.0) & (probe_x < x_lo_edge - 2.0))) >= 2
-
-    detected_edge_px: float | None = None
-    trimmed_mask = np.zeros(frames.size, dtype=bool)
-    if has_upper_edge:
-        detected_edge_px = x_hi_edge
-        if edge_margin > 0:
-            cand_trim = keep & (pos > x_hi_edge - edge_margin)
-            remaining = keep & ~cand_trim
-            if remaining.sum() >= min_frames and np.ptp(t_all[remaining]) > 0:
-                trimmed_mask |= cand_trim
-    if has_lower_edge:
-        if detected_edge_px is None or slope < 0:
-            detected_edge_px = x_lo_edge
-        if edge_margin > 0:
-            cand_trim = keep & ~trimmed_mask & (pos < x_lo_edge + edge_margin)
-            remaining = keep & ~(trimmed_mask | cand_trim)
-            if remaining.sum() >= min_frames and np.ptp(t_all[remaining]) > 0:
-                trimmed_mask |= cand_trim
-
-    trimmed_edge = int(trimmed_mask.sum())
-    if trimmed_edge > 0:
-        keep = keep & ~trimmed_mask
-        if np.ptp(pos[keep]) == 0:
-            raise CalibrationError(
-                f"No transmitted-beam streak found ({int(keep.sum())} usable frames after edge trim, "
-                f"{min_frames} needed). Enter °/pixel manually.")
-        new_slope, new_intercept = np.polyfit(t_all[keep], pos[keep], 1)
-        if not np.isfinite(new_slope) or new_slope == 0 or not np.isfinite(1.0 / abs(new_slope)):
-            raise CalibrationError(
-                f"No transmitted-beam streak found ({int(keep.sum())} usable frames after edge trim, "
-                f"{min_frames} needed). Enter °/pixel manually.")
-        slope, intercept = float(new_slope), float(new_intercept)
-
-    used = frames[keep]
-    tth_used = tth[used]
-    resid = pos[keep] - (intercept + slope * tth_used)
-    return TransmittedBeamFit(
-        float(slope),
-        float(intercept),
-        float(np.sqrt(np.mean(resid**2))),
-        used,
-        pos[keep],
-        tth_used,
-        min_tth_used=float(np.min(tth_used)),
-        max_tth_used=float(np.max(tth_used)),
-        excluded_low_tth=int(excluded_low_tth),
-        excluded_edge=int(len(on_line_border) + trimmed_edge),
-        detected_edge_px=detected_edge_px,
+    raise primary_err or CalibrationError(
+        f"No transmitted-beam streak found (0 usable frames, {min_frames} needed). "
+        "Enter °/pixel manually."
     )
 
 
