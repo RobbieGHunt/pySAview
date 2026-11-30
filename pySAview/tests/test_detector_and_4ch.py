@@ -371,6 +371,126 @@ def test_detector_keyboard_stepping_respects_spinbox_focus_and_play_untouched(qt
         assert not view._play_timer.isActive()
 
 
+def test_detector_view_reuses_persistent_cut_items_and_lru_frame_cache(qtbot, tmp_path, monkeypatch):
+    nxs_a = _write_synthetic_4ch_nxs(tmp_path / "cache_a.nxs", n_angles=14, include_flipper2=False)
+    nxs_b = _write_synthetic_4ch_nxs(tmp_path / "cache_b.nxs", n_angles=3, include_flipper2=False)
+    view = DetectorView()
+    qtbot.addWidget(view)
+
+    with NexusReader(nxs_a) as reader_a, NexusReader(nxs_b) as reader_b:
+        read_calls_a: list[int] = []
+        orig_read_a = reader_a.read_detector_frame
+
+        def _counting_read_a(idx: int):
+            read_calls_a.append(int(idx))
+            return orig_read_a(idx)
+
+        monkeypatch.setattr(reader_a, "read_detector_frame", _counting_read_a)
+
+        scan_a = reader_a.parse_scan()
+        view.set_data(reader_a, scan_a)
+        view.show()
+        qtbot.wait(20)
+
+        # Capture persistent 1D cut item identities
+        x_curve = view._x_cut_curve
+        x_bkg_curve = view._x_cut_bkg_curve
+        y_curve = view._y_cut_curve
+        sig_band = view._x_cut_sig_band
+        bkg_band = view._x_cut_bkg_band
+        initial_x_item_count = len(view.plot_x_cut.getPlotItem().items)
+        initial_y_item_count = len(view.plot_y_cut.getPlotItem().items)
+
+        # Step through frames and verify persistent cut items are reused (not destroyed/recreated)
+        assert read_calls_a == [0]
+        view.spin_step.setValue(1)
+        view.spin_step.setValue(2)
+        assert read_calls_a == [0, 1, 2]
+        assert view._x_cut_curve is x_curve
+        assert view._x_cut_bkg_curve is x_bkg_curve
+        assert view._y_cut_curve is y_curve
+        assert view._x_cut_sig_band is sig_band
+        assert view._x_cut_bkg_band is bkg_band
+        assert len(view.plot_x_cut.getPlotItem().items) == initial_x_item_count
+        assert len(view.plot_y_cut.getPlotItem().items) == initial_y_item_count
+
+        # Revisiting cached frames hits _frame_cache without reading HDF5 again
+        view.spin_step.setValue(1)
+        view.spin_step.setValue(0)
+        assert read_calls_a == [0, 1, 2]
+        assert len(view._frame_cache) == 3
+
+        # Signal ROI edits and BKG ROI toggles/edits reuse the exact same persistent items
+        view.spin_x0.setValue(40)
+        view.spin_x1.setValue(58)
+        assert view._x_cut_curve is x_curve
+        assert view._y_cut_curve is y_curve
+        assert view._x_cut_sig_band is sig_band
+        assert view._x_cut_bkg_band is bkg_band
+        assert not sig_band.isVisible() and not bkg_band.isVisible()
+
+        view.chk_enable_bkg.setChecked(True)
+        view.spin_bkg_x0.setValue(65)
+        view.spin_bkg_x1.setValue(80)
+        assert view._x_cut_curve is x_curve
+        assert view._x_cut_bkg_curve is x_bkg_curve
+        assert view._y_cut_curve is y_curve
+        assert view._x_cut_sig_band is sig_band
+        assert view._x_cut_bkg_band is bkg_band
+        assert sig_band.isVisible() and bkg_band.isVisible()
+        assert sig_band.getRegion() == pytest.approx((40.0, 58.0))
+        assert bkg_band.getRegion() == pytest.approx((65.0, 80.0))
+        assert len(view.plot_x_cut.getPlotItem().items) == initial_x_item_count
+        assert len(view.plot_y_cut.getPlotItem().items) == initial_y_item_count
+
+        view.chk_enable_bkg.setChecked(False)
+        assert not sig_band.isVisible() and not bkg_band.isVisible()
+        assert view._x_cut_sig_band is sig_band
+        assert view._x_cut_bkg_band is bkg_band
+
+        # Stepping across more frames than _frame_cache_max keeps LRU cache bounded
+        for step in range(len(view._filtered_indices)):
+            view.spin_step.setValue(step)
+        assert len(view._frame_cache) == view._frame_cache_max
+        assert all(key[1] == id(reader_a) for key in view._frame_cache)
+
+        # Switching to a different reader clears the previous reader's cached frames
+        scan_b = reader_b.parse_scan()
+        view.set_data(reader_b, scan_b)
+        assert len(view._frame_cache) == 1
+        assert all(key[1] == id(reader_b) for key in view._frame_cache)
+
+
+def test_detector_compute_auto_levels_finite_and_nonfinite(qtbot):
+    view = DetectorView()
+    qtbot.addWidget(view)
+
+    def _reference_levels(arr: np.ndarray) -> tuple[float, float]:
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            return (0.0, 1.0)
+        lo, hi = float(finite.min()), float(finite.max())
+        if hi <= lo:
+            hi = lo + 1.0
+        return (lo, hi)
+
+    cases = [
+        np.array([[1.0, 4.5], [2.0, 9.25]], dtype=np.float32),
+        np.array([[0, 10, 250], [5, 100, 1000]], dtype=np.uint32),
+        np.full((4, 4), 7.5, dtype=np.float64),
+        np.zeros((3, 3), dtype=np.float32),
+        np.empty((0, 0), dtype=np.float32),
+        np.array([[np.nan, 2.0], [5.5, np.nan]], dtype=np.float32),
+        np.array([[-np.inf, 1.25, np.nan], [8.75, np.inf, 3.0]], dtype=np.float64),
+        np.array([[np.nan, np.inf], [-np.inf, np.nan]], dtype=np.float64),
+        np.array([[np.nan, 3.5], [np.inf, 3.5]], dtype=np.float32),
+    ]
+    for arr in cases:
+        got = view._compute_auto_levels(arr)
+        expected = _reference_levels(arr)
+        assert got == pytest.approx(expected, rel=0.0, abs=1e-6)
+
+
 # ----------------------------------------------------------------- 3. OffSpecularView 4-channel + curvature + cuts
 def test_offspec_view_4ch_modes_curvature_export_and_format(qtbot, tmp_path):
     nxs_4ch = _write_synthetic_4ch_nxs(tmp_path / "map_4ch.nxs", n_angles=14)

@@ -91,6 +91,98 @@ def test_series_flags_zero_slits_from_unwritten_frames():
     assert np.all(np.isnan(f[2:]))
 
 
+@pytest.mark.parametrize("round_theta_decimals", [4, None])
+def test_vectorized_series_matches_scalar_across_all_branches_and_invalid_entries(round_theta_decimals):
+    """Vectorized compute_overillumination_series matches scalar overillumination_coeff across all branches."""
+    # Covers s1 < s2, s1 == s2, s1 > s2 (including s2*d1 < s1*d2), theta == 0, negative theta,
+    # flat-top / shoulder / full-beam regimes, plus NaN / inf / nonpositive entries.
+    rows = [
+        # s1 < s2
+        (0.5, 1.2, 0.0),
+        (0.5, 1.2, 1e-6),
+        (0.5, 1.2, 0.05),
+        (0.5, 1.2, 0.8),
+        (0.5, 1.2, 2.5),
+        (0.5, 1.2, 6.0),
+        (0.2, 1.5, -0.35),
+        # s1 == s2
+        (1.0, 1.0, 0.0),
+        (1.0, 1.0, 0.02),
+        (1.0, 1.0, 0.45),
+        (1.0, 1.0, 1.8),
+        (1.0, 1.0, 5.5),
+        (0.4, 0.4, -0.75),
+        # s1 > s2 (both signs of s2*d1 - s1*d2)
+        (1.5, 0.4, 0.0),
+        (1.5, 0.4, 0.03),
+        (1.5, 0.4, 0.6),
+        (1.5, 0.4, 2.2),
+        (1.5, 0.4, 7.0),
+        (10.0, 0.5, 0.15),
+        (10.0, 0.5, 1.25),
+        (10.0, 0.5, -0.4),
+        # Invalid entries: zero, negative, NaN, inf
+        (0.0, 1.0, 1.0),
+        (-0.5, 1.0, 1.0),
+        (1.0, 0.0, 1.0),
+        (1.0, -0.2, 1.0),
+        (np.nan, 1.0, 1.0),
+        (1.0, np.nan, 1.0),
+        (1.0, 1.0, np.nan),
+        (np.inf, 1.0, 1.0),
+        (1.0, -np.inf, 1.0),
+        (1.0, 1.0, np.inf),
+    ]
+    s1 = np.array([r[0] for r in rows], dtype=float)
+    s2 = np.array([r[1] for r in rows], dtype=float)
+    th = np.array([r[2] for r in rows], dtype=float)
+
+    sample_len, d1, d2 = 25.0, 2300.0, 290.0
+    got_c, got_f, got_valid = compute_overillumination_series(
+        s1,
+        s2,
+        th,
+        sample_length_mm=sample_len,
+        distance_s1_mm=d1,
+        distance_s2_mm=d2,
+        round_theta_decimals=round_theta_decimals,
+    )
+
+    exp_c = np.full(len(rows), np.nan, dtype=float)
+    exp_f = np.full(len(rows), np.nan, dtype=float)
+    exp_valid = np.zeros(len(rows), dtype=bool)
+    for i, (v_s1, v_s2, v_th) in enumerate(rows):
+        if not (np.isfinite(v_s1) and np.isfinite(v_s2) and np.isfinite(v_th)):
+            continue
+        if v_s1 <= 0.0 or v_s2 <= 0.0:
+            continue
+        th_val = round(float(v_th), round_theta_decimals) if round_theta_decimals is not None else float(v_th)
+        exp_c[i], exp_f[i] = overillumination_coeff(
+            float(v_s1),
+            float(v_s2),
+            th_val,
+            sample_length_mm=sample_len,
+            distance_s1_mm=d1,
+            distance_s2_mm=d2,
+        )
+        exp_valid[i] = True
+
+    np.testing.assert_array_equal(got_valid, exp_valid)
+    np.testing.assert_allclose(got_c[exp_valid], exp_c[exp_valid], rtol=1e-14, atol=0.0)
+    np.testing.assert_allclose(got_f[exp_valid], exp_f[exp_valid], rtol=1e-14, atol=0.0)
+    assert np.all(np.isnan(got_c[~exp_valid]))
+    assert np.all(np.isnan(got_f[~exp_valid]))
+
+    # All-invalid series returns all-False valid and all-NaN outputs cleanly
+    bad_c, bad_f, bad_valid = compute_overillumination_series(
+        np.array([0.0, np.nan]),
+        np.array([1.0, -1.0]),
+        np.array([1.0, np.inf]),
+    )
+    np.testing.assert_array_equal(bad_valid, [False, False])
+    assert np.all(np.isnan(bad_c)) and np.all(np.isnan(bad_f))
+
+
 def test_extract_slits_from_example_nomad_scans():
     example_dir = Path(__file__).resolve().parent.parent / "example_data"
     for name in ("005572.nxs", "005594.nxs"):

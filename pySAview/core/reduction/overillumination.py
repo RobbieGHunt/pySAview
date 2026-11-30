@@ -142,24 +142,49 @@ def compute_overillumination_series(
     n = th.size
     coeff = np.full(n, np.nan, dtype=float)
     fwhm = np.full(n, np.nan, dtype=float)
-    valid = np.zeros(n, dtype=bool)
+    valid = np.isfinite(s1) & np.isfinite(s2) & np.isfinite(th) & (s1 > 0.0) & (s2 > 0.0)
+    if not np.any(valid):
+        return coeff, fwhm, valid
 
-    for i in range(n):
-        if not (np.isfinite(s1[i]) and np.isfinite(s2[i]) and np.isfinite(th[i])):
-            continue
-        if s1[i] <= 0 or s2[i] <= 0:
-            continue
-        th_val = round(float(th[i]), round_theta_decimals) if round_theta_decimals is not None else float(th[i])
-        c0, fp = overillumination_coeff(
-            float(s1[i]), float(s2[i]), th_val,
-            sample_length_mm=sample_length_mm,
-            distance_s1_mm=distance_s1_mm,
-            distance_s2_mm=distance_s2_mm,
-        )
-        coeff[i] = c0
-        fwhm[i] = fp
-        valid[i] = True
+    s1_v = s1[valid]
+    s2_v = s2[valid]
+    th_v = th[valid]
+    if round_theta_decimals is not None:
+        th_v = np.round(th_v, round_theta_decimals)
 
+    d1 = float(distance_s1_mm)
+    d2 = float(distance_s2_mm)
+    sample_len = float(sample_length_mm)
+    denom = d1 - d2
+
+    lt = s1_v < s2_v
+    gt = s1_v > s2_v
+
+    ob_lt = np.abs(((d1 * (s2_v - s1_v)) / (2.0 * denom)) + s1_v / 2.0)
+    ob_gt = np.abs(((s2_v * d1) - (s1_v * d2)) / (2.0 * denom))
+    ob_eq = s1_v / 2.0
+    OB = np.where(lt, ob_lt, np.where(gt, ob_gt, ob_eq))
+
+    oc_lt = ((d1 * (s2_v + s1_v)) / (2.0 * denom)) - s1_v / 2.0
+    oc_gt = (d1 / denom) * (s2_v + s1_v) / 2.0 - (s1_v / 2.0)
+    oc_eq = s1_v * (d1 / denom - 0.5)
+    OC = np.where(lt, oc_lt, np.where(gt, oc_gt, oc_eq))
+
+    BC = OC - OB
+    FWHM_beam = BC / 2.0 + OB
+    AO = 1.0 / FWHM_beam
+
+    th_eff = np.abs(np.where(th_v != 0.0, th_v, 0.00001))
+    sample_len_rel = sample_len * np.sin(np.radians(th_eff))
+    half_proj = sample_len_rel / 2.0
+
+    safe_bc = np.where(BC > 0.0, BC, 1.0)
+    shoulder = AO * (OB + BC / 2.0 - ((OC - half_proj) ** 2) / (2.0 * safe_bc))
+    c_v = np.where(half_proj >= OC, 1.0, np.where(half_proj <= OB, AO * half_proj, shoulder))
+    fp_v = np.where(half_proj >= FWHM_beam, s2_v, sample_len_rel)
+
+    coeff[valid] = c_v
+    fwhm[valid] = fp_v
     return coeff, fwhm, valid
 
 

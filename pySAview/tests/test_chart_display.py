@@ -429,3 +429,111 @@ def test_4channel_spin_filter_displays_all_channels_by_default_and_warns_when_hi
     view.combo_spin.setCurrentIndex(view.combo_spin.findData("split"))
     assert [c.spin for c in view._current_curves] == ["uu", "ud", "dd", "du"]
     assert "Polarization filter active" not in view.lbl_processing.text()
+
+
+def test_display_toggles_skip_table_rebuild_and_collapsed_panel_defers_updates(qtbot, monkeypatch):
+    """Display-only toggles skip _update_data_table; collapsed panel defers rebuilds until expand or property read."""
+    view = ScanPlotView()
+    qtbot.addWidget(view)
+    view.add_scan(scan("first.nxs", detector=(0, 100, 200), monitor=(1000, 1000, 2000)))
+    view.add_scan(scan("second.nxs", detector=(0, 150, 300), monitor=(1000, 1000, 2000)))
+    assert view.curve_data_table.rowCount() == 6
+    assert view._data_table_dirty is False
+
+    table_calls: list[int] = []
+    orig_update_table = view._update_data_table
+
+    def _spy_update_table(curves, x_label, y_label):
+        table_calls.append(len(curves))
+        return orig_update_table(curves, x_label, y_label)
+
+    monkeypatch.setattr(view, "_update_data_table", _spy_update_table)
+
+    # Display-only toggles must NOT rebuild the data table
+    view.chk_log_y.setChecked(not view.chk_log_y.isChecked())
+    view.chk_log_y.setChecked(not view.chk_log_y.isChecked())
+    view.chk_waterfall.setChecked(True)
+    view.spin_waterfall_spacing.setValue(2.0)
+    view.chk_waterfall.setChecked(False)
+    view.chk_errors.setChecked(not view.chk_errors.isChecked())
+    view.chk_errors.setChecked(not view.chk_errors.isChecked())
+    assert table_calls == []
+
+    # Collapsing data panel defers numerical table updates until expanded
+    view.btn_toggle_data_panel.setChecked(False)
+    view.combo_norm.setCurrentIndex(view.combo_norm.findData("monitor"))
+    assert table_calls == []
+    assert view._data_table_dirty is True
+
+    view.combo_norm.setCurrentIndex(view.combo_norm.findData("time"))
+    assert table_calls == []
+    assert view._data_table_dirty is True
+
+    view.btn_toggle_data_panel.setChecked(True)
+    assert len(table_calls) == 1
+    assert view._data_table_dirty is False
+    # Row 1 of first.nxs: 100 counts / 10 s = 10 counts/s
+    assert float(view._curve_data_table.item(1, 4).text()) == pytest.approx(10.0)
+
+    # Accessing .curve_data_table while collapsed flushes pending updates on demand
+    table_calls.clear()
+    view.btn_toggle_data_panel.setChecked(False)
+    view.combo_norm.setCurrentIndex(view.combo_norm.findData("monitor"))
+    assert table_calls == []
+    assert view._data_table_dirty is True
+
+    table = view.curve_data_table
+    assert table is view._curve_data_table
+    assert len(table_calls) == 1
+    assert view._data_table_dirty is False
+    # Row 1 of first.nxs: 100 / 1000 = 0.1
+    assert float(table.item(1, 4).text()) == pytest.approx(0.1)
+
+    # Re-expanding after an on-demand flush does not trigger a duplicate rebuild
+    view.btn_toggle_data_panel.setChecked(True)
+    assert len(table_calls) == 1
+
+
+def test_refresh_reduction_defers_while_hidden_and_flushes_on_show_event(qtbot, qapp, monkeypatch):
+    """refresh_reduction(defer_if_hidden=True) defers plotting while hidden and flushes on showEvent."""
+    view = ScanPlotView()
+    qtbot.addWidget(view)
+    view.add_scan(scan("deferred.nxs"))
+    assert not view.isVisible()
+
+    plot_calls: list[None] = []
+    orig_update_plot = view._update_plot
+
+    def _spy_update_plot():
+        plot_calls.append(None)
+        return orig_update_plot()
+
+    monkeypatch.setattr(view, "_update_plot", _spy_update_plot)
+
+    # Hidden + defer_if_hidden=True marks dirty without replotting
+    view.refresh_reduction(defer_if_hidden=True)
+    assert plot_calls == []
+    assert view._plot_dirty is True
+
+    # Showing the view triggers showEvent, flushing the deferred redraw once
+    view.show()
+    qapp.processEvents()
+    assert view._plot_dirty is False
+    assert len(plot_calls) == 1
+
+    # While visible, defer_if_hidden=True replots immediately
+    plot_calls.clear()
+    view.refresh_reduction(defer_if_hidden=True)
+    assert view._plot_dirty is False
+    assert len(plot_calls) == 1
+
+    # While hidden, defer_if_hidden=False still replots immediately (headless compatibility)
+    view.hide()
+    qapp.processEvents()
+    plot_calls.clear()
+    view.refresh_reduction(defer_if_hidden=True)
+    assert plot_calls == []
+    assert view._plot_dirty is True
+    view.refresh_reduction(defer_if_hidden=False)
+    assert len(plot_calls) == 1
+    assert view._plot_dirty is False

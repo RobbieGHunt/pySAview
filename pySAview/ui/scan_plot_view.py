@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from pathlib import Path
 from typing import Any
@@ -121,6 +122,11 @@ class ScanPlotView(QWidget):
         self._last_synced_scan_path: str | None = None
         self._plateau_info_role: str = "muted"
         self._red_feedback_role: str = "muted"
+        self._plot_dirty: bool = False
+        self._data_table_dirty: bool = False
+        self._last_table_digest: bytes | None = None
+        self._pending_table_state: tuple[list[PlottedCurve], str, str, bytes] | None = None
+        self._last_axis_font_key: tuple[float, bool] | None = None
 
         # Compatibility list widget and buttons kept for test backwards-compatibility
         self.list_datasets = QListWidget()
@@ -637,14 +643,14 @@ class ScanPlotView(QWidget):
         tab_data = QWidget()
         data_tbl_layout = QVBoxLayout(tab_data)
         data_tbl_layout.setContentsMargins(4, 4, 4, 4)
-        self.curve_data_table = QTableWidget()
-        self.curve_data_table.setMinimumSize(0, 0)
-        self.curve_data_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.curve_data_table.setAlternatingRowColors(True)
-        self.curve_data_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.curve_data_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.curve_data_table.setAccessibleName("Plotted data points table")
-        data_tbl_layout.addWidget(self.curve_data_table)
+        self._curve_data_table = QTableWidget()
+        self._curve_data_table.setMinimumSize(0, 0)
+        self._curve_data_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._curve_data_table.setAlternatingRowColors(True)
+        self._curve_data_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._curve_data_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._curve_data_table.setAccessibleName("Plotted data points table")
+        data_tbl_layout.addWidget(self._curve_data_table)
         bottom_tabs.addTab(tab_data, "Plotted Data Points")
 
         right_layout.addWidget(bottom_tabs, 1)
@@ -1062,14 +1068,29 @@ class ScanPlotView(QWidget):
         self.combo_dat_angle.setEnabled(exp_on)
         self.btn_export_dat.setEnabled(exp_on)
 
+    @property
+    def curve_data_table(self) -> QTableWidget:
+        if self._data_table_dirty:
+            self._flush_data_table()
+        return self._curve_data_table
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._plot_dirty:
+            self._plot_dirty = False
+            self._update_plot()
+
     def set_active_scan(self, scan_data: ScanData | None) -> None:
         """Select which scan the Reduction sub-tab edits (per-scan ownership)."""
         self.scan_data = scan_data
         self._sync_reduction_controls()
 
-    def refresh_reduction(self) -> None:
+    def refresh_reduction(self, *, defer_if_hidden: bool = False) -> None:
         """Refresh Reduction tab widgets and re-plot after BKG ROI or curvature edits in other tabs."""
         self._sync_reduction_controls()
+        if defer_if_hidden and not self.isVisible():
+            self._plot_dirty = True
+            return
         self._update_plot()
 
     def _sync_reduction_controls(self) -> None:
@@ -1910,7 +1931,9 @@ class ScanPlotView(QWidget):
         self.btn_export_plot.setIcon(icons.get_icon("download", is_dark=is_dark))
         self._set_x_symbol(getattr(self, "_x_symbol", "θ"))
         refresh_combo_popups(self)
+        self._last_axis_font_key = None
         apply_plot_theme(self.plot_widget, is_dark)
+        self._apply_chart_display(force=True)
         self._update_plot()
 
     def _set_x_symbol(self, symbol: str) -> None:
@@ -2037,11 +2060,17 @@ class ScanPlotView(QWidget):
         self.btn_toggle_data_panel.setIcon(icons.get_icon(
             "panel_bottom_close" if expanded else "panel_bottom_open", is_dark=self.is_dark_mode))
         self.btn_toggle_data_panel.setToolTip("Collapse data panel" if expanded else "Expand data panel")
+        if expanded and self._data_table_dirty:
+            self._flush_data_table()
 
-    def _apply_chart_display(self, *_args) -> None:
+    def _apply_chart_display(self, *_args, force: bool = False) -> None:
         self._update_data_panel_toggle()
         self.legend.setVisible(self.chk_show_legend.isChecked())
         size = self.spin_axis_font_size.value()
+        font_key = (float(size), bool(self.is_dark_mode))
+        if not force and font_key == self._last_axis_font_key:
+            return
+        self._last_axis_font_key = font_key
         font = QFont()
         font.setPointSizeF(size)
         for name in ("left", "bottom", "top", "right"):
@@ -2054,7 +2083,8 @@ class ScanPlotView(QWidget):
     def _update_plot(self) -> None:
         if getattr(self, "_defer_plot", False):
             return
-        self._apply_chart_display()
+        self._plot_dirty = False
+        self.legend.setVisible(self.chk_show_legend.isChecked())
         # Collect checked scans
         checked_scans: list[tuple[str, ScanData]] = []
         if self._has_explicit_overlay_keys:
@@ -2085,7 +2115,10 @@ class ScanPlotView(QWidget):
                 self.plot_widget.plotItem.legend.clear()
                 self.plot_widget.plotItem.legend.anchor(itemPos=(1, 0), parentPos=(1, 0), offset=(-15, 15))
             self._current_curves = []
-            self.curve_data_table.setRowCount(0)
+            self._last_table_digest = None
+            self._data_table_dirty = False
+            self._pending_table_state = None
+            self._curve_data_table.setRowCount(0)
             return
 
         # Title header
@@ -2426,10 +2459,18 @@ class ScanPlotView(QWidget):
             self.plot_widget.plotItem.legend.clear()
             self.plot_widget.plotItem.legend.anchor(itemPos=(1, 0), parentPos=(1, 0), offset=(-15, 15))
 
-        # Labels
+        # Labels (apply current axis font size in one pass instead of twice per redraw)
         text_color = "#f1f5f9" if self.is_dark_mode else "#1e293b"
-        self.plot_widget.setLabel("bottom", x_label, units=x_units, color=text_color)
-        self.plot_widget.setLabel("left", y_label + (" (waterfall display)" if waterfall else ""), units=y_units, color=text_color)
+        axis_font_pt = self.spin_axis_font_size.value()
+        lbl_style = {"font-size": f"{axis_font_pt:g}pt"}
+        self.plot_widget.setLabel("bottom", x_label, units=x_units, color=text_color, **lbl_style)
+        self.plot_widget.setLabel(
+            "left",
+            y_label + (" (waterfall display)" if waterfall else ""),
+            units=y_units,
+            color=text_color,
+            **lbl_style,
+        )
 
         bot_ax = self.plot_widget.getPlotItem().getAxis("bottom")
         if bot_ax is not None:
@@ -2525,12 +2566,53 @@ class ScanPlotView(QWidget):
                     beam=0, pen=pg.mkPen(curve.color, width=line_width),
                 ))
 
-        apply_plot_theme(self.plot_widget, self.is_dark_mode)
         self._apply_chart_display()
 
-        # Update spreadsheet
+        # Update spreadsheet (skipped when display-only controls changed; deferred while panel is collapsed)
         self._axis_labels = (x_label, y_label)
-        self._update_data_table(all_curves, x_label, y_label)
+        self._schedule_data_table_update(all_curves, x_label, y_label)
+
+    @staticmethod
+    def _table_content_digest(curves: list[PlottedCurve], x_label: str, y_label: str) -> bytes:
+        h = hashlib.blake2b(digest_size=16)
+        h.update(x_label.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(y_label.encode("utf-8"))
+        for c in curves:
+            h.update(b"\x01")
+            h.update((c.dataset_name or "Default").encode("utf-8"))
+            h.update(b"\x00")
+            h.update(c.label.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(c.uncertainty_method.encode("utf-8"))
+            h.update(b"\x00")
+            h.update((c.resolution_units or "").encode("utf-8"))
+            for arr in (c.indices, c.x, c.y, c.y_err, c.y_lower, c.y_upper, c.resolution):
+                h.update(b"\x02")
+                if arr is not None:
+                    h.update(np.ascontiguousarray(arr).tobytes())
+        return h.digest()
+
+    def _schedule_data_table_update(self, curves: list[PlottedCurve], x_label: str, y_label: str) -> None:
+        digest = self._table_content_digest(curves, x_label, y_label)
+        if digest == self._last_table_digest and not self._data_table_dirty:
+            return
+        self._pending_table_state = (list(curves), x_label, y_label, digest)
+        if not self.btn_toggle_data_panel.isChecked():
+            self._data_table_dirty = True
+            return
+        self._flush_data_table()
+
+    def _flush_data_table(self) -> None:
+        state = self._pending_table_state
+        self._data_table_dirty = False
+        if state is None:
+            return
+        curves, x_label, y_label, digest = state
+        if digest == self._last_table_digest:
+            return
+        self._last_table_digest = digest
+        self._update_data_table(curves, x_label, y_label)
 
     def _update_data_table(self, curves: list[PlottedCurve], x_label: str, y_label: str) -> None:
         total_rows = sum(len(c.x) for c in curves)
@@ -2544,44 +2626,76 @@ class ScanPlotView(QWidget):
         if has_res:
             headers.append(res_hdr)
 
-        self.curve_data_table.setRowCount(total_rows)
-        self.curve_data_table.setColumnCount(len(headers))
-        self.curve_data_table.setHorizontalHeaderLabels(headers)
-        hdr = self.curve_data_table.horizontalHeader()
-        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        hdr.setStretchLastSection(False)
-        hdr.setMinimumSectionSize(64)
+        table = self._curve_data_table
+        table.setUpdatesEnabled(False)
+        table.blockSignals(True)
+        try:
+            table.setRowCount(total_rows)
+            table.setColumnCount(len(headers))
+            table.setHorizontalHeaderLabels(headers)
+            hdr = table.horizontalHeader()
+            hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+            hdr.setStretchLastSection(False)
+            hdr.setMinimumSectionSize(64)
 
-        cur_row = 0
-        for c in curves:
-            ds_name = c.dataset_name or "Default"
-            for i in range(len(c.x)):
-                orig_idx = c.indices[i] if i < len(c.indices) else i
-                err_val = f"{c.y_err[i]:.4g}" if c.y_err is not None and i < len(c.y_err) else "--"
-                self.curve_data_table.setItem(cur_row, 0, QTableWidgetItem(ds_name))
-                self.curve_data_table.setItem(cur_row, 1, QTableWidgetItem(c.label))
-                self.curve_data_table.setItem(cur_row, 2, QTableWidgetItem(str(orig_idx)))
-                self.curve_data_table.setItem(cur_row, 3, QTableWidgetItem(f"{c.x[i]:.6g}"))
-                self.curve_data_table.setItem(cur_row, 4, QTableWidgetItem(f"{c.y[i]:.6g}"))
-                self.curve_data_table.setItem(cur_row, 5, QTableWidgetItem(err_val))
-                for col, value in ((6, c.y_lower), (7, c.y_upper)):
-                    self.curve_data_table.setItem(cur_row, col, QTableWidgetItem(f"{value[i]:.6g}" if value is not None else "--"))
-                self.curve_data_table.setItem(cur_row, 8, QTableWidgetItem(c.uncertainty_method))
-                if has_res:
-                    r_val = (
-                        f"{c.resolution[i]:.4g}"
-                        if c.resolution is not None and i < len(c.resolution) and np.isfinite(c.resolution[i])
-                        else "--"
-                    )
-                    self.curve_data_table.setItem(cur_row, 9, QTableWidgetItem(r_val))
-                cur_row += 1
+            fm = table.fontMetrics()
+            col_widths = [fm.horizontalAdvance(h) + 28 for h in headers]
+            cur_row = 0
+            for c in curves:
+                ds_name = c.dataset_name or "Default"
+                n_pts = len(c.x)
+                y_err = c.y_err
+                y_lo = c.y_lower
+                y_hi = c.y_upper
+                res = c.resolution
+                indices = c.indices
+                x_arr = c.x
+                y_arr = c.y
+                n_idx = len(indices)
+                n_err = len(y_err) if y_err is not None else 0
+                n_res = len(res) if res is not None else 0
+                # Sample up to 8 rows per curve for fast column-width estimation instead of O(N*cols) layout scan.
+                sample_step = max(1, n_pts // 8)
+                for i in range(n_pts):
+                    orig_idx = str(indices[i] if i < n_idx else i)
+                    x_txt = f"{x_arr[i]:.6g}"
+                    y_txt = f"{y_arr[i]:.6g}"
+                    err_txt = f"{y_err[i]:.4g}" if (y_err is not None and i < n_err) else "--"
+                    lo_txt = f"{y_lo[i]:.6g}" if y_lo is not None else "--"
+                    hi_txt = f"{y_hi[i]:.6g}" if y_hi is not None else "--"
+                    table.setItem(cur_row, 0, QTableWidgetItem(ds_name))
+                    table.setItem(cur_row, 1, QTableWidgetItem(c.label))
+                    table.setItem(cur_row, 2, QTableWidgetItem(orig_idx))
+                    table.setItem(cur_row, 3, QTableWidgetItem(x_txt))
+                    table.setItem(cur_row, 4, QTableWidgetItem(y_txt))
+                    table.setItem(cur_row, 5, QTableWidgetItem(err_txt))
+                    table.setItem(cur_row, 6, QTableWidgetItem(lo_txt))
+                    table.setItem(cur_row, 7, QTableWidgetItem(hi_txt))
+                    table.setItem(cur_row, 8, QTableWidgetItem(c.uncertainty_method))
+                    if has_res:
+                        r_txt = (
+                            f"{res[i]:.4g}"
+                            if (res is not None and i < n_res and np.isfinite(res[i]))
+                            else "--"
+                        )
+                        table.setItem(cur_row, 9, QTableWidgetItem(r_txt))
+                    if i % sample_step == 0 or i == n_pts - 1:
+                        vals = (ds_name, c.label, orig_idx, x_txt, y_txt, err_txt, lo_txt, hi_txt, c.uncertainty_method)
+                        for col_i, txt in enumerate(vals):
+                            w_px = fm.horizontalAdvance(txt) + 24
+                            if w_px > col_widths[col_i]:
+                                col_widths[col_i] = w_px
+                        if has_res:
+                            w_px = fm.horizontalAdvance(r_txt) + 24
+                            if w_px > col_widths[9]:
+                                col_widths[9] = w_px
+                    cur_row += 1
 
-        self.curve_data_table.resizeColumnsToContents()
-        for col in range(len(headers)):
-            self.curve_data_table.setColumnWidth(
-                col,
-                min(max(self.curve_data_table.columnWidth(col) + 12, 72), 280),
-            )
+            for col, width in enumerate(col_widths):
+                table.setColumnWidth(col, min(max(width, 72), 280))
+        finally:
+            table.blockSignals(False)
+            table.setUpdatesEnabled(True)
 
     def _set_processing(self, status: str, notes: list[str]) -> None:
         self.processing_status = status

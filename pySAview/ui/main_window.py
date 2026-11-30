@@ -2364,15 +2364,19 @@ class MainWindow(QMainWindow):
             f"User ROI Applied to Scan Charts: X [{x0:.0f}..{x1:.0f}], Y [{y0:.0f}..{y1:.0f}]  |  Total ROI Counts: {np.sum(roi_counts):,.0f}"
         )
 
+    def _should_defer_charts(self) -> bool:
+        """True when the window is live on-screen and the user is viewing a tab other than Scan Charts."""
+        return self.isVisible() and self.tabs.currentWidget() is not self.view_charts
+
     def _on_detector_bkg_roi_changed(self, _file_path: str) -> None:
         """Sync background ROI edits from Detector Image into Scan Charts and 2D Map."""
-        self.view_charts.refresh_reduction()
+        self.view_charts.refresh_reduction(defer_if_hidden=self._should_defer_charts())
         self.view_offspec.refresh_reduction()
         self._mark_session_dirty(analysis_edit=True)
 
     def _on_offspec_curvature_changed(self, _file_path: str) -> None:
         """Sync curvature changes from 2D Map into Scan Charts."""
-        self.view_charts.refresh_reduction()
+        self.view_charts.refresh_reduction(defer_if_hidden=self._should_defer_charts())
         self._mark_session_dirty(analysis_edit=True)
 
     def _on_offspec_calibration_changed(self, _file_path: str) -> None:

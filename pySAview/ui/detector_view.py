@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
@@ -129,11 +130,23 @@ class DetectorView(QWidget):
         self._last_x_cut: dict[str, Any] | None = None
         self._last_y_cut: dict[str, Any] | None = None
         self._plot_font_size: float | None = None
+        self._frame_cache: OrderedDict[tuple[str, int, int], np.ndarray] = OrderedDict()
+        self._frame_cache_max: int = 24
+        self._x_cut_log_state: bool | None = None
+        self._y_cut_log_state: bool | None = None
+        self._colorbar_log_state: bool | None = None
+        self._pending_slider_pos: int | None = None
 
         # Animation timer for scan play
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(120)  # ~8 fps
         self._play_timer.timeout.connect(self._step_forward)
+
+        # Coalesce rapid slider drags so scrubbing through 1000+ frames never queues stale HDF5 reads
+        self._slider_coalesce_timer = QTimer(self)
+        self._slider_coalesce_timer.setSingleShot(True)
+        self._slider_coalesce_timer.setInterval(0)
+        self._slider_coalesce_timer.timeout.connect(self._flush_pending_slider_pos)
 
         # Debounce timer so dragging the cyan BKG ROI does not trigger 60 Hz full-scan HDF5 reads
         self._bkg_emit_timer = QTimer(self)
@@ -554,6 +567,27 @@ class DetectorView(QWidget):
         self.plot_x_cut.setMinimumHeight(100)
         self.plot_x_cut.setMaximumHeight(240)
         apply_plot_theme(self.plot_x_cut, self.is_dark_mode)
+        self._x_cut_curve = self.plot_x_cut.plot([], [], connect="finite")
+        self._x_cut_bkg_curve = self.plot_x_cut.plot(
+            [], [], pen=pg.mkPen("#06b6d4", width=2, style=Qt.PenStyle.DashLine), connect="finite"
+        )
+        self._x_cut_bkg_curve.setVisible(False)
+        self._x_cut_sig_band = pg.LinearRegionItem(
+            [0, 1],
+            movable=False,
+            brush=pg.mkBrush(250, 204, 21, 55),
+            pen=pg.mkPen("#facc15", width=1),
+        )
+        self._x_cut_sig_band.setVisible(False)
+        self._x_cut_bkg_band = pg.LinearRegionItem(
+            [0, 1],
+            movable=False,
+            brush=pg.mkBrush(6, 182, 212, 55),
+            pen=pg.mkPen("#06b6d4", width=1, style=Qt.PenStyle.DashLine),
+        )
+        self._x_cut_bkg_band.setVisible(False)
+        self.plot_x_cut.addItem(self._x_cut_sig_band)
+        self.plot_x_cut.addItem(self._x_cut_bkg_band)
         sidebar_layout.addWidget(self.plot_x_cut)
 
         # 3. 1D Vertical Cut
@@ -584,6 +618,8 @@ class DetectorView(QWidget):
         self.plot_y_cut.setMinimumHeight(100)
         self.plot_y_cut.setMaximumHeight(240)
         apply_plot_theme(self.plot_y_cut, self.is_dark_mode)
+        self._y_cut_curve = self.plot_y_cut.plot([], [], connect="finite")
+        self._apply_profile_labels()
         sidebar_layout.addWidget(self.plot_y_cut)
 
         for widget, kind in ((self.plot_2d, "frame"), (self.plot_x_cut, "xcut"), (self.plot_y_cut, "ycut")):
@@ -703,6 +739,20 @@ class DetectorView(QWidget):
         if ax is not None:
             ax.enableAutoSIPrefix(False)
 
+    def _apply_profile_labels(self) -> None:
+        self._set_profile_label(self.plot_x_cut, "bottom", "X Pixel")
+        self._set_profile_label(self.plot_x_cut, "left", "Counts")
+        self._set_profile_label(self.plot_y_cut, "bottom", "Y Pixel")
+        self._set_profile_label(self.plot_y_cut, "left", "Counts")
+
+    def _clear_profile_plots(self) -> None:
+        self._x_cut_curve.setData([], [])
+        self._x_cut_bkg_curve.setData([], [])
+        self._x_cut_bkg_curve.setVisible(False)
+        self._x_cut_sig_band.setVisible(False)
+        self._x_cut_bkg_band.setVisible(False)
+        self._y_cut_curve.setData([], [])
+
     def _style_colorbar(self) -> None:
         axis = getattr(self.colorbar, "axis", None)
         if axis is None:
@@ -719,10 +769,28 @@ class DetectorView(QWidget):
             font.setPointSizeF(size)
             axis.setTickFont(font)
             style = {"font-size": f"{size:g}pt"}
-        label = "log₁₀(counts)" if self.chk_log_img.isChecked() else "Counts"
+        is_log = self.chk_log_img.isChecked()
+        self._colorbar_log_state = is_log
+        label = "log₁₀(counts)" if is_log else "Counts"
         axis.setLabel(label, color=text_color, **style)
         axis.picture = None
         axis.update()
+
+    def _read_cached_frame(self, frame_idx: int) -> np.ndarray | None:
+        if self.reader is None or self.scan_data is None:
+            return None
+        key = (str(self.scan_data.file_path or ""), id(self.reader), int(frame_idx))
+        cached = self._frame_cache.get(key)
+        if cached is not None:
+            self._frame_cache.move_to_end(key)
+            return cached
+        raw = self.reader.read_detector_frame(frame_idx)
+        if raw is None:
+            return None
+        self._frame_cache[key] = raw
+        if len(self._frame_cache) > self._frame_cache_max:
+            self._frame_cache.popitem(last=False)
+        return raw
 
     def _ensure_frame_loaded(self) -> None:
         if not self._frame_dirty:
@@ -766,6 +834,10 @@ class DetectorView(QWidget):
 
     def set_data(self, reader: NexusReader, scan_data: ScanData) -> None:
         """Assign reader and scan data to detector view."""
+        if reader is not self.reader:
+            self._frame_cache.clear()
+        self._slider_coalesce_timer.stop()
+        self._pending_slider_pos = None
         self.reader = reader
         self.scan_data = scan_data
         self._last_x_cut = None
@@ -782,8 +854,7 @@ class DetectorView(QWidget):
             self._filtered_indices = []
             self._paired_frames = {}
             self.img_item.clear()
-            self.plot_x_cut.clear()
-            self.plot_y_cut.clear()
+            self._clear_profile_plots()
             has_file = bool(scan_data.file_path)
             self._set_frame_info(
                 "No 2D detector data (pre-reduced pySAred file)."
@@ -1032,8 +1103,7 @@ class DetectorView(QWidget):
             self._last_x_cut = None
             self._last_y_cut = None
             self.img_item.clear()
-            self.plot_x_cut.clear()
-            self.plot_y_cut.clear()
+            self._clear_profile_plots()
             self.slider_step.blockSignals(True)
             self.spin_step.blockSignals(True)
             self.slider_step.setRange(0, 0)
@@ -1145,6 +1215,7 @@ class DetectorView(QWidget):
         apply_plot_theme(self.plot_2d, is_dark, font_size_pt=font_pt)
         apply_plot_theme(self.plot_x_cut, is_dark, font_size_pt=font_pt)
         apply_plot_theme(self.plot_y_cut, is_dark, font_size_pt=font_pt)
+        self._apply_profile_labels()
         self._style_colorbar()
         self._refresh_current_frame()
 
@@ -1153,6 +1224,7 @@ class DetectorView(QWidget):
         self._plot_font_size = float(size_pt)
         for p in (self.plot_2d, self.plot_x_cut, self.plot_y_cut):
             apply_plot_font_size(p, self.is_dark_mode, self._plot_font_size)
+        self._apply_profile_labels()
         self._style_colorbar()
 
     def _set_img_mouse_mode_pan(self) -> None:
@@ -1222,8 +1294,22 @@ class DetectorView(QWidget):
         self.spin_step.setValue(val)
         self.spin_step.blockSignals(False)
         self._current_filtered_pos = val
-        if 0 <= val < len(self._filtered_indices):
+        if not (0 <= val < len(self._filtered_indices)):
+            return
+        if self.slider_step.isSliderDown():
+            self._pending_slider_pos = val
+            if not self._slider_coalesce_timer.isActive():
+                self._slider_coalesce_timer.start()
+        else:
+            self._slider_coalesce_timer.stop()
+            self._pending_slider_pos = None
             self._load_frame(self._filtered_indices[val])
+
+    def _flush_pending_slider_pos(self) -> None:
+        pos = self._pending_slider_pos
+        self._pending_slider_pos = None
+        if pos is not None and 0 <= pos < len(self._filtered_indices):
+            self._load_frame(self._filtered_indices[pos])
 
     def _on_cmap_changed(self, cmap_name: str) -> None:
         self._loaded_cmap_name = cmap_name
@@ -1236,10 +1322,15 @@ class DetectorView(QWidget):
             self._auto_level_image()
 
     def _compute_auto_levels(self, img_display: np.ndarray) -> tuple[float, float]:
-        finite = img_display[np.isfinite(img_display)]
-        if finite.size == 0:
+        if img_display.size == 0:
             return (0.0, 1.0)
-        lo, hi = float(finite.min()), float(finite.max())
+        lo = float(np.min(img_display))
+        hi = float(np.max(img_display))
+        if not (np.isfinite(lo) and np.isfinite(hi)):
+            finite = img_display[np.isfinite(img_display)]
+            if finite.size == 0:
+                return (0.0, 1.0)
+            lo, hi = float(finite.min()), float(finite.max())
         if hi <= lo:
             hi = lo + 1.0
         return (lo, hi)
@@ -1250,10 +1341,15 @@ class DetectorView(QWidget):
             return
         is_log = self.chk_log_img.isChecked()
         img_src = frame.T
-        img_display = np.log10(np.maximum(img_src, 1.0)) if is_log else img_src
+        if is_log:
+            img_display = img_src.astype(np.float32, copy=True)
+            np.maximum(img_display, 1.0, out=img_display)
+            np.log10(img_display, out=img_display)
+        else:
+            img_display = img_src
         lo, hi = self._compute_auto_levels(img_display)
-        self.colorbar.setLevels((lo, hi))
         self.img_item.setLevels((lo, hi))
+        self.colorbar.setLevels((lo, hi), update_items=False)
         self._levels_log_mode = is_log
         self._has_valid_levels = True
 
@@ -1855,10 +1951,11 @@ class DetectorView(QWidget):
         self.lbl_roi_metrics.setText(roi_text)
         self._refresh_bkg_metrics(x0, x1, y0, y1)
 
-        # Plot horizontal cut (expand to show both Signal and BKG windows when BKG ROI is active)
-        self.plot_x_cut.clear()
+        # Plot horizontal cut in-place (expand to show both Signal and BKG windows when BKG ROI is active)
         log_x = self.chk_x_cut_log.isChecked()
-        self.plot_x_cut.setLogMode(y=log_x)
+        if log_x != self._x_cut_log_state:
+            self.plot_x_cut.setLogMode(y=log_x)
+            self._x_cut_log_state = log_x
         pen_x = "#38bdf8" if self.is_dark_mode else "#0369a1"
         ix0, ix1, iy0, iy1 = pixel_bounds((x0, x1, y0, y1), frame.shape[1], frame.shape[0])
         bkg_on = bool(self.scan_data is not None and self.scan_data.reduction_params.subtract_background)
@@ -1882,20 +1979,29 @@ class DetectorView(QWidget):
                 "bkg_bounds": (bx0, bx1, by0, by1),
             }
             wide_disp = np.where(wide_prof > 0, wide_prof, np.nan) if log_x else wide_prof
-            self.plot_x_cut.plot(x_coords, wide_disp, pen=pg.mkPen(pen_x, width=2), connect="finite")
+            self._x_cut_curve.setData(
+                x_coords,
+                wide_disp,
+                pen=pg.mkPen(pen_x, width=2),
+                symbol=None,
+                connect="finite",
+            )
             if (by0, by1) != (iy0, iy1) and by1 > by0 and bx1 > bx0:
                 bkg_prof = np.sum(frame[by0:by1, bx0:bx1], axis=0, dtype=float)
                 bkg_disp = np.where(bkg_prof > 0, bkg_prof, np.nan) if log_x else bkg_prof
-                self.plot_x_cut.plot(
+                self._x_cut_bkg_curve.setData(
                     np.arange(bx0, bx1),
                     bkg_disp,
                     pen=pg.mkPen("#06b6d4", width=2, style=Qt.PenStyle.DashLine),
                     connect="finite",
                 )
-            sig_band = pg.LinearRegionItem([ix0, ix1], movable=False, brush=pg.mkBrush(250, 204, 21, 55), pen=pg.mkPen("#facc15", width=1))
-            bkg_band = pg.LinearRegionItem([bx0, bx1], movable=False, brush=pg.mkBrush(6, 182, 212, 55), pen=pg.mkPen("#06b6d4", width=1, style=Qt.PenStyle.DashLine))
-            self.plot_x_cut.addItem(sig_band)
-            self.plot_x_cut.addItem(bkg_band)
+                self._x_cut_bkg_curve.setVisible(True)
+            else:
+                self._x_cut_bkg_curve.setVisible(False)
+            self._x_cut_sig_band.setRegion([ix0, ix1])
+            self._x_cut_bkg_band.setRegion([bx0, bx1])
+            self._x_cut_sig_band.setVisible(True)
+            self._x_cut_bkg_band.setVisible(True)
         else:
             x_coords = np.arange(ix0, ix1)
             x_arr = np.asarray(x_profile, dtype=float)
@@ -1906,14 +2012,24 @@ class DetectorView(QWidget):
                 "bkg_bounds": None,
             }
             x_disp = np.where(x_arr > 0, x_arr, np.nan) if log_x else x_arr
-            self.plot_x_cut.plot(x_coords, x_disp, pen=pg.mkPen(pen_x, width=2), symbol="o", symbolSize=3, connect="finite")
-        self._set_profile_label(self.plot_x_cut, "bottom", "X Pixel")
-        self._set_profile_label(self.plot_x_cut, "left", "Counts")
+            use_sym = "o" if len(x_coords) <= 64 else None
+            self._x_cut_curve.setData(
+                x_coords,
+                x_disp,
+                pen=pg.mkPen(pen_x, width=2),
+                symbol=use_sym,
+                symbolSize=3,
+                connect="finite",
+            )
+            self._x_cut_bkg_curve.setVisible(False)
+            self._x_cut_sig_band.setVisible(False)
+            self._x_cut_bkg_band.setVisible(False)
 
-        # Plot vertical cut
-        self.plot_y_cut.clear()
+        # Plot vertical cut in-place
         log_y = self.chk_y_cut_log.isChecked()
-        self.plot_y_cut.setLogMode(y=log_y)
+        if log_y != self._y_cut_log_state:
+            self.plot_y_cut.setLogMode(y=log_y)
+            self._y_cut_log_state = log_y
         pen_y = "#f43f5e" if self.is_dark_mode else "#be123c"
         y_coords = np.arange(iy0, iy1)
         y_arr = np.asarray(y_profile, dtype=float)
@@ -1924,9 +2040,15 @@ class DetectorView(QWidget):
             "bkg_bounds": None,
         }
         y_disp = np.where(y_arr > 0, y_arr, np.nan) if log_y else y_arr
-        self.plot_y_cut.plot(y_coords, y_disp, pen=pg.mkPen(pen_y, width=2), symbol="o", symbolSize=3, connect="finite")
-        self._set_profile_label(self.plot_y_cut, "bottom", "Y Pixel")
-        self._set_profile_label(self.plot_y_cut, "left", "Counts")
+        use_y_sym = "o" if len(y_coords) <= 64 else None
+        self._y_cut_curve.setData(
+            y_coords,
+            y_disp,
+            pen=pg.mkPen(pen_y, width=2),
+            symbol=use_y_sym,
+            symbolSize=3,
+            connect="finite",
+        )
 
     def _render_current_frame(
         self,
@@ -1942,9 +2064,11 @@ class DetectorView(QWidget):
         img_src = raw_combined if raw_combined is not None else frame.T
         is_log = self.chk_log_img.isChecked()
         if is_log:
-            img_display = np.log10(np.maximum(img_src, 1.0))
+            img_display = img_src.astype(np.float32, copy=True)
+            np.maximum(img_display, 1.0, out=img_display)
+            np.log10(img_display, out=img_display)
         else:
-            img_display = img_src
+            img_display = img_src.astype(np.float32, copy=False)
 
         cmap_name = self.combo_cmap.currentText()
         if cmap_name != self._loaded_cmap_name:
@@ -1968,18 +2092,17 @@ class DetectorView(QWidget):
                 else:
                     lo, hi = self._compute_auto_levels(img_display)
                 self._levels_log_mode = is_log
-            self.img_item.setImage(img_display, autoLevels=False)
-            self.colorbar.setLevels((lo, hi))
-            self.img_item.setLevels((lo, hi))
         else:
             lo, hi = self._compute_auto_levels(img_display)
-            self.img_item.setImage(img_display, autoLevels=False)
-            self.colorbar.setLevels((lo, hi))
-            self.img_item.setLevels((lo, hi))
             self._levels_log_mode = is_log
             self._has_valid_levels = True
 
-        self._style_colorbar()
+        # Render the 2D image once with final levels, then sync the colorbar axis without re-rendering ImageItem.
+        self.img_item.setImage(img_display, autoLevels=False, levels=(lo, hi))
+        self.colorbar.setLevels((lo, hi), update_items=False)
+
+        if self._colorbar_log_state != is_log:
+            self._style_colorbar()
         x0, x1, y0, y1 = self._get_current_roi_bounds()
         self._update_profiles_and_counts(x0, x1, y0, y1, total_counts=total_counts)
 
@@ -1992,8 +2115,8 @@ class DetectorView(QWidget):
         mode = str(self.combo_spin_filter.currentData() or "all")
         partner_idx = self._paired_frames.get(frame_idx) if mode in ("sum", "sum_sf") else None
         try:
-            raw_frame = self.reader.read_detector_frame(frame_idx)
-            partner_raw = self.reader.read_detector_frame(partner_idx) if partner_idx is not None else None
+            raw_frame = self._read_cached_frame(frame_idx)
+            partner_raw = self._read_cached_frame(partner_idx) if partner_idx is not None else None
         except Exception:
             raw_frame = None
             partner_raw = None
@@ -2002,14 +2125,14 @@ class DetectorView(QWidget):
             return
 
         if partner_raw is not None:
-            raw_combined = np.asarray(raw_frame, dtype=float) + np.asarray(partner_raw, dtype=float)
+            raw_combined = np.asarray(raw_frame, dtype=np.float32) + np.asarray(partner_raw, dtype=np.float32)
         else:
-            raw_combined = np.asarray(raw_frame, dtype=float)
+            raw_combined = np.asarray(raw_frame)
 
         # Rotate 90 degrees clockwise and mirror horizontally:
         # np.fliplr(np.rot90(raw_combined, -1)) is identical to raw_combined.T (zero-copy view).
         frame = raw_combined.T
-        total_counts = float(np.sum(raw_combined))
+        total_counts = float(np.sum(raw_combined, dtype=np.float64))
         self._frame_data = frame
         self._frame_total_counts = total_counts
 
