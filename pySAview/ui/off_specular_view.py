@@ -7,15 +7,19 @@ pySAred "Pixel vs. Point" map for SuperADAM NeXus files.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from datetime import datetime
 import os
 from pathlib import Path
 from threading import Event
+from typing import Any
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QCursor, QImage, QPainter, QPainterPath, QPicture, QTransform, qRgba
+from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QCursor, QFont, QImage, QPainter, QPainterPath, QPicture, QTransform, qRgba
 from PyQt6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -27,7 +31,9 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -36,6 +42,7 @@ from PyQt6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStackedWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -62,6 +69,7 @@ from pySAview.core.reduction.kinematics import (
     constant_qz_alpha_f,
     qz_step_per_pixel,
 )
+from pySAview.core.reduction.polarization import has_four_channel_flippers
 from pySAview.core.reduction.roi_extraction import pixel_bounds
 from pySAview.core.models import ScanData
 from pySAview.core.nexus_reader import NexusReader
@@ -79,7 +87,7 @@ from pySAview.core.off_specular import (
     normalize_map,
     select_frames,
 )
-from pySAview.core.export_tables import map_table, write_table
+from pySAview.core.export_tables import _field, _header_line, map_table, write_table
 from pySAview.ui import icons
 from pySAview.ui.flow_layout import (
     FlowContainer,
@@ -100,6 +108,17 @@ DEFAULT_ROI = (354.0, 382.0, 285.0, 743.0)
 QX_SCALE = 1e3  # Qx is shown in 10⁻³ Å⁻¹ (it is ~100× smaller than Qz)
 
 
+def _offspec_tone_color(tone: str, is_dark: bool) -> str:
+    """Return WCAG 2.2 AA (>= 4.5:1) semantic text colors for Light and Dark themes."""
+    palette = {
+        "muted": ("#475569", "#94a3b8"),
+        "warning": ("#92400e", "#fbbf24"),
+        "info": ("#0369a1", "#38bdf8"),
+    }
+    light, dark = palette.get(tone, palette["muted"])
+    return dark if is_dark else light
+
+
 def _decimals_for_step(step: float) -> int:
     """Fewest decimals that still resolve ``step`` (e.g. 0.0097 -> 2, 0.04 -> 2, 0.0082 -> 3)."""
     if not np.isfinite(step) or step <= 0:
@@ -110,7 +129,7 @@ def _decimals_for_step(step: float) -> int:
 _tool_button = tool_button
 
 
-CUT_HINT = "Click Drop Cut Lines, Horizontal, or Vertical above (or ⌖ in the toolbar) to drop draggable cuts."
+CUT_HINT = "Click Drop Cut Lines, Horizontal, or Vertical above (or Crosshair in the toolbar) to drop draggable cuts."
 
 
 def _fixed_width_text(label: QLabel) -> None:
@@ -909,20 +928,25 @@ class OffSpecularThread(QThread):
     computed = pyqtSignal(int, object)
     failed = pyqtSignal(int, str)
 
-    def __init__(self, token: int, path: str, y_range, parent=None) -> None:
+    def __init__(self, token: int, path: str, y_range, parent=None, *, root_group: str = "") -> None:
         super().__init__(parent)
         self.token = token
         self.path = path
         self.y_range = y_range
+        self.root_group = str(root_group or "")
         self.cancelled = Event()
 
     def run(self) -> None:
         try:
-            with NexusReader(self.path) as reader:
-                if DETECTOR_PATH not in reader.file:
-                    raise ValueError("No 2D detector data in this file")
+            reader_kw = {"root_group": self.root_group} if self.root_group else {}
+            with NexusReader(self.path, **reader_kw) as reader:
+                det_ds = reader._get_detector_dataset() if hasattr(reader, "_get_detector_dataset") else None
+                if det_ds is None:
+                    if DETECTOR_PATH not in reader.file:
+                        raise ValueError("No 2D detector data in this file")
+                    det_ds = reader.file[DETECTOR_PATH]
                 result = compute_off_specular_map(
-                    reader.file[DETECTOR_PATH],
+                    det_ds,
                     self.y_range,
                     cancelled=self.cancelled.is_set,
                     progress=lambda done, total: self.progress.emit(self.token, done, total),
@@ -975,6 +999,13 @@ class OffSpecularView(QWidget):
         self._baseline_levels: dict[tuple, tuple[float, float]] = {}
         self._last_level_key: tuple | None = None
         self._preserve_levels = False
+        self._spin_combo_4ch: bool | None = None
+        self._plot_font_size: float | None = None
+        self._colorbar_label: str = ""
+        self._last_row_cut: dict[str, Any] | None = None
+        self._last_col_cut: dict[str, Any] | None = None
+        self._last_roi_cut: dict[str, Any] | None = None
+        self._pending_cut_restore: dict[str, Any] | None = None
         self.session_source_paths = lambda: []  # every loaded file; set by the main window
         self._cut_values: np.ndarray | None = None  # what the map shows (asymmetry: low counts blanked)
         self._init_ui()
@@ -983,70 +1014,87 @@ class OffSpecularView(QWidget):
     # ------------------------------------------------------------------ layout
     def _init_ui(self) -> None:
         self.setMinimumSize(0, 0)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         main = QVBoxLayout(self)
         main.setContentsMargins(10, 10, 10, 10)
         main.setSpacing(8)
 
         bar = FlowContainer(margin=0, h_spacing=8, v_spacing=6)
+        lbl_spin = QLabel("Spin:")
         self.combo_spin = configure_compact_combo(QComboBox(), min_chars=14)
-        self.combo_spin.addItem("All Frames", "all")
-        self.combo_spin.addItem("u — Spin Up (Flipper OFF / 1)", "up")
-        self.combo_spin.addItem("d — Spin Down (Flipper ON / 0)", "down")
-        self.combo_spin.addItem("u + d — Sum of channels", "sum")
-        self.combo_spin.addItem("Spin asymmetry (u−d)/(u+d)", "asym")
-        fit_combo_popup(self.combo_spin)
+        self.combo_spin.setAccessibleName("2D map spin state selector")
+        self._populate_spin_combo(four_channel=False)
+        lbl_spin.setBuddy(self.combo_spin)
         self.combo_spin.currentIndexChanged.connect(self._on_spin_changed)
-        bar.addWidget(make_flow_group(QLabel("Spin:"), self.combo_spin, spacing=6))
+        bar.addWidget(make_flow_group(lbl_spin, self.combo_spin, spacing=6))
 
         self.spin_min_counts = QSpinBox()
+        self.spin_min_counts.setAccessibleName("Minimum paired counts for asymmetry display")
         self.spin_min_counts.setMinimumWidth(0)
         self.spin_min_counts.setRange(0, 1_000_000)
         self.spin_min_counts.setValue(10)
         self.spin_min_counts.setPrefix("u+d ≥ ")
         self.spin_min_counts.setSuffix(" cts")
         self.spin_min_counts.setKeyboardTracking(False)
-        self.spin_min_counts.setToolTip("Asymmetry display: pixels with fewer raw counts in u + d are left blank "
-                                        "(values and CSV are unchanged)")
+        self.spin_min_counts.setToolTip("Asymmetry display: pixels with fewer raw counts in the paired channels "
+                                        "are left blank (values and exported data are unchanged)")
         self.spin_min_counts.setVisible(False)
         self.spin_min_counts.valueChanged.connect(self._redraw)
         bar.addWidget(self.spin_min_counts)
 
+        lbl_y_src = QLabel("Integrate Y:")
         self.combo_y_source = configure_compact_combo(QComboBox(), min_chars=12)
+        self.combo_y_source.setAccessibleName("Detector Y integration range source")
         self.combo_y_source.addItem("Full detector height", "full")
         self.combo_y_source.addItem("Scan ROI Y range", "roi")
         self.combo_y_source.addItem("Custom Y range", "custom")
         fit_combo_popup(self.combo_y_source)
         self.combo_y_source.setToolTip("Rows of each detector image summed for every X pixel")
+        lbl_y_src.setBuddy(self.combo_y_source)
         self.combo_y_source.currentIndexChanged.connect(self._on_y_source_changed)
-        bar.addWidget(make_flow_group(QLabel("Integrate Y:"), self.combo_y_source, spacing=6))
+        bar.addWidget(make_flow_group(lbl_y_src, self.combo_y_source, spacing=6))
 
         # The row spinboxes always show the Y window being integrated. Editing
         # them switches to "Custom Y range" (e.g. to exclude noisy detector edges).
+        lbl_rows = QLabel("Rows:")
         self.spin_y0 = QSpinBox()
+        self.spin_y0.setAccessibleName("First integrated detector Y row")
         self.spin_y1 = QSpinBox()
+        self.spin_y1.setAccessibleName("Last integrated detector Y row")
         for spin, tip in ((self.spin_y0, "First detector Y row integrated (inclusive)"),
                           (self.spin_y1, "Last detector Y row integrated (exclusive)")):
             spin.setRange(0, 1024)
-            spin.setFixedWidth(88)
+            spin.setMinimumWidth(88)
             spin.setKeyboardTracking(False)
             spin.setToolTip(tip + ". Editing switches to Custom Y range.")
             spin.valueChanged.connect(self._on_row_spin_changed)
-        bar.addWidget(make_flow_group(QLabel("Rows:"), self.spin_y0, spacing=6))
-        bar.addWidget(self.spin_y1)
+        lbl_rows.setBuddy(self.spin_y0)
+        bar.addWidget(lbl_rows)
+        bar.addWidget(make_flow_group(self.spin_y0, QLabel("to"), self.spin_y1, spacing=4))
         self._row_timer = QTimer(self)
         self._row_timer.setSingleShot(True)
         self._row_timer.setInterval(350)  # wait for arrow-key/click bursts before recomputing
         self._row_timer.timeout.connect(self._request_compute)
 
+        self._copy_cuts_reset_timer = QTimer(self)
+        self._copy_cuts_reset_timer.setSingleShot(True)
+        self._copy_cuts_reset_timer.setInterval(1500)
+        self._copy_cuts_reset_timer.timeout.connect(lambda: self.btn_copy_cuts.setText("Copy Cut"))
+
+        lbl_norm = QLabel("Normalize:")
         self.combo_norm = configure_compact_combo(QComboBox(), min_chars=11)
+        self.combo_norm.setAccessibleName("2D map intensity normalization")
         self.combo_norm.addItem("Raw counts", "raw")
         self.combo_norm.addItem("Counts / s", "time")
         self.combo_norm.addItem("Counts / Monitor1", "monitor")
         fit_combo_popup(self.combo_norm)
+        lbl_norm.setBuddy(self.combo_norm)
         self.combo_norm.currentIndexChanged.connect(self._redraw)
-        bar.addWidget(make_flow_group(QLabel("Normalize:"), self.combo_norm, spacing=6))
+        bar.addWidget(make_flow_group(lbl_norm, self.combo_norm, spacing=6))
 
+        lbl_axes = QLabel("Axes:")
         self.combo_y_axis = configure_compact_combo(QComboBox(), min_chars=10)
+        self.combo_y_axis.setAccessibleName("2D map coordinate axes")
         self.combo_y_axis.addItem("X pixel vs θ", "th")
         self.combo_y_axis.addItem("X pixel vs Point", "point")
         self.combo_y_axis.addItem("α_i vs α_f", "alpha")
@@ -1054,8 +1102,9 @@ class OffSpecularView(QWidget):
         fit_combo_popup(self.combo_y_axis)
         self.combo_y_axis.setToolTip("α_i vs α_f and Qx vs Qz use this scan's angle calibration "
                                      "(right-hand panel); Qx–Qz also uses λ")
+        lbl_axes.setBuddy(self.combo_y_axis)
         self.combo_y_axis.currentIndexChanged.connect(self._on_axes_changed)
-        bar.addWidget(make_flow_group(QLabel("Axes:"), self.combo_y_axis, spacing=6))
+        bar.addWidget(make_flow_group(lbl_axes, self.combo_y_axis, spacing=6))
         main.addWidget(bar)
 
         # Second control row: display options (Colormap + Smooth sit below Normalize / Axes)
@@ -1069,11 +1118,15 @@ class OffSpecularView(QWidget):
         self.chk_show_roi.toggled.connect(self._draw_roi_overlay)
         display_bar.addWidget(self.chk_show_roi)
 
+        lbl_cmap = QLabel("Colormap:")
         self.combo_cmap = configure_compact_combo(QComboBox(), min_chars=7)
-        self.combo_cmap.addItems(["turbo", "viridis", "inferno", "plasma", "cividis", "gray", "magma"])
+        self.combo_cmap.setAccessibleName("2D map colormap")
+        self.combo_cmap.addItems(["viridis", "turbo", "inferno", "plasma", "cividis", "gray", "magma"])
+        self.combo_cmap.setCurrentText("viridis")
         fit_combo_popup(self.combo_cmap)
+        lbl_cmap.setBuddy(self.combo_cmap)
         self.combo_cmap.currentTextChanged.connect(self._on_cmap_changed)
-        self._cmap_group = make_flow_group(QLabel("Colormap:"), self.combo_cmap, spacing=6)
+        self._cmap_group = make_flow_group(lbl_cmap, self.combo_cmap, spacing=6)
         display_bar.addWidget(self._cmap_group)
 
         self.chk_smooth_map = QCheckBox("Smooth")
@@ -1085,12 +1138,13 @@ class OffSpecularView(QWidget):
         )
         self.chk_smooth_map.toggled.connect(self._on_smooth_changed)
         self.spin_smooth_sigma = QDoubleSpinBox()
+        self.spin_smooth_sigma.setAccessibleName("Display smoothing bilateral radius")
         self.spin_smooth_sigma.setRange(0.0, 4.0)
         self.spin_smooth_sigma.setDecimals(1)
         self.spin_smooth_sigma.setSingleStep(0.5)
         self.spin_smooth_sigma.setValue(1.0)
         self.spin_smooth_sigma.setSuffix(" px")
-        self.spin_smooth_sigma.setFixedWidth(78)
+        self.spin_smooth_sigma.setMinimumWidth(84)
         self.spin_smooth_sigma.setKeyboardTracking(False)
         self.spin_smooth_sigma.setEnabled(False)
         self.spin_smooth_sigma.setToolTip(
@@ -1106,7 +1160,6 @@ class OffSpecularView(QWidget):
         # Only problems and caveats are shown here (hidden otherwise); the settings
         # above already describe what the map shows.
         self.lbl_notice = QLabel("")
-        self.lbl_notice.setStyleSheet("color: #b45309; font-size: 11px; padding: 0 2px;")
         self.lbl_notice.setWordWrap(True)
         _fixed_width_text(self.lbl_notice)
         self.lbl_notice.setVisible(False)
@@ -1152,7 +1205,6 @@ class OffSpecularView(QWidget):
         for btn in (self.btn_zoom_in, self.btn_zoom_out, self.btn_fit, self.btn_export_png):
             tools.addWidget(btn)
         self.lbl_coords = QLabel("")
-        self.lbl_coords.setStyleSheet("color: #64748b; font-size: 11px;")
         self.lbl_coords.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         _fixed_width_text(self.lbl_coords)
         tools.addWidget(self.lbl_coords)
@@ -1168,14 +1220,16 @@ class OffSpecularView(QWidget):
         self.plot = pg.PlotWidget()
         self.plot.setMinimumSize(0, 0)
         self.plot.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.plot.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.plot.installEventFilter(self)
         self.plot.getViewBox().setMouseMode(pg.ViewBox.PanMode)
         self.plot.getViewBox().setCursor(QCursor(Qt.CursorShape.CrossCursor))
         self.plot.setLabel("bottom", "Detector X pixel")
         self.plot.setLabel("left", "θ (°)")
         self.img_item = pg.ImageItem()
-        self.img_item.setColorMap(get_safe_colormap("turbo"))
+        self.img_item.setColorMap(get_safe_colormap("viridis"))
         self.plot.addItem(self.img_item)
-        self.colorbar = pg.ColorBarItem(values=(0, 1), colorMap=get_safe_colormap("turbo"), interactive=True, width=14)
+        self.colorbar = pg.ColorBarItem(values=(0, 1), colorMap=get_safe_colormap("viridis"), interactive=True, width=14)
         self.colorbar.setImageItem(self.img_item, insert_in=self.plot.getPlotItem())
         # Draggable cut lines linked to the 1D cut plots, plus a shared crosshair intersection marker.
         hover_pen = pg.mkPen("#facc15", width=2.5)
@@ -1188,7 +1242,7 @@ class OffSpecularView(QWidget):
         self.line_x = pg.InfiniteLine(
             angle=90,
             movable=True,
-            pen=pg.mkPen("#f43f5e", width=1.5, style=Qt.PenStyle.DashLine),
+            pen=pg.mkPen("#f43f5e", width=1.5, style=Qt.PenStyle.DashDotLine),
             hoverPen=hover_pen,
         )
         self.crosshair = pg.TargetItem(pos=(0, 0), size=16, symbol="crosshair", movable=True,
@@ -1204,6 +1258,7 @@ class OffSpecularView(QWidget):
         self.plot.scene().sigMouseMoved.connect(self._on_mouse_moved)
         self.plot.scene().sigMouseClicked.connect(self._on_map_clicked)
         apply_plot_theme(self.plot, self.is_dark_mode)
+        self._style_colorbar()
         self.plot.showGrid(x=False, y=False)  # see set_theme
         self._apply_no_data_background()
         left_layout.addWidget(self.plot, 1)
@@ -1221,16 +1276,19 @@ class OffSpecularView(QWidget):
         group_layout = QVBoxLayout(group)
         cut_bar = FlowLayout(margin=0, h_spacing=6, v_spacing=4)
         self.btn_drop_cuts = QPushButton("Drop Cut Lines")
+        self.btn_drop_cuts.setAccessibleName("Drop horizontal and vertical cut lines")
         self.btn_drop_cuts.setCheckable(True)
         self.btn_drop_cuts.setToolTip(
             "Drop or remove linked draggable horizontal and vertical cut lines on the 2D map"
         )
         self.btn_drop_cuts.toggled.connect(self._on_drop_cuts_toggled)
         self.btn_cut_h = QPushButton("Horizontal")
+        self.btn_cut_h.setAccessibleName("Toggle horizontal cut line")
         self.btn_cut_h.setCheckable(True)
         self.btn_cut_h.setToolTip("Show or hide the draggable horizontal cut line on the 2D map")
         self.btn_cut_h.toggled.connect(self._on_single_cut_toggled)
         self.btn_cut_v = QPushButton("Vertical")
+        self.btn_cut_v.setAccessibleName("Toggle vertical cut line")
         self.btn_cut_v.setCheckable(True)
         self.btn_cut_v.setToolTip("Show or hide the draggable vertical cut line on the 2D map")
         self.btn_cut_v.toggled.connect(self._on_single_cut_toggled)
@@ -1238,11 +1296,27 @@ class OffSpecularView(QWidget):
             btn.setStyleSheet("QPushButton { padding: 4px 8px; }")
             cut_bar.addWidget(btn)
         self.chk_roi_sum_cut = QCheckBox("ROI-summed profile")
+        self.chk_roi_sum_cut.setAccessibleName("Plot ROI-summed profile")
         self.chk_roi_sum_cut.setToolTip(
             "Plot the X-integrated intensity across the signal ROI (updates live as sample curvature changes)"
         )
         self.chk_roi_sum_cut.toggled.connect(self._on_roi_sum_cut_toggled)
         cut_bar.addWidget(self.chk_roi_sum_cut)
+        self.btn_export_cuts = QPushButton("Export Cuts (TSV)…")
+        self.btn_export_cuts.setAccessibleName("Export active 1D cuts as TSV")
+        self.btn_export_cuts.setToolTip(
+            "Save active Horizontal, Vertical, and/or ROI-summed 1D cuts as tab-delimited text"
+        )
+        self.btn_export_cuts.setStyleSheet("QPushButton { padding: 4px 8px; }")
+        self.btn_export_cuts.clicked.connect(self.export_cuts_data)
+        self.btn_copy_cuts = QPushButton("Copy Cut")
+        self.btn_copy_cuts.setAccessibleName("Copy active 1D cuts to clipboard")
+        self.btn_copy_cuts.setToolTip(
+            "Copy active Horizontal, Vertical, and/or ROI-summed 1D cuts to clipboard as tab-delimited text"
+        )
+        self.btn_copy_cuts.setStyleSheet("QPushButton { padding: 4px 8px; }")
+        self.btn_copy_cuts.clicked.connect(self.copy_cuts_to_clipboard)
+        cut_bar.addWidget(make_flow_group(self.btn_export_cuts, self.btn_copy_cuts, spacing=4))
         group_layout.addLayout(cut_bar)
         self.lbl_row_cut = QLabel("Horizontal cut (selected point):")
         _fixed_width_text(self.lbl_row_cut)
@@ -1262,7 +1336,6 @@ class OffSpecularView(QWidget):
         self.plot_col.setMinimumHeight(110)
         group_layout.addWidget(self.plot_col, 1)
         self.lbl_cut_hint = QLabel(CUT_HINT)
-        self.lbl_cut_hint.setStyleSheet("color: #64748b; font-size: 11px;")
         self.lbl_cut_hint.setWordWrap(True)
         _fixed_width_text(self.lbl_cut_hint)
         group_layout.addWidget(self.lbl_cut_hint)
@@ -1287,6 +1360,7 @@ class OffSpecularView(QWidget):
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([760, 340])
         main.addWidget(splitter, 1)
+        self._apply_semantic_styles()
         install_wheel_focus_guard(self)
 
     def _build_calibration_panel(self) -> QGroupBox:
@@ -1350,7 +1424,10 @@ class OffSpecularView(QWidget):
             "Check value only: sample-to-detector distance L = p / tan(Δ) implied by the "
             "calibrated °/pixel scale Δ assuming nominal pixel pitch p = 300 mm / nx "
             "(full readout width). Not used in any angle (α_f) or Q conversion.")
-        db_grid.addWidget(QLabel("Scale:"), 0, 0)
+        lbl_scale = QLabel("Scale:")
+        lbl_scale.setBuddy(self.spin_dpp)
+        self.spin_dpp.setAccessibleName("Calibration degrees per pixel")
+        db_grid.addWidget(lbl_scale, 0, 0)
         db_grid.addWidget(self.spin_dpp, 0, 1)
         db_grid.addWidget(self.btn_fit_db, 0, 2, 1, 2)
         db_grid.addWidget(QLabel("Distance:"), 1, 0)
@@ -1364,6 +1441,7 @@ class OffSpecularView(QWidget):
         ps_grid.setContentsMargins(0, 0, 0, 0)
         ps_grid.setHorizontalSpacing(6)
         self.spin_distance_mm = QDoubleSpinBox()
+        self.spin_distance_mm.setAccessibleName("Sample to detector distance in millimeters")
         self.spin_distance_mm.setMinimumWidth(65)
         self.spin_distance_mm.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.spin_distance_mm.setDecimals(1)
@@ -1375,6 +1453,7 @@ class OffSpecularView(QWidget):
         self.spin_distance_mm.setToolTip("Sample-to-detector distance L used in pySAred flat-detector arctan geometry")
         self.spin_distance_mm.valueChanged.connect(lambda v: self._on_calibration_edited(distance_mm=v))
         self.spin_det_width_mm = QDoubleSpinBox()
+        self.spin_det_width_mm.setAccessibleName("Detector active readout width in millimeters")
         self.spin_det_width_mm.setMinimumWidth(65)
         self.spin_det_width_mm.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.spin_det_width_mm.setDecimals(1)
@@ -1392,9 +1471,13 @@ class OffSpecularView(QWidget):
             "Effective small-angle scale degrees(arctan((width / nx) / L)) at the detector normal (x₀); "
             "actual exit angles use the full flat-detector arctan mapping."
         )
-        ps_grid.addWidget(QLabel("Distance L:"), 0, 0)
+        lbl_dist = QLabel("Distance L:")
+        lbl_dist.setBuddy(self.spin_distance_mm)
+        lbl_width = QLabel("Width:")
+        lbl_width.setBuddy(self.spin_det_width_mm)
+        ps_grid.addWidget(lbl_dist, 0, 0)
         ps_grid.addWidget(self.spin_distance_mm, 0, 1)
-        ps_grid.addWidget(QLabel("Width:"), 0, 2)
+        ps_grid.addWidget(lbl_width, 0, 2)
         ps_grid.addWidget(self.spin_det_width_mm, 0, 3)
         ps_grid.addWidget(QLabel("Eff. scale:"), 1, 0)
         ps_grid.addWidget(self.lbl_effective_scale, 1, 1, 1, 3)
@@ -1408,6 +1491,7 @@ class OffSpecularView(QWidget):
         shared = QGridLayout()
         shared.setHorizontalSpacing(6)
         self.spin_x0 = QDoubleSpinBox()
+        self.spin_x0.setAccessibleName("Specular pixel center x0")
         self.spin_x0.setMinimumWidth(65)
         self.spin_x0.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.spin_x0.setDecimals(1)
@@ -1417,6 +1501,7 @@ class OffSpecularView(QWidget):
         self.spin_x0.setToolTip("Pixel of exit angle 2θ − θ (from the specular peak; editable)")
         self.spin_x0.valueChanged.connect(lambda v: self._on_calibration_edited(x0=v))
         self.spin_wavelength = QDoubleSpinBox()
+        self.spin_wavelength.setAccessibleName("Neutron wavelength in Angstroms")
         self.spin_wavelength.setMinimumWidth(65)
         self.spin_wavelength.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.spin_wavelength.setRange(0.1, 50.0)
@@ -1427,9 +1512,13 @@ class OffSpecularView(QWidget):
         self.spin_wavelength.setKeyboardTracking(False)
         self.spin_wavelength.setToolTip("Neutron wavelength used for Qx and Qz")
         self.spin_wavelength.valueChanged.connect(self._on_wavelength_changed)
-        shared.addWidget(QLabel("x₀:"), 0, 0)
+        lbl_x0 = QLabel("x₀:")
+        lbl_x0.setBuddy(self.spin_x0)
+        lbl_lam = QLabel("λ:")
+        lbl_lam.setBuddy(self.spin_wavelength)
+        shared.addWidget(lbl_x0, 0, 0)
         shared.addWidget(self.spin_x0, 0, 1)
-        shared.addWidget(QLabel("λ:"), 0, 2)
+        shared.addWidget(lbl_lam, 0, 2)
         shared.addWidget(self.spin_wavelength, 0, 3)
         shared.setColumnStretch(1, 1)
         shared.setColumnStretch(3, 1)
@@ -1440,13 +1529,23 @@ class OffSpecularView(QWidget):
         self.chk_af_increases.setToolTip("Direction of the exit angle along displayed X")
         self.chk_af_increases.toggled.connect(lambda on: self._on_calibration_edited(sign=1 if on else -1))
         self.chk_show_db = QCheckBox("Show fit / reference lines")
-        self.chk_show_db.setToolTip("Pixel axes: fitted transmitted-beam line. α axes: α_f = α_i (specular), "
-                                    "α_f = −α_i (transmitted beam) and the ROI; untick for a clean α map")
+        self.chk_show_db.setToolTip(
+            "Pixel axes: fitted transmitted-beam line. α / Q axes: specular line (α_f = α_i / Qx = 0), "
+            "transmitted beam (α_f = −α_i), and Signal/BKG ROI overlays; untick for a clean angle or Q map"
+        )
         self.chk_show_db.setChecked(True)
         self.chk_show_db.toggled.connect(self._draw_roi_overlay)
         checks_flow.addWidget(self.chk_af_increases)
         checks_flow.addWidget(self.chk_show_db)
         outer.addLayout(checks_flow)
+
+        self.lbl_cal_summary = QLabel("")
+        self.lbl_cal_summary.setWordWrap(True)
+        _fixed_width_text(self.lbl_cal_summary)
+        self.lbl_cal_summary.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        outer.addWidget(self.lbl_cal_summary)
 
         self._set_cal_status("Calibrated automatically from the transmitted beam when the map is computed.")
         return group
@@ -1458,6 +1557,7 @@ class OffSpecularView(QWidget):
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(4)
         self.spin_curvature = QDoubleSpinBox()
+        self.spin_curvature.setAccessibleName("Sample curvature shear angle gamma in radians")
         self.spin_curvature.setMinimumWidth(65)
         self.spin_curvature.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.spin_curvature.setRange(-1.5, 1.5)
@@ -1476,6 +1576,7 @@ class OffSpecularView(QWidget):
         self.btn_reset_curvature.clicked.connect(self._reset_curvature)
 
         self.slider_curvature = QSlider(Qt.Orientation.Horizontal)
+        self.slider_curvature.setAccessibleName("Fine sample curvature slider")
         self.slider_curvature.setMinimumWidth(0)
         self.slider_curvature.setRange(-300, 300)
         self.slider_curvature.setValue(0)
@@ -1487,7 +1588,9 @@ class OffSpecularView(QWidget):
         self.slider_curvature.valueChanged.connect(self._on_curvature_slider_changed)
         self.slider_curvature.sliderReleased.connect(self._flush_curvature_slider)
 
-        grid.addWidget(QLabel("γ:"), 0, 0)
+        lbl_gamma = QLabel("γ:")
+        lbl_gamma.setBuddy(self.spin_curvature)
+        grid.addWidget(lbl_gamma, 0, 0)
         grid.addWidget(self.spin_curvature, 0, 1)
         grid.addWidget(self.btn_reset_curvature, 0, 2)
         grid.addWidget(self.slider_curvature, 1, 0, 1, 3)
@@ -1588,9 +1691,114 @@ class OffSpecularView(QWidget):
         self._set_cal_status(cal.describe(pitch))
 
     def _set_cal_status(self, text: str) -> None:
-        """Calibration details stay available on hover without cluttering the panel."""
+        """Show a concise selectable calibration summary and keep full details on hover."""
         self.cal_status = text
         self.cal_group.setToolTip(text)
+        lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+        summary = " | ".join(lines[:2]) if lines else ""
+        self.lbl_cal_summary.setText(summary)
+        self.lbl_cal_summary.setToolTip(text)
+
+    def _apply_semantic_styles(self) -> None:
+        muted = _offspec_tone_color("muted", self.is_dark_mode)
+        warning = _offspec_tone_color("warning", self.is_dark_mode)
+        self.lbl_notice.setStyleSheet(f"color: {warning}; padding: 0 2px;")
+        self.lbl_coords.setStyleSheet(f"color: {muted};")
+        self.lbl_cut_hint.setStyleSheet(f"color: {muted};")
+        self.lbl_cal_summary.setStyleSheet(f"color: {muted};")
+
+    def _set_plot_label(self, plot_widget: pg.PlotWidget, side: str, text: str) -> None:
+        text_color = "#f1f5f9" if self.is_dark_mode else "#0f172a"
+        style: dict[str, str] = {}
+        if self._plot_font_size is not None and np.isfinite(self._plot_font_size) and self._plot_font_size > 0:
+            style = {"font-size": f"{self._plot_font_size:g}pt"}
+        plot_widget.setLabel(side, text, color=text_color, **style)
+        ax = plot_widget.getPlotItem().getAxis(side)
+        if ax is not None:
+            ax.enableAutoSIPrefix(False)
+
+    def _style_colorbar(self, label: str | None = None) -> None:
+        if label is not None:
+            self._colorbar_label = label
+        axis = getattr(self.colorbar, "axis", None)
+        if axis is None:
+            return
+        text_color = "#f1f5f9" if self.is_dark_mode else "#0f172a"
+        axis_color = "#94a3b8" if self.is_dark_mode else "#475569"
+        axis.setPen(pg.mkPen(axis_color, width=1))
+        axis.setTextPen(pg.mkPen(axis_color))
+        axis.enableAutoSIPrefix(False)
+        style: dict[str, str] = {}
+        if self._plot_font_size is not None and np.isfinite(self._plot_font_size) and self._plot_font_size > 0:
+            size = max(6.0, min(32.0, float(self._plot_font_size)))
+            font = QFont()
+            font.setPointSizeF(size)
+            axis.setTickFont(font)
+            style = {"font-size": f"{size:g}pt"}
+        if self._colorbar_label:
+            axis.setLabel(self._colorbar_label, color=text_color, **style)
+        axis.picture = None
+        axis.update()
+
+    def _is_input_focused(self) -> bool:
+        focus = QApplication.focusWidget()
+        return isinstance(focus, (QAbstractSpinBox, QLineEdit, QComboBox, QSlider, QTextEdit, QPlainTextEdit))
+
+    def nudge_cut(self, d_row: int = 0, d_x: int = 0) -> bool:
+        """Move active cut lines by (d_row, d_x) map cells, clamped inside the map."""
+        if not self._crosshair_placed or not self._map_ready():
+            return False
+        n_rows = int(self._norm.frame_indices.size)
+        nx = int(self._map.nx)
+        new_row = int(min(max(self._sel_row + int(d_row), 0), max(0, n_rows - 1)))
+        new_x = int(min(max(self._sel_x + int(d_x), 0), max(0, nx - 1)))
+        if (new_row, new_x) == (self._sel_row, self._sel_x):
+            return False
+        self._place_crosshair(*self._cell_center(new_row, new_x))
+        return True
+
+    def _handle_cut_nudge_key(self, event) -> bool:
+        if not self._crosshair_placed or not self._map_ready() or self._is_input_focused():
+            return False
+        mods = event.modifiers()
+        if mods not in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier):
+            return False
+        step = 10 if mods == Qt.KeyboardModifier.ShiftModifier else 1
+        key = event.key()
+        if key not in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
+            return False
+        if self._alpha_mode() and not self._q_mode() and self._alpha_geom is not None:
+            sign = int(self._alpha_geom["cal"].sign)
+            if key == Qt.Key.Key_Left:
+                self.nudge_cut(d_row=-step, d_x=0)
+            elif key == Qt.Key.Key_Right:
+                self.nudge_cut(d_row=step, d_x=0)
+            elif key == Qt.Key.Key_Up:
+                self.nudge_cut(d_row=0, d_x=step * sign)
+            elif key == Qt.Key.Key_Down:
+                self.nudge_cut(d_row=0, d_x=-step * sign)
+            return True
+        if key == Qt.Key.Key_Left:
+            self.nudge_cut(d_row=0, d_x=-step)
+        elif key == Qt.Key.Key_Right:
+            self.nudge_cut(d_row=0, d_x=step)
+        elif key == Qt.Key.Key_Up:
+            self.nudge_cut(d_row=step, d_x=0)
+        elif key == Qt.Key.Key_Down:
+            self.nudge_cut(d_row=-step, d_x=0)
+        return True
+
+    def keyPressEvent(self, event) -> None:
+        if self._handle_cut_nudge_key(event):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is getattr(self, "plot", None) and event.type() == QEvent.Type.KeyPress:
+            if self._handle_cut_nudge_key(event):
+                return True
+        return super().eventFilter(obj, event)
 
     def _set_enabled(self, enabled: bool) -> None:
         for widget in (self.combo_spin, self.combo_y_source, self.combo_norm, self.combo_y_axis,
@@ -1598,6 +1806,7 @@ class OffSpecularView(QWidget):
             widget.setEnabled(enabled)
         for widget in (self.spin_y0, self.spin_y1, self.btn_crosshair, self.btn_drop_cuts,
                        self.btn_cut_h, self.btn_cut_v, self.chk_roi_sum_cut,
+                       self.btn_export_cuts, self.btn_copy_cuts,
                        self.btn_mode_direct_beam, self.btn_mode_pysared,
                        self.spin_dpp, self.spin_distance_mm, self.spin_det_width_mm, self.spin_x0,
                        self.chk_af_increases, self.btn_fit_db, self.chk_show_db, self.spin_wavelength,
@@ -1615,6 +1824,8 @@ class OffSpecularView(QWidget):
         self._norm = None
         self._last_level_key = None
         self._pending_key = None
+        self._pending_cut_restore = None
+        self._last_roi_cut = None
         self._crosshair_placed = False
         self._set_cut_buttons(False, False)
         for item in (self.crosshair, self.line_row, self.line_x):
@@ -1665,9 +1876,11 @@ class OffSpecularView(QWidget):
         self.btn_fit.setIcon(icons.get_icon("maximize", is_dark=is_dark))
         self.btn_crosshair.setIcon(icons.get_icon("crosshair", is_dark=is_dark))
         self.btn_export_png.setIcon(icons.get_icon("download", is_dark=is_dark))
+        self._apply_semantic_styles()
         font_pt = getattr(self, "_plot_font_size", None)
         for p in (self.plot, self.plot_row, self.plot_col):
             apply_plot_theme(p, is_dark, font_size_pt=font_pt)
+        self._style_colorbar()
         # No grid over the heatmap: grid lines across the map cost ~30 ms per repaint
         # (laggy pan/zoom/crosshair) and hide the data. The cut plots keep theirs.
         self.plot.showGrid(x=False, y=False)
@@ -1677,14 +1890,18 @@ class OffSpecularView(QWidget):
         self._update_cuts()
 
     def set_plot_font_size(self, size_pt: float) -> None:
-        """Apply consistent axis & tick font size to the 2D map and cut plots."""
+        """Apply consistent axis & tick font size to the 2D map, colorbar, and cut plots."""
         self._plot_font_size = float(size_pt)
         for p in (self.plot, self.plot_row, self.plot_col):
             apply_plot_font_size(p, self.is_dark_mode, self._plot_font_size)
+        self._style_colorbar()
+        self._last_tick_key = None
+        self._update_y_ticks()
 
     def shutdown(self) -> None:
         """Cancel and wait for background integration (window closing)."""
         self._row_timer.stop()
+        self._copy_cuts_reset_timer.stop()
         for item in self._alpha_items:
             timer = getattr(item, "_detail_timer", None)
             if timer is not None:
@@ -1727,15 +1944,65 @@ class OffSpecularView(QWidget):
         var = self.scan_data.variables.get(name)
         return None if var is None else np.asarray(var.data, dtype=float)
 
+    def _is_four_channel(self) -> bool:
+        return has_four_channel_flippers(self._variable("Flipper1"), self._variable("Flipper2"))
+
+    def _populate_spin_combo(self, *, four_channel: bool) -> None:
+        prev = self.combo_spin.currentData() if self.combo_spin.count() > 0 else "all"
+        self.combo_spin.blockSignals(True)
+        self.combo_spin.clear()
+        if four_channel:
+            self.combo_spin.addItem("All Frames", "all")
+            self.combo_spin.addItem("uu — NSF Up (OFF/OFF)", "uu")
+            self.combo_spin.addItem("ud — SF (OFF/ON)", "ud")
+            self.combo_spin.addItem("dd — NSF Down (ON/ON)", "dd")
+            self.combo_spin.addItem("du — SF (ON/OFF)", "du")
+            self.combo_spin.addItem("uu + dd — NSF sum", "sum")
+            self.combo_spin.addItem("NSF asymmetry (uu−dd)/(uu+dd)", "asym")
+            self.combo_spin.addItem("ud + du — SF sum", "sum_sf")
+            self.combo_spin.addItem("SF asymmetry (ud−du)/(ud+du)", "asym_sf")
+            mapped = {"up": "uu", "down": "dd"}.get(prev, prev)
+        else:
+            self.combo_spin.addItem("All Frames", "all")
+            self.combo_spin.addItem("u — Spin Up (Flipper OFF / 1)", "up")
+            self.combo_spin.addItem("d — Spin Down (Flipper ON / 0)", "down")
+            self.combo_spin.addItem("u + d — Sum of channels", "sum")
+            self.combo_spin.addItem("Spin asymmetry (u−d)/(u+d)", "asym")
+            mapped = {"uu": "up", "dd": "down"}.get(prev, prev)
+        idx = self.combo_spin.findData(mapped)
+        self.combo_spin.setCurrentIndex(idx if idx >= 0 else 0)
+        fit_combo_popup(self.combo_spin)
+        self.combo_spin.blockSignals(False)
+        self._spin_combo_4ch = bool(four_channel)
+
+    def _pair_channel_labels(self, spin: str | None = None) -> tuple[str, str]:
+        mode = self.combo_spin.currentData() if spin is None else spin
+        if mode in ("asym_sf", "sum_sf"):
+            return ("ud", "du")
+        if self._is_four_channel():
+            return ("uu", "dd")
+        return ("u", "d")
+
+    def _update_min_counts_prefix(self) -> None:
+        a, b = self._pair_channel_labels()
+        self.spin_min_counts.setPrefix(f"{a}+{b} ≥ ")
+
     def _update_spin_options(self) -> None:
         flipper = self._variable("Flipper1")
+        is_4ch = self._is_four_channel()
+        if self._spin_combo_4ch != is_4ch:
+            self._populate_spin_combo(four_channel=is_4ch)
         has_up = flipper is not None and bool(np.any(flipper == 1))
         has_down = flipper is not None and bool(np.any(flipper == 0))
         has_both = has_up and has_down
         self.combo_spin.blockSignals(True)
         self.combo_spin.setEnabled(flipper is not None)
         cur = self.combo_spin.currentData()
-        if has_both and cur == "all":
+        if is_4ch:
+            if cur == "all" or cur not in ("uu", "ud", "dd", "du", "sum", "asym", "sum_sf", "asym_sf"):
+                # Interleaved 4-channel spin states make stripes; default to uu.
+                self.combo_spin.setCurrentIndex(self.combo_spin.findData("uu"))
+        elif has_both and cur == "all":
             # Interleaved spin states make stripes; show one polarisation by default.
             self.combo_spin.setCurrentIndex(self.combo_spin.findData("up"))
         elif flipper is None:
@@ -1748,6 +2015,7 @@ class OffSpecularView(QWidget):
                 if idx >= 0:
                     self.combo_spin.setCurrentIndex(idx)
         self.combo_spin.blockSignals(False)
+        self._update_min_counts_prefix()
         asym = self._asym_mode()
         self.spin_min_counts.setVisible(asym)
         self.chk_log.setEnabled(not asym)
@@ -1784,14 +2052,20 @@ class OffSpecularView(QWidget):
             self.combo_y_source.blockSignals(False)
         self._row_timer.start()
 
+    def _hdf5_source_path(self) -> str:
+        if self.scan_data is None:
+            return ""
+        return str(getattr(self.scan_data, "hdf5_backing_path", "") or self.scan_data.file_path or "")
+
     def _cache_key(self, y_bounds):
-        path = self.scan_data.file_path
+        path = self._hdf5_source_path()
+        root_group = getattr(self.scan_data, "nexus_root_group", "") or ""
         try:
             st = os.stat(path)
             stamp = (int(st.st_size), int(st.st_mtime_ns))
         except OSError:
             stamp = None
-        return (str(Path(path).resolve()), stamp, y_bounds)
+        return (str(Path(path).resolve()), root_group, stamp, y_bounds)
 
     def _cancel_jobs(self) -> None:
         for job in self._jobs.values():
@@ -1824,7 +2098,8 @@ class OffSpecularView(QWidget):
         self._cancel_jobs()
         self._token += 1
         self._pending_key = key
-        job = OffSpecularThread(self._token, self.scan_data.file_path, y_range, self)
+        root_group = getattr(self.scan_data, "nexus_root_group", "") or ""
+        job = OffSpecularThread(self._token, self._hdf5_source_path(), y_range, self, root_group=root_group)
         job.cache_key = key
         self._jobs[self._token] = job
         job.progress.connect(self._on_progress)
@@ -1877,26 +2152,44 @@ class OffSpecularView(QWidget):
         return 1024
 
     def _compute_norm_map(
-        self, counts: np.ndarray, mode: str, spin: str, flipper, exposure, monitor,
+        self, counts: np.ndarray, mode: str, spin: str, flipper, exposure, monitor, flipper2=None,
     ):
         kw = dict(
             exposure=exposure,
             monitor=None if monitor is None else np.asarray(monitor.data, dtype=float),
             monitor_variance=None if monitor is None else monitor.variance,
         )
-        if spin in ("asym", "sum"):
+        is_4ch = has_four_channel_flippers(flipper, flipper2)
+        f2_eff = flipper2 if is_4ch else None
+        if spin in ("asym", "asym_sf", "sum", "sum_sf"):
+            is_sf = spin in ("asym_sf", "sum_sf")
+            is_asym = spin in ("asym", "asym_sf")
+            lbl_a, lbl_b = self._pair_channel_labels(spin)
             th, tth = self._variable("th"), self._variable("tth")
-            label_name = "Spin asymmetry" if spin == "asym" else "Sum of channels"
+            if is_sf:
+                label_name = "SF spin asymmetry" if is_asym else "SF sum of channels"
+            else:
+                label_name = "Spin asymmetry" if is_asym else "Sum of channels"
+            if is_sf and not is_4ch:
+                return None, f"{label_name} needs 4-channel Flipper1 and Flipper2 channels."
             if flipper is None or th is None or tth is None:
                 return None, f"{label_name} needs Flipper1, θ and 2θ channels."
-            up, down = pair_spin_frames(th, tth, flipper, self._map.written)
+            up, down = pair_spin_frames(
+                th,
+                tth,
+                flipper,
+                self._map.written,
+                flipper2=f2_eff,
+                pair="sf" if is_sf else "nsf",
+            )
             if up.size == 0:
-                return None, f"{label_name}: no u/d frame pairs at matching θ and 2θ."
-            if spin == "asym":
+                return None, f"{label_name}: no {lbl_a}/{lbl_b} frame pairs at matching θ and 2θ."
+            if is_asym:
+                units = f"spin asymmetry ({lbl_a}−{lbl_b})/({lbl_a}+{lbl_b})"
                 return spin_asymmetry(counts, up, down, mode,
-                                      min_counts=self.spin_min_counts.value(), **kw), ""
+                                      min_counts=self.spin_min_counts.value(), units=units, **kw), ""
             return sum_spin_frames(counts, up, down, mode, **kw), ""
-        frames = select_frames(self._map.n_frames, flipper, spin)
+        frames = select_frames(self._map.n_frames, flipper, spin, flipper2=f2_eff)
         return normalize_map(counts, frames, mode, **kw), ""
 
     def _levels_from_norm(self, norm) -> tuple[float, float]:
@@ -1918,6 +2211,7 @@ class OffSpecularView(QWidget):
         mode = self.combo_norm.currentData()
         spin = self.combo_spin.currentData()
         flipper = self._variable("Flipper1")
+        flipper2 = self._variable("Flipper2") if self._is_four_channel() else None
         exposure = None
         count = self.scan_data.variables.get("Count")
         monitor = self.scan_data.variables.get("Monitor1")
@@ -1949,6 +2243,7 @@ class OffSpecularView(QWidget):
                         params.curvature_rad,
                         (sx0, sx1),
                         bkg_x_bounds=bkg_win,
+                        flipper2=flipper2,
                     )
                 except ValueError as err:
                     curv_warning = f"Sample curvature skipped: {err}"
@@ -1959,7 +2254,9 @@ class OffSpecularView(QWidget):
                 if count is None or count.unit != "s":
                     raise ValueError("Counts / s needs a Count exposure channel in seconds")
                 exposure = np.asarray(count.data, dtype=float)
-            norm, unavailable = self._compute_norm_map(effective_counts, mode, spin, flipper, exposure, monitor)
+            norm, unavailable = self._compute_norm_map(
+                effective_counts, mode, spin, flipper, exposure, monitor, flipper2=flipper2,
+            )
             if unavailable:
                 self._show_unavailable(unavailable)
                 return
@@ -1994,7 +2291,9 @@ class OffSpecularView(QWidget):
             base_lo, base_hi = self._baseline_levels[level_key]
         else:
             try:
-                base_norm, _ = self._compute_norm_map(self._map.counts, mode, spin, flipper, exposure, monitor)
+                base_norm, _ = self._compute_norm_map(
+                    self._map.counts, mode, spin, flipper, exposure, monitor, flipper2=flipper2,
+                )
                 base_lo, base_hi = self._levels_from_norm(base_norm) if base_norm is not None else self._levels_from_norm(norm)
             except ValueError:
                 base_lo, base_hi = self._levels_from_norm(norm)
@@ -2047,13 +2346,12 @@ class OffSpecularView(QWidget):
             self._applied_cmap_key = cmap_key
             self._colorbar_items_rebuilt = False
         label = f"log₁₀({norm.units})" if self._log_active() else norm.units
-        axis = getattr(self.colorbar, "axis", None)
-        if axis is not None:
-            axis.setLabel(label)
+        self._style_colorbar(label)
 
         notes = []
         if asym and mode == "raw":
-            notes.append("Raw-count asymmetry assumes equal u/d exposure; Counts / Monitor1 corrects for this.")
+            lbl_a, lbl_b = self._pair_channel_labels(spin)
+            notes.append(f"Raw-count asymmetry assumes equal {lbl_a}/{lbl_b} exposure; Counts / Monitor1 corrects for this.")
         if curv_warning:
             notes.append(curv_warning)
         notes.extend(norm.warnings)
@@ -2064,7 +2362,11 @@ class OffSpecularView(QWidget):
         self._update_y_ticks()
         self._draw_roi_overlay()
         self._fix_cut_ranges()
-        if self._crosshair_placed:
+        if self._pending_cut_restore is not None and self._map_ready():
+            pending = self._pending_cut_restore
+            self._pending_cut_restore = None
+            self._restore_cut_state(pending)
+        elif self._crosshair_placed:
             # Keep the crosshair on the same map cell (also across axis modes).
             self._place_crosshair(*self._cell_center(self._sel_row, self._sel_x))
         elif self.btn_cut_h.isChecked() or self.btn_cut_v.isChecked():
@@ -2089,7 +2391,7 @@ class OffSpecularView(QWidget):
         self._set_notice(message)
 
     def _asym_mode(self) -> bool:
-        return self.combo_spin.currentData() == "asym"
+        return self.combo_spin.currentData() in ("asym", "asym_sf")
 
     def _log_active(self) -> bool:
         """Log display applies to intensities, never to the signed spin asymmetry."""
@@ -2106,6 +2408,7 @@ class OffSpecularView(QWidget):
         return cmap
 
     def _on_spin_changed(self) -> None:
+        self._update_min_counts_prefix()
         asym = self._asym_mode()
         self.spin_min_counts.setVisible(asym)
         self.chk_log.setEnabled(not asym)
@@ -2135,9 +2438,9 @@ class OffSpecularView(QWidget):
         if mode == "point":
             step = max(1, int(np.ceil(frames.size / 12)))
             tick_sig = tuple(int(frames[r]) for r in range(0, frames.size, step))
-            tick_key = (mode, frames.size, tick_sig, self.is_dark_mode)
+            tick_key = (mode, frames.size, tick_sig, self.is_dark_mode, self._plot_font_size)
         else:
-            tick_key = (mode, self.is_dark_mode)
+            tick_key = (mode, self.is_dark_mode, self._plot_font_size)
         if tick_key == self._last_tick_key:
             return
         self._last_tick_key = tick_key
@@ -2145,42 +2448,50 @@ class OffSpecularView(QWidget):
             axis.setTicks(None)
             col_axis.setTicks(None)
             if self._q_mode():
-                self.plot.setLabel("bottom", "Qx (10⁻³ Å⁻¹)")
-                self.plot.setLabel("left", "Qz (Å⁻¹)")
-                self.plot_row.setLabel("bottom", "Qx (10⁻³ Å⁻¹)")
-                self.plot_col.setLabel("bottom", "Qz (Å⁻¹)")
+                self._set_plot_label(self.plot, "bottom", "Qx (10⁻³ Å⁻¹)")
+                self._set_plot_label(self.plot, "left", "Qz (Å⁻¹)")
+                self._set_plot_label(self.plot_row, "bottom", "Qx (10⁻³ Å⁻¹)")
+                self._set_plot_label(self.plot_col, "bottom", "Qz (Å⁻¹)")
             else:
-                self.plot.setLabel("bottom", "α_i (°)")
-                self.plot.setLabel("left", "α_f (°)")
-                self.plot_row.setLabel("bottom", "α_f (°)")
-                self.plot_col.setLabel("bottom", "α_i (°)")
+                self._set_plot_label(self.plot, "bottom", "α_i (°)")
+                self._set_plot_label(self.plot, "left", "α_f (°)")
+                self._set_plot_label(self.plot_row, "bottom", "α_f (°)")
+                self._set_plot_label(self.plot_col, "bottom", "α_i (°)")
             return
         if self._theta_mode():
             axis.setTicks(None)
             col_axis.setTicks(None)
-            self.plot.setLabel("bottom", "Detector X pixel")
-            self.plot.setLabel("left", "θ (°)")
-            self.plot_row.setLabel("bottom", "Detector X pixel")
-            self.plot_col.setLabel("bottom", "θ (°)")
+            self._set_plot_label(self.plot, "bottom", "Detector X pixel")
+            self._set_plot_label(self.plot, "left", "θ (°)")
+            self._set_plot_label(self.plot_row, "bottom", "Detector X pixel")
+            self._set_plot_label(self.plot_col, "bottom", "θ (°)")
             return
-        self.plot.setLabel("bottom", "Detector X pixel")
-        self.plot_row.setLabel("bottom", "Detector X pixel")
+        self._set_plot_label(self.plot, "bottom", "Detector X pixel")
+        self._set_plot_label(self.plot_row, "bottom", "Detector X pixel")
         n = frames.size
-        self.plot.setLabel("left", "Point (frame index)")
+        self._set_plot_label(self.plot, "left", "Point (frame index)")
         major = [(row + 0.5, self._row_label(row)) for row in range(0, n, step)]
         minor = [(row + 0.5, "") for row in range(n) if row % step]
         axis.setTicks([major, minor])
         col_axis.setTicks([major, minor])
-        self.plot_col.setLabel("bottom", "Point (frame index)")
+        self._set_plot_label(self.plot_col, "bottom", "Point (frame index)")
 
     def _clear_roi_overlay(self) -> None:
         for item in self._roi_items:
             self.plot.removeItem(item)
         self._roi_items = []
 
-    def _add_overlay(self, xs, ys, color: str, connect="all", width: int = 2) -> None:
+    def _add_overlay(
+        self,
+        xs,
+        ys,
+        color: str,
+        connect="all",
+        width: float = 2,
+        style: Qt.PenStyle = Qt.PenStyle.DashLine,
+    ) -> None:
         item = pg.PlotDataItem(np.asarray(xs, float), np.asarray(ys, float), connect=connect,
-                               pen=pg.mkPen(color, width=width, style=Qt.PenStyle.DashLine))
+                               pen=pg.mkPen(color, width=width, style=style))
         item.setZValue(10)
         self.plot.addItem(item)
         self._roi_items.append(item)
@@ -2203,7 +2514,7 @@ class OffSpecularView(QWidget):
             xs = cal.fit.position_at(tth[frames[ok]])
             ys = np.flatnonzero(ok) + 0.5
             inside = (xs >= 0) & (xs <= self._map.nx)
-            self._add_overlay(xs[inside], ys[inside], "#e879f9", connect="finite")
+            self._add_overlay(xs[inside], ys[inside], "#e879f9", connect="finite", width=2, style=Qt.PenStyle.DotLine)
         if not self.chk_show_roi.isChecked():
             return
         bounds = self._scan_roi_bounds()
@@ -2215,7 +2526,7 @@ class OffSpecularView(QWidget):
         rows = np.arange(frames.size, dtype=float)
         # Step outline: each row spans [row, row + 1).
         ys = np.repeat(rows, 2) + np.tile([0.0, 1.0], frames.size)
-        pen = pg.mkPen("#facc15", width=2, style=Qt.PenStyle.DashLine)
+        pen = pg.mkPen("#facc15", width=2, style=Qt.PenStyle.SolidLine)
         for col in (0, 1):
             xs = np.repeat(np.minimum(per_row[:, 0], per_row[:, 1]) if col == 0
                            else np.maximum(per_row[:, 0], per_row[:, 1]), 2)
@@ -2230,7 +2541,7 @@ class OffSpecularView(QWidget):
                 bounds[0], params.bkg_roi_bounds, params.bkg_x_bounds, self._map.nx, self._detector_ny_full()
             )
             for xb in (float(bx0), float(bx1)):
-                self._add_overlay([xb, xb], [0.0, float(frames.size)], "#06b6d4")
+                self._add_overlay([xb, xb], [0.0, float(frames.size)], "#06b6d4", width=2, style=Qt.PenStyle.DashLine)
 
     def _draw_theta_overlay(self) -> None:
         g = self._th_geom
@@ -2247,7 +2558,7 @@ class OffSpecularView(QWidget):
             order = np.argsort(ys, kind="stable")
             xs, ys = xs[order], ys[order]
             inside = (xs >= 0) & (xs <= self._map.nx)
-            self._add_overlay(xs[inside], ys[inside], "#e879f9", connect="finite")
+            self._add_overlay(xs[inside], ys[inside], "#e879f9", connect="finite", width=2, style=Qt.PenStyle.DotLine)
         if not self.chk_show_roi.isChecked():
             return
         bounds = self._scan_roi_bounds()
@@ -2255,20 +2566,20 @@ class OffSpecularView(QWidget):
         if len(bounds) == 1:
             x_lo, x_hi = min(bounds[0][0], bounds[0][1]), max(bounds[0][0], bounds[0][1])
             for xb in (x_lo, x_hi):
-                self._add_overlay([xb, xb], [y0, y1], "#facc15")
+                self._add_overlay([xb, xb], [y0, y1], "#facc15", width=2, style=Qt.PenStyle.SolidLine)
         else:
             per_row = np.array([bounds[min(int(f), len(bounds) - 1)] for f in sel_frames], dtype=float)
             ys = strips.reshape(-1)
             for col in (0, 1):
                 xb = np.minimum(per_row[:, 0], per_row[:, 1]) if col == 0 else np.maximum(per_row[:, 0], per_row[:, 1])
-                self._add_overlay(np.repeat(xb, 2), ys, "#facc15")
+                self._add_overlay(np.repeat(xb, 2), ys, "#facc15", width=2, style=Qt.PenStyle.SolidLine)
         params = self.scan_data.reduction_params
         if params.subtract_background:
             bx0, bx1, _, _ = resolve_bkg_roi(
                 bounds[0], params.bkg_roi_bounds, params.bkg_x_bounds, self._map.nx, self._detector_ny_full()
             )
             for xb in (float(bx0), float(bx1)):
-                self._add_overlay([xb, xb], [y0, y1], "#06b6d4")
+                self._add_overlay([xb, xb], [y0, y1], "#06b6d4", width=2, style=Qt.PenStyle.DashLine)
 
     # ------------------------------------------------------------- crosshair
     def _map_ready(self) -> bool:
@@ -2313,7 +2624,7 @@ class OffSpecularView(QWidget):
         self.crosshair.setVisible(placed and show_h and show_v)
 
     def _update_cut_line_styles(self) -> None:
-        """Colour-match each cut line on the map to the 1D cut plot it drives."""
+        """Colour-match each cut line to its 1D plot and keep horizontal/vertical dash styles distinct."""
         row_color = "#38bdf8"
         col_color = "#f43f5e"
         if self._alpha_mode() and not self._q_mode():
@@ -2321,7 +2632,7 @@ class OffSpecularView(QWidget):
         else:
             h_color, v_color = row_color, col_color
         self.line_row.setPen(pg.mkPen(h_color, width=1.5, style=Qt.PenStyle.DashLine))
-        self.line_x.setPen(pg.mkPen(v_color, width=1.5, style=Qt.PenStyle.DashLine))
+        self.line_x.setPen(pg.mkPen(v_color, width=1.5, style=Qt.PenStyle.DashDotLine))
 
     def _default_cut_pos(self) -> tuple[float, float]:
         """Useful default drop position: specular x0 (or ROI centre) at mid-scan row."""
@@ -2455,6 +2766,10 @@ class OffSpecularView(QWidget):
             self._update_cuts()
 
     def _clear_cuts(self) -> None:
+        self._last_row_cut = None
+        self._last_col_cut = None
+        if not self.chk_roi_sum_cut.isChecked():
+            self._last_roi_cut = None
         for curve in (self._row_curve, self._col_curve):
             curve.setData([], [])
             curve.setVisible(False)
@@ -2491,7 +2806,7 @@ class OffSpecularView(QWidget):
             spans = ((self.plot_row, 0, self._map.nx), (self.plot_col, 0, self._norm.frame_indices.size))
         for plot, start, stop in spans:
             plot.setLogMode(y=log)
-            plot.setLabel("left", self._norm.units)
+            self._set_plot_label(plot, "left", self._norm.units)
             plot.setXRange(start, stop, padding=0)
             plot.setYRange(lo - pad, hi + pad, padding=0)
             plot.getViewBox().disableAutoRange()
@@ -2500,18 +2815,21 @@ class OffSpecularView(QWidget):
         if checked:
             self._update_roi_sum_cut()
         else:
+            self._last_roi_cut = None
             self._fix_cut_ranges()
             self._update_cuts()
 
     def _update_roi_sum_cut(self) -> None:
         """Plot X-integrated intensity (or ROI-integrated spin asymmetry) across the Signal ROI in plot_col."""
         if not self._map_ready() or self._cut_values is None:
+            self._last_roi_cut = None
             self._col_curve.setData([], [])
             self._col_curve.setVisible(False)
             return
         bounds = self._scan_roi_bounds()
         sx0, sx1, _, _ = pixel_bounds(bounds[0], self._map.nx, max(1, self._map.y_bounds[1]))
         if sx1 <= sx0:
+            self._last_roi_cut = None
             self._col_curve.setData([], [])
             self._col_curve.setVisible(False)
             return
@@ -2520,37 +2838,75 @@ class OffSpecularView(QWidget):
             iu_sum = np.nansum(self._norm.up_values[:, sx0:sx1], axis=1)
             id_sum = np.nansum(self._norm.down_values[:, sx0:sx1], axis=1)
             denom = iu_sum + id_sum
-            roi_sum = np.where(np.isfinite(denom) & (denom > 0.0), (iu_sum - id_sum) / denom, np.nan)
+            valid_d = np.isfinite(denom) & (denom > 0.0)
+            safe_d = np.where(valid_d, denom, np.nan)
+            roi_sum = (iu_sum - id_sum) / safe_d
+            if self._norm.up_uncertainty is not None and self._norm.down_uncertainty is not None:
+                var_u = np.nansum(self._norm.up_uncertainty[:, sx0:sx1] ** 2, axis=1)
+                var_d = np.nansum(self._norm.down_uncertainty[:, sx0:sx1] ** 2, axis=1)
+                roi_err = np.sqrt(
+                    (2.0 * id_sum / safe_d**2) ** 2 * var_u + (2.0 * iu_sum / safe_d**2) ** 2 * var_d
+                )
+            else:
+                roi_err = np.full_like(roi_sum, np.nan)
         else:
-            roi_sum = np.nansum(self._cut_values[:, sx0:sx1], axis=1)
+            roi_sum = np.nansum(self._norm.values[:, sx0:sx1], axis=1)
+            roi_err = np.sqrt(np.nansum(self._norm.standard_uncertainty[:, sx0:sx1] ** 2, axis=1))
         log = self._log_active()
         vals = np.where(roi_sum > 0, roi_sum, np.nan) if log else roi_sum
         if self._theta_mode() and self._th_geom is not None:
             g = self._th_geom
             order = np.argsort(g["theta"], kind="stable")
             xs = g["theta"][order]
-            ys = vals[g["rows"][order]]
+            row_idx = g["rows"][order]
+            ys = vals[row_idx]
+            ys_num = roi_sum[row_idx]
+            err_num = roi_err[row_idx]
+            x_col = "Theta (deg)"
         elif self._q_mode() and self._alpha_geom is not None:
             g = self._alpha_geom
             order = np.argsort(g["alpha_i"], kind="stable")
             # Specular ridge Qz = (4π / λ) sin(α_i) matching plot_col's Qz (Å⁻¹) axis
             _, xs = q_from_angles(g["alpha_i"][order], g["alpha_i"][order], self.spin_wavelength.value())
-            ys = vals[g["rows"][order]]
+            row_idx = g["rows"][order]
+            ys = vals[row_idx]
+            ys_num = roi_sum[row_idx]
+            err_num = roi_err[row_idx]
+            x_col = "Qz (1/Angstrom)"
         elif self._alpha_mode() and self._alpha_geom is not None:
             g = self._alpha_geom
             order = np.argsort(g["alpha_i"], kind="stable")
             xs = g["alpha_i"][order]
-            ys = vals[g["rows"][order]]
+            row_idx = g["rows"][order]
+            ys = vals[row_idx]
+            ys_num = roi_sum[row_idx]
+            err_num = roi_err[row_idx]
+            x_col = "AlphaI (deg)"
         else:
             xs = np.arange(vals.size, dtype=float) + 0.5
             ys = vals
-        self._col_curve.setPen(pg.mkPen("#f59e0b", width=2))
+            ys_num = roi_sum
+            err_num = roi_err
+            x_col = "Frame"
+            xs_export = self._norm.frame_indices.astype(float)
+        if x_col != "Frame":
+            xs_export = np.asarray(xs, dtype=float)
+        curv = self.scan_data.reduction_params.curvature_rad if self.scan_data is not None else 0.0
+        kind_lbl = "ROI-integrated spin asymmetry" if is_asym else "ROI-summed profile"
+        self._last_roi_cut = {
+            "kind": "ROI-summed",
+            "description": f"{kind_lbl} across X=[{sx0}, {sx1}), gamma = {curv:+.4f} rad",
+            "x_col": x_col,
+            "x": np.asarray(xs_export, dtype=float).copy(),
+            "y": np.asarray(ys_num, dtype=float).copy(),
+            "y_err": np.asarray(err_num, dtype=float).copy(),
+        }
+        roi_color = "#f59e0b" if self.is_dark_mode else "#b45309"
+        self._col_curve.setPen(pg.mkPen(roi_color, width=2))
         self._col_curve.setData(xs, ys)
         self._col_curve.setVisible(True)
         self.plot_col.setLogMode(y=log)
         self.plot_col.getViewBox().enableAutoRange()
-        curv = self.scan_data.reduction_params.curvature_rad if self.scan_data is not None else 0.0
-        kind_lbl = "ROI-integrated spin asymmetry" if is_asym else "ROI-summed profile"
         self.lbl_col_cut.setText(f"{kind_lbl} (X [{sx0}..{sx1}], γ = {curv:+.4f} rad):")
 
     def _update_cuts(self) -> None:
@@ -2573,39 +2929,72 @@ class OffSpecularView(QWidget):
             # Log axes cannot show nonpositive values; omit them, never clip.
             return np.where(values > 0, values, np.nan) if log else values
 
-        self._row_curve.setPen(pg.mkPen("#38bdf8" if self.is_dark_mode else "#0284c7", width=2))
-        self._col_curve.setPen(pg.mkPen("#f43f5e" if self.is_dark_mode else "#e11d48", width=2))
+        self._row_curve.setPen(pg.mkPen("#38bdf8" if self.is_dark_mode else "#0369a1", width=2))
+        self._col_curve.setPen(pg.mkPen("#f43f5e" if self.is_dark_mode else "#be123c", width=2))
         if self._alpha_mode():
             self._update_alpha_cuts(positive)
             if self.chk_roi_sum_cut.isChecked():
                 self._update_roi_sum_cut()
             return
         frame = int(self._norm.frame_indices[row])
+        frame_desc = self._describe_frame(frame)
         if row_active:
-            self._row_curve.setData(np.arange(self._map.nx) + 0.5, positive(self._cut_values[row]))
+            xs_px = np.arange(self._map.nx, dtype=float)
+            self._row_curve.setData(xs_px + 0.5, positive(self._cut_values[row]))
             self._row_curve.setVisible(True)
-            self.lbl_row_cut.setText(f"Horizontal cut — point {frame} ({self._describe_frame(frame)}):")
+            self.lbl_row_cut.setText(f"Horizontal cut — point {frame} ({frame_desc}):")
+            self._last_row_cut = {
+                "kind": "Horizontal",
+                "description": f"point {frame} ({frame_desc})",
+                "x_col": "XPixel",
+                "x": xs_px.copy(),
+                "y": np.asarray(self._norm.values[row], dtype=float).copy(),
+                "y_err": np.asarray(self._norm.standard_uncertainty[row], dtype=float).copy(),
+            }
         else:
+            self._last_row_cut = None
             self._row_curve.setData([], [])
             self._row_curve.setVisible(False)
             self.lbl_row_cut.setText("Horizontal cut (toggle Horizontal above):")
         if self.chk_roi_sum_cut.isChecked():
+            self._last_col_cut = None
             self._update_roi_sum_cut()
         elif col_active:
             if self._theta_mode():
                 g = self._th_geom
                 order = np.argsort(g["theta"], kind="stable")
-                self._col_curve.setData(g["theta"][order], positive(self._cut_values[g["rows"][order], x]))
+                row_idx = g["rows"][order]
+                xs_th = g["theta"][order]
+                self._col_curve.setData(xs_th, positive(self._cut_values[row_idx, x]))
+                self._last_col_cut = {
+                    "kind": "Vertical",
+                    "description": f"X pixel {x}",
+                    "x_col": "Theta (deg)",
+                    "x": np.asarray(xs_th, dtype=float).copy(),
+                    "y": np.asarray(self._norm.values[row_idx, x], dtype=float).copy(),
+                    "y_err": np.asarray(self._norm.standard_uncertainty[row_idx, x], dtype=float).copy(),
+                }
             else:
                 col_vals = self._cut_values[:, x]
                 self._col_curve.setData(np.arange(col_vals.size) + 0.5, positive(col_vals))
+                self._last_col_cut = {
+                    "kind": "Vertical",
+                    "description": f"X pixel {x}",
+                    "x_col": "Frame",
+                    "x": np.asarray(self._norm.frame_indices, dtype=float).copy(),
+                    "y": np.asarray(self._norm.values[:, x], dtype=float).copy(),
+                    "y_err": np.asarray(self._norm.standard_uncertainty[:, x], dtype=float).copy(),
+                }
             self._col_curve.setVisible(True)
             self.lbl_col_cut.setText(f"Vertical cut — X pixel {x}:")
         else:
+            self._last_col_cut = None
             self._col_curve.setData([], [])
             self._col_curve.setVisible(False)
             self.lbl_col_cut.setText("Vertical cut (toggle Vertical above):")
-        self.lbl_cut_hint.setText("Drag the cut lines or crosshair on the map to move cuts; click to jump.")
+        self.lbl_cut_hint.setText(
+            "Drag the cut lines or crosshair on the map to move cuts, click to jump, or press Arrow keys (Shift = 10×) to nudge."
+        )
 
     def _angle_decimals(self, name: str) -> int:
         """Decimals matching the scan's resolution in an angle channel (its finest step)."""
@@ -2624,13 +3013,19 @@ class OffSpecularView(QWidget):
             values = self._variable(name)
             if values is not None and frame < len(values):
                 parts.append(f"{label} = {values[frame]:.{self._angle_decimals(name)}f}°")
+        lbl_a, lbl_b = self._pair_channel_labels()
         if isinstance(self._norm, SummedSpinMap):
-            parts.append("u+d")
+            parts.append(f"{lbl_a}+{lbl_b}")
         elif isinstance(self._norm, AsymmetryMap):
-            parts.append("u/d")
+            parts.append(f"{lbl_a}/{lbl_b}")
         else:
             flipper = self._variable("Flipper1")
-            if flipper is not None and frame < len(flipper):
+            if self._is_four_channel():
+                f2 = self._variable("Flipper2")
+                if flipper is not None and f2 is not None and frame < len(flipper) and frame < len(f2):
+                    key = (int(round(float(flipper[frame]))), int(round(float(f2[frame]))))
+                    parts.append({(1, 1): "uu", (1, 0): "ud", (0, 0): "dd", (0, 1): "du"}.get(key, "?"))
+            elif flipper is not None and frame < len(flipper):
                 parts.append({0.0: "d", 1.0: "u"}.get(float(flipper[frame]), "?"))
         return ", ".join(parts)
 
@@ -2643,7 +3038,8 @@ class OffSpecularView(QWidget):
             down = int(self._norm.partner_indices[row])
             raw = self._map.counts
             frame = int(self._norm.frame_indices[row])
-            return f"SA {value:+.2f} (u {raw[frame, x]:,.0f} / d {raw[down, x]:,.0f})"
+            lbl_a, lbl_b = self._pair_channel_labels()
+            return f"SA {value:+.2f} ({lbl_a} {raw[frame, x]:,.0f} / {lbl_b} {raw[down, x]:,.0f})"
         if self._norm.mode == "raw":
             return f"{value:,.0f} counts"
         return f"{value:.4g} {self._norm.units}"
@@ -2740,11 +3136,12 @@ class OffSpecularView(QWidget):
         columns, data = map_table(frames[rows], norm.values[rows], norm.standard_uncertainty[rows], coords,
                                   partner_indices=norm.partner_indices[rows] if paired else None)
         y0, y1 = omap.y_bounds
+        lbl_a, lbl_b = self._pair_channel_labels()
         spin_note = ""
         if asym:
-            spin_note = " (Frame = u frame, PartnerFrame = paired d frame)"
+            spin_note = f" (Frame = {lbl_a} frame, PartnerFrame = paired {lbl_b} frame)"
         elif summed:
-            spin_note = " (Frame = u frame, PartnerFrame = paired d frame; pooled u + d exposure)"
+            spin_note = f" (Frame = {lbl_a} frame, PartnerFrame = paired {lbl_b} frame; pooled {lbl_a} + {lbl_b} exposure)"
         header = [
             f"Off-specular map: {self.combo_y_axis.currentText()}; detector frames integrated along Y, "
             "displayed X pixel (90 deg CW + mirrored, as in the Detector Image tab).",
@@ -2779,7 +3176,7 @@ class OffSpecularView(QWidget):
                 header.append(f"Wavelength: {self.spin_wavelength.value()!r} Angstrom; "
                               "Qx = (2pi/lambda)(cos af - cos ai), Qz = (2pi/lambda)(sin af + sin ai)")
         if asym:
-            header.append(f"Display blanks pixels with u+d < {norm.min_counts:g} raw counts; "
+            header.append(f"Display blanks pixels with {lbl_a}+{lbl_b} < {norm.min_counts:g} raw counts; "
                           "exported values are not blanked.")
         curv = self.scan_data.reduction_params.curvature_rad
         if abs(curv) > 0.0:
@@ -2819,6 +3216,106 @@ class OffSpecularView(QWidget):
             return None
         QMessageBox.information(self, "Export Succeeded", f"Exported {count:,} map cells to {target.name}.")
         return target
+
+    def _active_cuts_for_export(self) -> list[dict[str, Any]]:
+        cuts: list[dict[str, Any]] = []
+        if self._last_row_cut is not None and len(self._last_row_cut["x"]) > 0:
+            cuts.append(self._last_row_cut)
+        if self.chk_roi_sum_cut.isChecked():
+            if self._last_roi_cut is not None and len(self._last_roi_cut["x"]) > 0:
+                cuts.append(self._last_roi_cut)
+        elif self._last_col_cut is not None and len(self._last_col_cut["x"]) > 0:
+            cuts.append(self._last_col_cut)
+        return cuts
+
+    def export_cuts_table(self) -> tuple[list[str], list[str], list[tuple[Any, ...]]]:
+        """Build (header, columns, rows) for all active 1D cuts (linear, unsmoothed, unblanked)."""
+        if not self.has_export_data():
+            raise ValueError("No off-specular map is loaded.")
+        cuts = self._active_cuts_for_export()
+        if not cuts:
+            raise ValueError("No active 1D cuts to export. Drop cut lines or enable ROI-summed profile first.")
+        norm, omap = self._norm, self._map
+        y0, y1 = omap.y_bounds
+        curv = float(self.scan_data.reduction_params.curvature_rad)
+        header = [
+            f"Off-specular 2D Map 1D cut export ({len(cuts)} cut{'s' if len(cuts) != 1 else ''}).",
+            f"Source: {self.scan_data.file_path}",
+            f"Axes: {self.combo_y_axis.currentText()}",
+            f"Spin: {self.combo_spin.currentText()}",
+            f"Integrated Y rows: {'per-frame tracked ROI within ' if omap.y_varies else ''}[{y0}, {y1})",
+            f"Normalization: {self.combo_norm.currentText()}; Value units: {norm.units}",
+            f"Sample curvature: gamma = {curv:+.6g} rad",
+        ]
+        if self._q_mode():
+            header.append(f"Wavelength: {self.spin_wavelength.value()!r} Angstrom")
+        for idx, cut in enumerate(cuts, 1):
+            header.append(f"Cut {idx} ({cut['kind']}): {cut['description']} [axis: {cut['x_col']}]")
+        header.append(
+            "Display log scale, smooth re-binning, and asymmetry low-count blanking are display-only; "
+            "exported values are linear and unsmoothed."
+        )
+        val_col = f"Value ({norm.units})"
+        rows: list[tuple[Any, ...]] = []
+        if len(cuts) == 1:
+            cut = cuts[0]
+            columns = [cut["x_col"], val_col, "StdUncertainty"]
+            for xv, yv, ev in zip(cut["x"], cut["y"], cut["y_err"]):
+                rows.append((float(xv), float(yv), float(ev)))
+        else:
+            columns = ["Cut", "CoordinateAxis", "Coordinate", val_col, "StdUncertainty"]
+            for cut in cuts:
+                for xv, yv, ev in zip(cut["x"], cut["y"], cut["y_err"]):
+                    rows.append((cut["kind"], cut["x_col"], float(xv), float(yv), float(ev)))
+        return header, columns, rows
+
+    def format_cuts_tsv(self) -> str:
+        """Format active 1D cuts as tab-delimited text with '#' metadata header."""
+        header, columns, rows = self.export_cuts_table()
+        lines = [_header_line(f"pySAview export, {datetime.now().isoformat(timespec='seconds')}")]
+        lines.extend(_header_line(h) for h in header)
+        lines.append("\t".join(_field(c) for c in columns))
+        for row in rows:
+            lines.append("\t".join(_field(v) for v in row))
+        return "\n".join(lines) + "\n"
+
+    def export_cuts_data(self) -> Path | None:
+        """Save active 2D Map 1D cut(s) as tab-delimited text via the source-file guard."""
+        try:
+            header, columns, rows = self.export_cuts_table()
+        except ValueError as error:
+            QMessageBox.information(self, "No Active Cut", str(error))
+            return None
+        try:
+            target = ask_output_path(
+                self,
+                "Export 2D Map 1D Cuts (TSV)",
+                self._default_export_name("cuts", ".tsv"),
+                TABLE_FILTERS,
+                self._source_paths(),
+            )
+            if target is None:
+                return None
+            count = write_table(target, header, columns, rows, self._source_paths())
+        except Exception as error:  # noqa: BLE001 - shown to the user
+            QMessageBox.critical(self, "Export Failed", f"Failed to save 1D cuts:\n{error}")
+            return None
+        QMessageBox.information(self, "Export Succeeded", f"Exported {count:,} cut points to {target.name}.")
+        return target
+
+    def copy_cuts_to_clipboard(self) -> bool:
+        """Copy active 2D Map 1D cut(s) as TSV text to the system clipboard."""
+        try:
+            text = self.format_cuts_tsv()
+        except ValueError as error:
+            QMessageBox.information(self, "No Active Cut", str(error))
+            return False
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+        self.btn_copy_cuts.setText("Copied!")
+        self._copy_cuts_reset_timer.start()
+        return True
 
     # ------------------------------------------------------------- α_i / α_f & θ
     def _theta_mode(self) -> bool:
@@ -2865,7 +3362,7 @@ class OffSpecularView(QWidget):
         side = 1.0 if af_cross >= 0 else -1.0
 
         def sample(af_deg):
-            xs_q, vals = [], []
+            xs_q, vals, num_vals, errs = [], [], [], []
             for j, af in enumerate(af_deg):
                 if not np.isfinite(af):
                     continue
@@ -2873,34 +3370,62 @@ class OffSpecularView(QWidget):
                 if px is None:
                     continue
                 af_c = g["base"][j] + alpha_f_offsets(self._map.nx, cal)[px]
+                row_j = g["rows"][j]
                 xs_q.append(q_from_angles(g["alpha_i"][j], af_c, lam))
-                vals.append(self._cut_values[g["rows"][j], px])
-            return np.array(xs_q, dtype=float).reshape(-1, 2), np.array(vals, dtype=float)
+                vals.append(self._cut_values[row_j, px])
+                num_vals.append(self._norm.values[row_j, px])
+                errs.append(self._norm.standard_uncertainty[row_j, px])
+            return (
+                np.array(xs_q, dtype=float).reshape(-1, 2),
+                np.array(vals, dtype=float),
+                np.array(num_vals, dtype=float),
+                np.array(errs, dtype=float),
+            )
 
         row_active, col_active = self._cut_curve_flags()
         if row_active:
             af_const_qz = constant_qz_alpha_f(g["alpha_i"], qz, lam)
-            q_rows, v_rows = sample(af_const_qz)
+            q_rows, v_rows, n_rows, e_rows = sample(af_const_qz)
             order = np.argsort(q_rows[:, 0])
             self._row_curve.setData(q_rows[order, 0] * QX_SCALE, positive(v_rows[order]))
             self._row_curve.setVisible(True)
             self.lbl_row_cut.setText(f"Cut at constant Qz = {qz:.4f} Å⁻¹ ({v_rows.size} points):")
+            self._last_row_cut = {
+                "kind": "Constant Qz",
+                "description": f"constant Qz = {qz:.6g} 1/Angstrom ({v_rows.size} points)",
+                "x_col": "Qx (1/Angstrom)",
+                "x": np.asarray(q_rows[order, 0], dtype=float).copy(),
+                "y": np.asarray(n_rows[order], dtype=float).copy(),
+                "y_err": np.asarray(e_rows[order], dtype=float).copy(),
+            }
         else:
+            self._last_row_cut = None
             self._row_curve.setData([], [])
             self._row_curve.setVisible(False)
             self.lbl_row_cut.setText("Horizontal cut at constant Qz (toggle Horizontal above):")
         if col_active:
             af_const_qx = constant_qx_alpha_f(g["alpha_i"], qx, lam, side=side)
-            q_cols, v_cols = sample(af_const_qx)
+            q_cols, v_cols, n_cols, e_cols = sample(af_const_qx)
             order = np.argsort(q_cols[:, 1])
             self._col_curve.setData(q_cols[order, 1], positive(v_cols[order]))
             self._col_curve.setVisible(True)
             self.lbl_col_cut.setText(f"Cut at constant Qx = {qx_view:.3g}×10⁻³ Å⁻¹ ({v_cols.size} points):")
+            self._last_col_cut = {
+                "kind": "Constant Qx",
+                "description": f"constant Qx = {qx:.6g} 1/Angstrom ({v_cols.size} points)",
+                "x_col": "Qz (1/Angstrom)",
+                "x": np.asarray(q_cols[order, 1], dtype=float).copy(),
+                "y": np.asarray(n_cols[order], dtype=float).copy(),
+                "y_err": np.asarray(e_cols[order], dtype=float).copy(),
+            }
         else:
+            self._last_col_cut = None
             self._col_curve.setData([], [])
             self._col_curve.setVisible(False)
             self.lbl_col_cut.setText("Vertical cut at constant Qx (toggle Vertical above):")
-        self.lbl_cut_hint.setText("Drag the cut lines or crosshair on the map to move cuts; click to jump.")
+        self.lbl_cut_hint.setText(
+            "Drag the cut lines or crosshair on the map to move cuts, click to jump, or press Arrow keys (Shift = 10×) to nudge."
+        )
 
     def _on_smooth_changed(self, *_args) -> None:
         self.spin_smooth_sigma.setEnabled(self.chk_smooth_map.isEnabled() and self.chk_smooth_map.isChecked())
@@ -3133,8 +3658,14 @@ class OffSpecularView(QWidget):
         flipper = self._variable("Flipper1")
         if (self.combo_spin.currentData() == "all" and flipper is not None
                 and np.any(flipper == 0) and np.any(flipper == 1)):
-            self._show_unavailable("X pixel vs θ: choose one spin state (u or d), their sum (u + d), "
-                                   "or the spin asymmetry; both states share the same angles and would overlap.")
+            if self._is_four_channel():
+                self._show_unavailable(
+                    "X pixel vs θ: choose one spin state (uu, ud, dd, du), a sum (uu + dd / ud + du), "
+                    "or spin asymmetry; multiple spin states share the same angles and would overlap."
+                )
+            else:
+                self._show_unavailable("X pixel vs θ: choose one spin state (u or d), their sum (u + d), "
+                                       "or the spin asymmetry; both states share the same angles and would overlap.")
             return None
         th = self._variable("th")
         if th is None:
@@ -3219,8 +3750,14 @@ class OffSpecularView(QWidget):
         flipper = self._variable("Flipper1")
         if (self.combo_spin.currentData() == "all" and flipper is not None
                 and np.any(flipper == 0) and np.any(flipper == 1)):
-            self._show_unavailable(f"{name}: choose one spin state (u or d), their sum (u + d), or the spin asymmetry; "
-                                   "both states share the same angles and would overlap.")
+            if self._is_four_channel():
+                self._show_unavailable(
+                    f"{name}: choose one spin state (uu, ud, dd, du), a sum (uu + dd / ud + du), "
+                    "or spin asymmetry; multiple spin states share the same angles and would overlap."
+                )
+            else:
+                self._show_unavailable(f"{name}: choose one spin state (u or d), their sum (u + d), or the spin asymmetry; "
+                                       "both states share the same angles and would overlap.")
             return None
         th, tth = self._variable("th"), self._variable("tth")
         if th is None or tth is None:
@@ -3510,30 +4047,56 @@ class OffSpecularView(QWidget):
         row = int(g["rows"][k])
         cal = g["cal"]
         if row_active:
-            self._row_curve.setData(g["base"][k] + alpha_f_offsets(self._map.nx, cal),
-                                    positive(self._cut_values[row]))
+            af_axis = g["base"][k] + alpha_f_offsets(self._map.nx, cal)
+            self._row_curve.setData(af_axis, positive(self._cut_values[row]))
             self._row_curve.setVisible(True)
             frame = int(self._norm.frame_indices[row])
-            self.lbl_row_cut.setText(f"Cut at α_i = {g['alpha_i'][k]:.4f}° — point {frame} ({self._describe_frame(frame)}):")
+            frame_desc = self._describe_frame(frame)
+            self.lbl_row_cut.setText(f"Cut at α_i = {g['alpha_i'][k]:.4f}° — point {frame} ({frame_desc}):")
+            self._last_row_cut = {
+                "kind": "Vertical (constant alpha_i)",
+                "description": f"alpha_i = {g['alpha_i'][k]:.4f} deg, point {frame} ({frame_desc})",
+                "x_col": "AlphaF (deg)",
+                "x": np.asarray(af_axis, dtype=float).copy(),
+                "y": np.asarray(self._norm.values[row], dtype=float).copy(),
+                "y_err": np.asarray(self._norm.standard_uncertainty[row], dtype=float).copy(),
+            }
         else:
+            self._last_row_cut = None
             self._row_curve.setData([], [])
             self._row_curve.setVisible(False)
             self.lbl_row_cut.setText("Vertical cut at α_i (toggle Vertical above):")
         if col_active:
             col = np.full(g["rows"].size, np.nan)
+            col_num = np.full(g["rows"].size, np.nan)
+            col_err = np.full(g["rows"].size, np.nan)
             for j in range(g["rows"].size):
                 px = self._pixel_for_alpha(j, yv)
                 if px is not None:
-                    col[j] = self._cut_values[g["rows"][j], px]
+                    rj = g["rows"][j]
+                    col[j] = self._cut_values[rj, px]
+                    col_num[j] = self._norm.values[rj, px]
+                    col_err[j] = self._norm.standard_uncertainty[rj, px]
             order = np.argsort(g["alpha_i"], kind="stable")
             self._col_curve.setData(g["alpha_i"][order], positive(col[order]))
             self._col_curve.setVisible(True)
             self.lbl_col_cut.setText(f"Cut at constant α_f = {yv:.4f}°:")
+            self._last_col_cut = {
+                "kind": "Horizontal (constant alpha_f)",
+                "description": f"constant alpha_f = {yv:.4f} deg",
+                "x_col": "AlphaI (deg)",
+                "x": np.asarray(g["alpha_i"][order], dtype=float).copy(),
+                "y": np.asarray(col_num[order], dtype=float).copy(),
+                "y_err": np.asarray(col_err[order], dtype=float).copy(),
+            }
         else:
+            self._last_col_cut = None
             self._col_curve.setData([], [])
             self._col_curve.setVisible(False)
             self.lbl_col_cut.setText("Horizontal cut at constant α_f (toggle Horizontal above):")
-        self.lbl_cut_hint.setText("Drag the cut lines or crosshair on the map to move cuts; click to jump.")
+        self.lbl_cut_hint.setText(
+            "Drag the cut lines or crosshair on the map to move cuts, click to jump, or press Arrow keys (Shift = 10×) to nudge."
+        )
 
     def _draw_alpha_overlay(self) -> None:
         g = self._alpha_geom
@@ -3544,9 +4107,10 @@ class OffSpecularView(QWidget):
         if not self.chk_show_db.isChecked():
             return  # unticked: the map is shown without any overlay, ROI included
         ai = np.linspace(a0, a1, 200)
-        self._add_overlay(*self._to_view(ai, ai), "#ffffff", width=1)  # specular: α_f = α_i (Qx = 0)
+        spec_color = "#0f172a" if self._asym_mode() else "#ffffff"
+        self._add_overlay(*self._to_view(ai, ai), spec_color, width=1.5, style=Qt.PenStyle.DashDotLine)  # specular: α_f = α_i (Qx = 0)
         if not self._q_mode():  # in Q space the direct beam (α_f = −α_i) collapses to the origin
-            self._add_overlay(*self._to_view(ai, -ai), "#e879f9", width=1)  # direct beam: α_f = −α_i
+            self._add_overlay(*self._to_view(ai, -ai), "#e879f9", width=1.5, style=Qt.PenStyle.DotLine)  # direct beam: α_f = −α_i
         if not self.chk_show_roi.isChecked():
             return
         bounds = self._scan_roi_bounds()
@@ -3562,7 +4126,7 @@ class OffSpecularView(QWidget):
         for xb in (x_lo, x_hi):
             af = g["base"] + alpha_f_offset_for_pixel(xb, self._map.nx, cal)
             vx, vy = self._to_view(ai_pairs, np.repeat(af, 2))
-            self._add_overlay(vx, vy, "#facc15", connect="pairs")
+            self._add_overlay(vx, vy, "#facc15", connect="pairs", width=2, style=Qt.PenStyle.SolidLine)
         params = self.scan_data.reduction_params
         if params.subtract_background:
             bx0, bx1, _, _ = resolve_bkg_roi(
@@ -3572,4 +4136,198 @@ class OffSpecularView(QWidget):
                 xb_arr = np.full(frames.size, xb_val, dtype=float)
                 af = g["base"] + alpha_f_offset_for_pixel(xb_arr, self._map.nx, cal)
                 vx, vy = self._to_view(ai_pairs, np.repeat(af, 2))
-                self._add_overlay(vx, vy, "#06b6d4", connect="pairs")
+                self._add_overlay(vx, vy, "#06b6d4", connect="pairs", width=2, style=Qt.PenStyle.DashLine)
+
+    # ------------------------------------------------------------- session state
+    def get_session_state(self) -> dict[str, Any]:
+        """Serialize OffSpecularView display & cuts settings to a JSON-safe dictionary."""
+        crosshair_pos: list[float] | None = None
+        if self._crosshair_placed:
+            pos = self.crosshair.pos()
+            if np.isfinite(pos.x()) and np.isfinite(pos.y()):
+                crosshair_pos = [float(pos.x()), float(pos.y())]
+        return {
+            "spin_mode": str(self.combo_spin.currentData() or "all"),
+            "min_counts": int(self.spin_min_counts.value()),
+            "y_source": str(self.combo_y_source.currentData() or "full"),
+            "custom_y_rows": [int(self.spin_y0.value()), int(self.spin_y1.value())],
+            "norm_mode": str(self.combo_norm.currentData() or "raw"),
+            "axes": str(self.combo_y_axis.currentData() or "th"),
+            "log_scale": bool(self.chk_log.isChecked()),
+            "show_roi": bool(self.chk_show_roi.isChecked()),
+            "show_ref_lines": bool(self.chk_show_db.isChecked()),
+            "colormap": str(self.combo_cmap.currentText()),
+            "smooth_enabled": bool(self.chk_smooth_map.isChecked()),
+            "smooth_sigma": float(self.spin_smooth_sigma.value()),
+            "wavelength": float(self.spin_wavelength.value()),
+            "cut_h": bool(self.btn_cut_h.isChecked()),
+            "cut_v": bool(self.btn_cut_v.isChecked()),
+            "crosshair_placed": bool(self._crosshair_placed),
+            "crosshair_pos": crosshair_pos,
+            "cut_cell": [int(self._sel_row), int(self._sel_x)],
+            "roi_sum_cut": bool(self.chk_roi_sum_cut.isChecked()),
+        }
+
+    def _restore_cut_state(self, state: Mapping[str, Any]) -> None:
+        h_on = bool(state.get("cut_h", False))
+        v_on = bool(state.get("cut_v", False))
+        roi_on = bool(state.get("roi_sum_cut", False))
+        self.chk_roi_sum_cut.blockSignals(True)
+        self.chk_roi_sum_cut.setChecked(roi_on)
+        self.chk_roi_sum_cut.blockSignals(False)
+        self._set_cut_buttons(h_on, v_on)
+        if h_on or v_on:
+            pos = state.get("crosshair_pos")
+            cell = state.get("cut_cell")
+            if (
+                isinstance(pos, (list, tuple))
+                and len(pos) == 2
+                and all(isinstance(v, (int, float)) and np.isfinite(v) for v in pos)
+            ):
+                self._place_crosshair(float(pos[0]), float(pos[1]))
+            elif (
+                isinstance(cell, (list, tuple))
+                and len(cell) == 2
+                and all(isinstance(v, (int, float)) for v in cell)
+            ):
+                self._place_crosshair(*self._cell_center(int(cell[0]), int(cell[1])))
+            else:
+                self._place_crosshair(*self._default_cut_pos())
+        else:
+            self._crosshair_placed = False
+            for item in (self.crosshair, self.line_row, self.line_x):
+                item.setVisible(False)
+            self._clear_cuts()
+            if roi_on and self._map_ready():
+                self._update_roi_sum_cut()
+
+    def apply_session_state(self, state: Mapping[str, Any] | None) -> None:
+        """Restore OffSpecularView settings from a saved session dictionary."""
+        if not isinstance(state, Mapping):
+            return
+        self._row_timer.stop()
+        prev_y_source = self.combo_y_source.currentData()
+        prev_rows = (self.spin_y0.value(), self.spin_y1.value())
+
+        block_widgets = (
+            self.combo_spin,
+            self.spin_min_counts,
+            self.combo_y_source,
+            self.spin_y0,
+            self.spin_y1,
+            self.combo_norm,
+            self.combo_y_axis,
+            self.chk_log,
+            self.chk_show_roi,
+            self.chk_show_db,
+            self.combo_cmap,
+            self.chk_smooth_map,
+            self.spin_smooth_sigma,
+            self.spin_wavelength,
+        )
+        for w in block_widgets:
+            w.blockSignals(True)
+        try:
+            spin_mode = state.get("spin_mode")
+            if isinstance(spin_mode, str):
+                idx = self.combo_spin.findData(spin_mode)
+                if idx < 0:
+                    alt = {"up": "uu", "uu": "up", "down": "dd", "dd": "down"}.get(spin_mode)
+                    if alt is not None:
+                        idx = self.combo_spin.findData(alt)
+                if idx >= 0:
+                    self.combo_spin.setCurrentIndex(idx)
+
+            min_cts = state.get("min_counts")
+            if isinstance(min_cts, (int, float)) and np.isfinite(min_cts):
+                self.spin_min_counts.setValue(int(max(0, min(1_000_000, round(min_cts)))))
+
+            y_src = state.get("y_source")
+            if isinstance(y_src, str):
+                idx = self.combo_y_source.findData(y_src)
+                if idx >= 0:
+                    self.combo_y_source.setCurrentIndex(idx)
+            custom_rows = state.get("custom_y_rows")
+            if (
+                self.combo_y_source.currentData() == "custom"
+                and isinstance(custom_rows, (list, tuple))
+                and len(custom_rows) == 2
+                and all(isinstance(v, (int, float)) and np.isfinite(v) for v in custom_rows)
+            ):
+                ny = self._detector_ny_full()
+                self.spin_y0.setValue(int(max(0, min(ny, round(custom_rows[0])))))
+                self.spin_y1.setValue(int(max(0, min(ny, round(custom_rows[1])))))
+            else:
+                self._sync_row_spins()
+
+            norm_mode = state.get("norm_mode")
+            if isinstance(norm_mode, str):
+                idx = self.combo_norm.findData(norm_mode)
+                if idx >= 0:
+                    self.combo_norm.setCurrentIndex(idx)
+
+            axes = state.get("axes")
+            if isinstance(axes, str):
+                idx = self.combo_y_axis.findData(axes)
+                if idx >= 0:
+                    self.combo_y_axis.setCurrentIndex(idx)
+
+            if "log_scale" in state:
+                self.chk_log.setChecked(bool(state["log_scale"]))
+            if "show_roi" in state:
+                self.chk_show_roi.setChecked(bool(state["show_roi"]))
+            if "show_ref_lines" in state:
+                self.chk_show_db.setChecked(bool(state["show_ref_lines"]))
+
+            cmap = state.get("colormap")
+            if isinstance(cmap, str):
+                idx = self.combo_cmap.findText(cmap)
+                if idx >= 0:
+                    self.combo_cmap.setCurrentIndex(idx)
+
+            if "smooth_enabled" in state:
+                self.chk_smooth_map.setChecked(bool(state["smooth_enabled"]))
+            sigma = state.get("smooth_sigma")
+            if isinstance(sigma, (int, float)) and np.isfinite(sigma):
+                self.spin_smooth_sigma.setValue(float(max(0.0, min(4.0, sigma))))
+
+            lam = state.get("wavelength")
+            if isinstance(lam, (int, float)) and np.isfinite(lam) and lam > 0:
+                self.spin_wavelength.setValue(float(max(0.1, min(50.0, lam))))
+        finally:
+            for w in block_widgets:
+                w.blockSignals(False)
+
+        self._update_min_counts_prefix()
+        asym = self._asym_mode()
+        self.spin_min_counts.setVisible(asym)
+        self.chk_log.setEnabled(not asym)
+        self.combo_cmap.setEnabled(not asym)
+        self.spin_smooth_sigma.setEnabled(self.chk_smooth_map.isEnabled() and self.chk_smooth_map.isChecked())
+        self._sync_axis_dependent_controls()
+
+        cut_state = {
+            "cut_h": bool(state.get("cut_h", False)),
+            "cut_v": bool(state.get("cut_v", False)),
+            "crosshair_placed": bool(state.get("crosshair_placed", False)),
+            "crosshair_pos": state.get("crosshair_pos"),
+            "cut_cell": state.get("cut_cell"),
+            "roi_sum_cut": bool(state.get("roi_sum_cut", False)),
+        }
+        needs_recompute = (
+            self.combo_y_source.currentData() != prev_y_source
+            or (self.spin_y0.value(), self.spin_y1.value()) != prev_rows
+        )
+        if self._map is not None:
+            if needs_recompute:
+                self._pending_cut_restore = cut_state
+                self._request_compute()
+            else:
+                self._pending_cut_restore = cut_state
+                self._redraw()
+        else:
+            self._pending_cut_restore = cut_state
+            self.chk_roi_sum_cut.blockSignals(True)
+            self.chk_roi_sum_cut.setChecked(cut_state["roi_sum_cut"])
+            self.chk_roi_sum_cut.blockSignals(False)
+            self._set_cut_buttons(cut_state["cut_h"], cut_state["cut_v"])

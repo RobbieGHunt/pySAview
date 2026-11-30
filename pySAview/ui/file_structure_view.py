@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont
+from PyQt6.QtGui import QFont, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -85,8 +85,9 @@ class FileStructureView(QWidget):
         search_box.setSpacing(6)
 
         self.search_input = QLineEdit()
+        self.search_input.setAccessibleName("Filter hierarchy by name or path")
         self.search_input.setMinimumWidth(0)
-        self.search_input.setPlaceholderText("Filter hierarchy by name or path...")
+        self.search_input.setPlaceholderText("Filter hierarchy by name or path… (Ctrl+F)")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._on_search_text_changed)
         search_box.addWidget(self.search_input, 1)
@@ -98,6 +99,7 @@ class FileStructureView(QWidget):
         search_box.addWidget(self.btn_collapse)
 
         self.btn_minimize_tree = QPushButton()
+        self.btn_minimize_tree.setAccessibleName("Minimize File Hierarchy Tree")
         self.btn_minimize_tree.setIcon(icons.get_icon("panel_left_close", is_dark=self.is_dark_mode))
         self.btn_minimize_tree.setToolTip("Minimize File Hierarchy Tree to left (free up horizontal space)")
         self.btn_minimize_tree.setFixedSize(28, 26)
@@ -108,6 +110,7 @@ class FileStructureView(QWidget):
 
         # Hierarchy Tree with modern styling
         self.tree = QTreeWidget()
+        self.tree.setAccessibleName("NeXus HDF5 file hierarchy")
         self.tree.setMinimumSize(0, 0)
         self.tree.setHeaderLabels(["Node", "Type & Shape", "NeXus Class"])
         self.tree.setIndentation(18)
@@ -134,6 +137,7 @@ class FileStructureView(QWidget):
         tree_mini_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
         self.btn_expand_tree = QPushButton()
+        self.btn_expand_tree.setAccessibleName("Expand File Hierarchy Tree")
         self.btn_expand_tree.setIcon(icons.get_icon("panel_left_open", is_dark=self.is_dark_mode))
         self.btn_expand_tree.setToolTip("Expand File Hierarchy Tree")
         self.btn_expand_tree.setFixedSize(28, 26)
@@ -151,7 +155,12 @@ class FileStructureView(QWidget):
         right_widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         right_layout = QVBoxLayout(right_widget)
         right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(10)
+        right_layout.setSpacing(0)
+
+        self.right_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.right_splitter.setChildrenCollapsible(True)
+        self.right_splitter.setMinimumSize(0, 0)
+        self.right_splitter.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
 
         # 1. Node metadata card
         meta_group = QGroupBox("Node Information & Attributes")
@@ -172,8 +181,8 @@ class FileStructureView(QWidget):
         path_row.addWidget(self.lbl_path, 1)
 
         self.btn_copy = QPushButton("Copy Path")
+        self.btn_copy.setAccessibleName("Copy selected HDF5 node path")
         self.btn_copy.setIcon(icons.get_icon("copy", is_dark=self.is_dark_mode))
-        self.btn_copy.setMaximumWidth(110)
         self.btn_copy.clicked.connect(self._copy_current_path)
         path_row.addWidget(self.btn_copy)
         meta_layout.addLayout(path_row)
@@ -187,18 +196,18 @@ class FileStructureView(QWidget):
         )
         meta_layout.addWidget(self.lbl_summary)
 
-        # Attributes table
+        # Attributes table (resizable via vertical splitter; no hard 135 px clip)
         self.attr_table = QTableWidget(0, 2)
+        self.attr_table.setAccessibleName("HDF5 node attributes")
         self.attr_table.setMinimumSize(0, 0)
         self.attr_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.attr_table.setAlternatingRowColors(True)
         self.attr_table.setHorizontalHeaderLabels(["Attribute Name", "Value"])
         self.attr_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.attr_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.attr_table.setMaximumHeight(135)
-        meta_layout.addWidget(self.attr_table)
+        meta_layout.addWidget(self.attr_table, 1)
 
-        right_layout.addWidget(meta_group)
+        self.right_splitter.addWidget(meta_group)
 
         # 2. Dataset Visual & Tabular Preview
         preview_group = QGroupBox("Data Preview & Inspection")
@@ -226,7 +235,7 @@ class FileStructureView(QWidget):
         self.lbl_stats.setMinimumWidth(0)
         self.lbl_stats.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_stats.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.lbl_stats.setStyleSheet("color: #0284c7; font-weight: 600;")
+        self._apply_stats_style()
         vis_controls.addWidget(self.lbl_stats, 1)
         vis_layout.addLayout(vis_controls)
 
@@ -262,12 +271,31 @@ class FileStructureView(QWidget):
         self.prev_tabs.addTab(tab_table, "Spreadsheet Table")
 
         prev_layout.addWidget(self.prev_tabs, 1)
-        right_layout.addWidget(preview_group, 1)
+        self.right_splitter.addWidget(preview_group)
+        self.right_splitter.setStretchFactor(0, 1)
+        self.right_splitter.setStretchFactor(1, 3)
+        self.right_splitter.setSizes([210, 480])
+        right_layout.addWidget(self.right_splitter, 1)
 
         self.splitter.addWidget(right_widget)
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 2)
         self.splitter.setSizes([390, 660])
+
+        self.shortcut_find = QShortcut(QKeySequence.StandardKey.Find, self)
+        self.shortcut_find.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.shortcut_find.activated.connect(self.focus_search)
+
+    def focus_search(self) -> None:
+        """Expand the hierarchy panel if minimized and focus the search filter (Ctrl+F)."""
+        if self.is_tree_minimized:
+            self.set_tree_minimized(False)
+        self.search_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.search_input.selectAll()
+
+    def _apply_stats_style(self) -> None:
+        accent = "#38bdf8" if self.is_dark_mode else "#0369a1"
+        self.lbl_stats.setStyleSheet(f"color: {accent}; font-weight: 600;")
 
     def mousePressEvent(self, event) -> None:
         if self.is_tree_minimized and event.button() == Qt.MouseButton.LeftButton:
@@ -441,6 +469,7 @@ class FileStructureView(QWidget):
         self.btn_copy.setIcon(icons.get_icon("copy", is_dark=is_dark))
         self.btn_minimize_tree.setIcon(icons.get_icon("panel_left_close", is_dark=is_dark))
         self.btn_expand_tree.setIcon(icons.get_icon("panel_left_open", is_dark=is_dark))
+        self._apply_stats_style()
         if is_dark:
             self.tree_minimized_container.setStyleSheet("background-color: #0f172a; border-right: 1px solid #334155;")
         else:
@@ -707,7 +736,7 @@ class FileStructureView(QWidget):
             self.plot_widget.setVisible(True)
 
             text_color = "#f1f5f9" if self.is_dark_mode else "#0f172a"
-            pen_color = "#38bdf8" if self.is_dark_mode else "#0284c7"
+            pen_color = "#38bdf8" if self.is_dark_mode else "#0369a1"
 
             if self.reader is None and prev.data.ndim == 2 and prev.data.shape[1] in (3, 4):
                 # 1D reduced reflectivity channel preview (angle vs intensity)
@@ -753,7 +782,7 @@ class FileStructureView(QWidget):
                 if self.chk_log_y.isChecked():
                     img_data = np.log10(np.maximum(img_data, 1.0))
                 img.setImage(img_data)
-                img.setColorMap(get_safe_colormap("turbo"))
+                img.setColorMap(get_safe_colormap("viridis"))
                 self.plot_widget.addItem(img)
                 self.plot_widget.setLabel("bottom", "X Pixel", color=text_color)
                 self.plot_widget.setLabel("left", "Y Pixel", color=text_color)

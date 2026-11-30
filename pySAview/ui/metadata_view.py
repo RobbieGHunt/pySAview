@@ -6,6 +6,7 @@ import html
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -106,14 +107,17 @@ class MetadataView(QWidget):
         header_row.addWidget(self.lbl_motors_header, 1)
 
         self.filter_motor = QLineEdit()
+        self.filter_motor.setAccessibleName("Filter motors or parameters by name")
         self.filter_motor.setMinimumWidth(0)
-        self.filter_motor.setPlaceholderText("Filter motors by name...")
+        self.filter_motor.setPlaceholderText("Filter motors by name… (Ctrl+F)")
         self.filter_motor.setClearButtonEnabled(True)
         self.filter_motor.textChanged.connect(self._filter_motors)
+        self.lbl_motors_header.setBuddy(self.filter_motor)
         header_row.addWidget(self.filter_motor, 1)
         bottom_layout.addLayout(header_row)
 
         self.table_motors = QTableWidget(0, 5)
+        self.table_motors.setAccessibleName("Instrument motors and scan parameters")
         self.table_motors.setMinimumSize(0, 0)
         self.table_motors.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table_motors.setAlternatingRowColors(True)
@@ -133,6 +137,15 @@ class MetadataView(QWidget):
         splitter.setSizes([220, 500])
 
         main_layout.addWidget(splitter, 1)
+
+        self.shortcut_find = QShortcut(QKeySequence.StandardKey.Find, self)
+        self.shortcut_find.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.shortcut_find.activated.connect(self.focus_search)
+
+    def focus_search(self) -> None:
+        """Focus and select the motor/parameter search box (Ctrl+F)."""
+        self.filter_motor.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.filter_motor.selectAll()
 
     def set_data(self, scan_data: ScanData | None) -> None:
         """Assign scan data and render metadata cards and motor / reduction parameter table."""

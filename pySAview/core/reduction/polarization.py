@@ -137,14 +137,69 @@ def select_reduced_channels(
     return [ch for ch in available if canonical_pol_tag(ch) in wanted]
 
 
-def select_frames(n_frames: int, flipper: np.ndarray | None, spin: str) -> np.ndarray:
-    """Frame indices for 'all', 'up' (Flipper1 == 1, OFF) or 'down' (Flipper1 == 0, ON)."""
-    every = np.arange(n_frames)
-    if spin == "all" or flipper is None:
-        return every
-    state = np.asarray(flipper, dtype=float)[:n_frames]
-    wanted = 1.0 if spin == "up" else 0.0
-    return np.flatnonzero(state == wanted)
+def select_frames(
+    n_frames: int,
+    flipper: np.ndarray | None,
+    mode: str,
+    written: np.ndarray | None = None,
+    *,
+    flipper2: np.ndarray | None = None,
+) -> np.ndarray:
+    """Select frame indices by spin state (2-channel or 4-channel) and optional written mask.
+
+    Supported ``mode`` values:
+    - ``'all'``: all usable frames
+    - 2-channel (``flipper2=None`` or inactive): ``'up'``/``'uu'`` (``Flipper1 == 1``),
+      ``'down'``/``'dd'`` (``Flipper1 == 0``); ``'ud'``/``'du'`` return empty
+    - 4-channel (``has_four_channel_flippers(flipper, flipper2)`` is True):
+      ``'uu'``/``'up'`` ``(1, 1)``, ``'ud'`` ``(1, 0)``, ``'dd'``/``'down'`` ``(0, 0)``,
+      ``'du'`` ``(0, 1)``
+    """
+    n_tot = max(0, int(n_frames))
+    if n_tot == 0:
+        return np.zeros(0, dtype=int)
+    if written is not None:
+        w = np.asarray(written, dtype=bool)
+        nw = min(n_tot, w.size)
+        usable = np.zeros(n_tot, dtype=bool)
+        usable[:nw] = w[:nw]
+    else:
+        usable = np.ones(n_tot, dtype=bool)
+
+    key = str(mode).strip().lower()
+    if key == "all" or flipper is None:
+        return np.flatnonzero(usable)
+
+    f1 = np.asarray(flipper, dtype=float)[:n_tot]
+    n = f1.size
+    u = usable[:n]
+
+    f2_slice: np.ndarray | None = None
+    if flipper2 is not None:
+        f2_arr = np.asarray(flipper2, dtype=float)[:n]
+        if f2_arr.size == n and has_four_channel_flippers(f1, f2_arr):
+            f2_slice = f2_arr
+
+    if f2_slice is not None:
+        if key in ("uu", "up"):
+            mask = u & (f1 == 1.0) & (f2_slice == 1.0)
+        elif key == "ud":
+            mask = u & (f1 == 1.0) & (f2_slice == 0.0)
+        elif key in ("dd", "down"):
+            mask = u & (f1 == 0.0) & (f2_slice == 0.0)
+        elif key == "du":
+            mask = u & (f1 == 0.0) & (f2_slice == 1.0)
+        else:
+            raise ValueError(f"Unknown spin selection mode: {mode!r}")
+        return np.flatnonzero(mask)
+
+    if key in ("ud", "du"):
+        return np.zeros(0, dtype=int)
+    if key in ("up", "uu"):
+        return np.flatnonzero(u & (f1 == 1.0))
+    if key in ("down", "dd"):
+        return np.flatnonzero(u & (f1 == 0.0))
+    raise ValueError(f"Unknown spin selection mode: {mode!r}")
 
 
 def split_indices_by_flipper(
@@ -235,21 +290,67 @@ def split_indices_by_flipper(
     return groups
 
 
-def pair_spin_frames(th, tth, flipper, written=None, tol_deg: float = 2e-3):
-    """Pair each spin-up frame (Flipper1 = 1, OFF) with an unused spin-down frame (0, ON) at the same θ and 2θ.
+def pair_spin_frames(
+    th,
+    tth,
+    flipper,
+    written=None,
+    tol_deg: float = 2e-3,
+    *,
+    flipper2=None,
+    pair: str = "nsf",
+):
+    """Pair opposing spin-channel frames at matching θ and 2θ within ``tol_deg``.
 
-    The nearest-in-sequence down frame within ``tol_deg`` in both angles is
-    used; unwritten frames are never paired. Returns (up, down) index arrays.
+    - On 2-channel scans (``flipper2=None`` or inactive):
+      - ``pair="nsf"`` (default): pairs spin-up (``Flipper1 == 1``) with spin-down (``Flipper1 == 0``).
+      - ``pair="sf"``: returns empty index arrays.
+    - On 4-channel scans (``has_four_channel_flippers(flipper, flipper2)`` is True):
+      - ``pair="nsf"``: pairs ``uu`` ``(1, 1)`` with ``dd`` ``(0, 0)`` ONLY (never mixes with ``ud``/``du``).
+      - ``pair="sf"``: pairs ``ud`` ``(1, 0)`` with ``du`` ``(0, 1)`` ONLY.
+
+    The nearest-in-sequence partner frame within ``tol_deg`` in both angles is
+    used; unwritten frames are never paired. Returns ``(first, second)`` index arrays.
     """
+    pair_key = str(pair).strip().lower()
+    if pair_key not in ("nsf", "sf"):
+        raise ValueError(f"Unknown spin pair mode: {pair!r}")
+
     th = np.asarray(th, dtype=float)
     tth = np.asarray(tth, dtype=float)
-    flipper = np.asarray(flipper, dtype=float)
-    n = min(th.size, tth.size, flipper.size)
+    f1 = np.asarray(flipper, dtype=float)
+    n = min(th.size, tth.size, f1.size)
+
+    f2_active: np.ndarray | None = None
+    if flipper2 is not None:
+        f2_arr = np.asarray(flipper2, dtype=float)
+        n_eff = min(n, f2_arr.size)
+        if n_eff > 0 and has_four_channel_flippers(f1[:n_eff], f2_arr[:n_eff]):
+            n = n_eff
+            f2_active = f2_arr[:n]
+
     usable = np.isfinite(th[:n]) & np.isfinite(tth[:n])
     if written is not None:
-        usable &= np.asarray(written, dtype=bool)[:n]
-    ups = np.flatnonzero(usable & (flipper[:n] == 1))
-    downs = np.flatnonzero(usable & (flipper[:n] == 0))
+        w = np.asarray(written, dtype=bool)
+        nw = min(n, w.size)
+        w_mask = np.zeros(n, dtype=bool)
+        w_mask[:nw] = w[:nw]
+        usable &= w_mask
+
+    if f2_active is not None:
+        if pair_key == "nsf":
+            ups = np.flatnonzero(usable & (f1[:n] == 1) & (f2_active == 1))
+            downs = np.flatnonzero(usable & (f1[:n] == 0) & (f2_active == 0))
+        else:
+            ups = np.flatnonzero(usable & (f1[:n] == 1) & (f2_active == 0))
+            downs = np.flatnonzero(usable & (f1[:n] == 0) & (f2_active == 1))
+    else:
+        if pair_key == "sf":
+            empty = np.zeros(0, dtype=int)
+            return empty, empty.copy()
+        ups = np.flatnonzero(usable & (f1[:n] == 1))
+        downs = np.flatnonzero(usable & (f1[:n] == 0))
+
     taken = np.zeros(downs.size, dtype=bool)
     pairs = []
     for u in ups:
@@ -349,10 +450,12 @@ class AsymmetryMap(NormalizedMap):
     min_counts: float = 0.0
     up_values: np.ndarray | None = None
     down_values: np.ndarray | None = None
+    up_uncertainty: np.ndarray | None = None
+    down_uncertainty: np.ndarray | None = None
 
 
 def spin_asymmetry(counts, up, down, mode: str = "raw", *, exposure=None, monitor=None,
-                   monitor_variance=None, min_counts: float = 0.0) -> AsymmetryMap:
+                   monitor_variance=None, min_counts: float = 0.0, units: str | None = None) -> AsymmetryMap:
     """Per-pixel spin asymmetry SA = (I_u − I_d) / (I_u + I_d) of paired frames.
 
     I_u and I_d are the selected normalization of each frame (raw, per second or
@@ -380,9 +483,10 @@ def spin_asymmetry(counts, up, down, mode: str = "raw", *, exposure=None, monito
     low = (raw[up] + raw[down]) < min_counts
     warnings = list(dict.fromkeys(iu.warnings + idn.warnings))
     return AsymmetryMap(frame_indices=up, values=sa, standard_uncertainty=np.sqrt(var), mode=mode,
-                        units="spin asymmetry (u−d)/(u+d)", warnings=warnings,
+                        units=units or "spin asymmetry (u−d)/(u+d)", warnings=warnings,
                         partner_indices=down, low_count_mask=low, min_counts=float(min_counts),
-                        up_values=iu.values, down_values=idn.values)
+                        up_values=iu.values, down_values=idn.values,
+                        up_uncertainty=iu.standard_uncertainty, down_uncertainty=idn.standard_uncertainty)
 
 
 __all__ = [

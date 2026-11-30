@@ -121,8 +121,9 @@ def test_detector_view(main_window: MainWindow):
     assert view.slider_step.maximum() == 301
     assert view.spin_step.maximum() == 301
 
-    # Check default colormap is turbo
-    assert view.combo_cmap.currentText() == "turbo"
+    # Check default colormap is viridis (with turbo still selectable)
+    assert view.combo_cmap.currentText() == "viridis"
+    assert view.combo_cmap.findText("turbo") >= 0
 
     # Test changing to gray colormap does NOT error
     idx_gray = view.combo_cmap.findText("gray")
@@ -336,9 +337,12 @@ def test_spin_filter_in_detector_view(main_window: MainWindow):
 
 
 def test_detector_view_coordinates_fixed_width_and_cross_cursor(main_window: MainWindow):
+    from PyQt6.QtWidgets import QSizePolicy
+
     det = main_window.view_detector
-    assert det.lbl_img_coords.maximumWidth() == 290
-    assert det.lbl_img_coords.minimumWidth() == 290
+    assert det.lbl_img_coords.minimumWidth() == 0
+    assert det.lbl_img_coords.maximumWidth() > 290
+    assert det.lbl_img_coords.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding
     assert "Pixel: (X: ----, Y: ----)" in det.lbl_img_coords.text()
     assert det.plot_2d.getViewBox().cursor().shape() == Qt.CursorShape.CrossCursor
 
@@ -599,9 +603,12 @@ def test_window_unrestricted_compression_empty_and_loaded(qtbot, qapp, example_n
         win.tabs.setCurrentIndex(2)
         qapp.processEvents()
         det = win.view_detector
+        from PyQt6.QtWidgets import QSizePolicy
+
         assert det.plot_2d.width() > 300 and det.plot_2d.height() > 200
         assert det.plot_x_cut.height() >= 100 and det.plot_y_cut.height() >= 100
-        assert det.lbl_img_coords.minimumWidth() == 290 and det.lbl_img_coords.maximumWidth() == 290
+        assert det.lbl_img_coords.minimumWidth() == 0
+        assert det.lbl_img_coords.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding
 
         win.tabs.setCurrentIndex(3)
         qapp.processEvents()

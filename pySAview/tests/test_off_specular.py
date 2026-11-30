@@ -191,6 +191,8 @@ def test_tab_computes_map_and_cuts(qtbot, window, tmp_path):
     _wait_for_map(qtbot, view)
     scan = window.loaded_scans[str(EXAMPLE.resolve())]
     # Full detector height is the default; the row spinboxes show it.
+    assert view.combo_cmap.currentText() == "viridis"
+    assert view.combo_cmap.findText("turbo") >= 0
     assert view.combo_y_source.currentData() == "full"
     assert view._map.y_bounds == (0, 1024)
     assert (view.spin_y0.value(), view.spin_y1.value()) == (0, 1024)
