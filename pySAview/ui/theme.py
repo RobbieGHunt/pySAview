@@ -461,7 +461,7 @@ QCheckBox::indicator:hover, QListWidget::indicator:hover, QTreeWidget::indicator
     background-color: #f0f9ff;
 }}
 
-QCheckBox:focus::indicator {{
+QCheckBox::indicator:focus {{
     border: 2px solid #0284c7;
 }}
 
@@ -1085,7 +1085,7 @@ QCheckBox::indicator:hover, QListWidget::indicator:hover, QTreeWidget::indicator
     background-color: #1e293b;
 }}
 
-QCheckBox:focus::indicator {{
+QCheckBox::indicator:focus {{
     border: 2px solid #38bdf8;
 }}
 

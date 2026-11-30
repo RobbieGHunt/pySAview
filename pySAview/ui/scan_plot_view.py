@@ -69,6 +69,7 @@ from pySAview.core.reduction.polarization import (
     has_four_channel_flippers,
     select_reduced_channels,
     spin_style_family,
+    split_indices_by_flipper,
 )
 from pySAview.core.reduction.pysared import ReductionParams, reduce_counts_pysared, trim_curve_mask
 from pySAview.core.reduction.roi_extraction import pixel_bounds
@@ -2117,6 +2118,7 @@ class ScanPlotView(QWidget):
         warnings = []
         methods = set()
         assumptions = set()
+        hidden_spin_channels: list[str] = []
         excluded = 0
         x_label = x_key
         x_units = ""
@@ -2149,6 +2151,11 @@ class ScanPlotView(QWidget):
                         palette_index=palette_order.index(scan.file_path),
                         warnings=warnings,
                     )
+                    if scan.reduced_info and spin_mode not in ("split", "all"):
+                        shown_tags = {c.spin for c in red_curves if c.spin is not None}
+                        for ch_key in scan.reduced_info.channels:
+                            if ch_key and ch_key not in shown_tags and ch_key not in hidden_spin_channels:
+                                hidden_spin_channels.append(ch_key)
                     if red_curves:
                         x_label, x_units = cur_x_lbl, cur_x_u
                         if not any_raw:
@@ -2304,6 +2311,17 @@ class ScanPlotView(QWidget):
                     symbol_mode=str(self.combo_symbol_mode.currentData() or "spin"),
                     spin_symbols=self._current_spin_symbols(),
                 )
+                if f_var is not None and effective_spin not in ("split", "all"):
+                    shown_spins = {c.spin for c in curves if c.spin is not None}
+                    all_avail = split_indices_by_flipper(
+                        x_data[valid],
+                        f_data[valid],
+                        spin_mode="split",
+                        flipper2_data=f2_data[valid] if f2_data is not None else None,
+                    )
+                    for spin_key, _lbl, _idx in all_avail:
+                        if spin_key and spin_key not in shown_spins and spin_key not in hidden_spin_channels:
+                            hidden_spin_channels.append(spin_key)
                 for curve in curves:
                     source_indices = original_indices[curve.indices]
                     # Apply per-curve left/right point trimming & remove-zeros filter (pySAred 1.5.3)
@@ -2376,6 +2394,11 @@ class ScanPlotView(QWidget):
                      + np.count_nonzero((c.y <= 0) if self.chk_log_y.isChecked() else np.zeros(len(c.y), dtype=bool)) for c in all_curves)
         if hidden:
             notes.append(f"Log axes hide nonpositive coordinates ({hidden} coordinate values); retained in table/export.")
+        if hidden_spin_channels:
+            notes.append(
+                f"Polarization filter active ({self.combo_spin.currentText()}): "
+                f"hiding {', '.join(hidden_spin_channels)}."
+            )
         if self.chk_log_y.isChecked() and any(c.y_lower is not None and np.any(c.y_lower <= 0) for c in all_curves):
             notes.append("Nonpositive lower bounds cannot be drawn on a log axis; use linear view/table.")
         self._processing_warnings = warnings

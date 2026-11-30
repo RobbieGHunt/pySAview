@@ -5,7 +5,7 @@ import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QComboBox, QHeaderView, QLabel, QPushButton, QSizePolicy, QWidget
 
-from pySAview.core.models import ScanVariable
+from pySAview.core.models import ScanData, ScanMetadata, ScanVariable
 from pySAview.ui.flow_layout import FlowContainer, configure_compact_combo, fit_combo_popup, refresh_combo_popups
 from pySAview.ui.scan_plot_view import ScanPlotView
 from pySAview.ui.theme import (
@@ -90,10 +90,12 @@ def test_theme_focus_disabled_contrast_and_spinbox_scaling():
     for name, qss in (("light", LIGHT_THEME), ("dark", DARK_THEME)):
         # No bare outline: none without replacement
         assert "outline: none" not in qss, f"Bare outline: none found in {name}"
-        # Visible focus rings on all required controls
+        # Visible focus rings on all required controls, with valid QSS subcontrol ordering
+        assert "QCheckBox:focus::indicator" not in qss, f"Invalid pseudo-state before subcontrol in {name}"
         for sel in (
             "QPushButton:focus",
             "QCheckBox:focus",
+            "QCheckBox::indicator:focus",
             "QSlider:focus",
             "QTabBar::tab:focus",
             "QTreeWidget:focus",
@@ -341,3 +343,89 @@ def test_scan_plot_view_session_state_roundtrip(qtbot):
     second.apply_session_state({"shade_range": [-1, 9], "wavelength": -5, "spin_styles": "bad"})
     assert second.shade_range == pytest.approx((0.25, 0.85))
     assert second.spin_wavelength.value() == pytest.approx(4.95)
+
+
+def test_unfocused_checkboxes_have_no_blue_box_in_both_themes(qtbot, qapp):
+    """Regression: unfocused QCheckBox widgets must never draw a blue focus border."""
+    from PyQt6.QtWidgets import QCheckBox, QPushButton, QVBoxLayout, QWidget
+
+    prev_qss = qapp.styleSheet()
+    try:
+        for dark in (False, True):
+            qapp.setStyleSheet(build_theme(dark, font_size_px=12))
+            host = QWidget()
+            qtbot.addWidget(host)
+            lay = QVBoxLayout(host)
+            btn = QPushButton("Other control")
+            cb_unchecked = QCheckBox("Log X")
+            cb_checked = QCheckBox("Log Y")
+            cb_checked.setChecked(True)
+            lay.addWidget(btn)
+            lay.addWidget(cb_unchecked)
+            lay.addWidget(cb_checked)
+            host.resize(260, 140)
+            host.show()
+            btn.setFocus()
+            qapp.processEvents()
+
+            def _outer_blue_pixels(cb: QCheckBox) -> int:
+                img = host.grab().toImage()
+                r = cb.geometry()
+                cnt = 0
+                for x in range(r.left() + 30, r.right() + 1):
+                    for y in (r.top(), r.top() + 1, r.bottom() - 1, r.bottom()):
+                        col = img.pixelColor(x, y)
+                        if col.blue() > 150 and col.red() < 80:
+                            cnt += 1
+                return cnt
+
+            # Neither unchecked nor checked unfocused checkbox may have a blue box border
+            assert _outer_blue_pixels(cb_unchecked) == 0
+            assert _outer_blue_pixels(cb_checked) == 0
+
+            # Focusing a checkbox shows the focus border only on the focused one
+            cb_unchecked.setFocus()
+            qapp.processEvents()
+            assert _outer_blue_pixels(cb_unchecked) > 0
+            assert _outer_blue_pixels(cb_checked) == 0
+            host.close()
+    finally:
+        qapp.setStyleSheet(prev_qss)
+
+
+def test_4channel_spin_filter_displays_all_channels_by_default_and_warns_when_hiding(qtbot):
+    """4-channel raw scans display uu/ud/dd/du automatically and show a clear notice if a spin filter hides channels."""
+    view = ScanPlotView()
+    qtbot.addWidget(view)
+    n = 12
+    th = np.repeat(np.array([0.2, 0.5, 0.8]), 4)
+    f1 = np.tile(np.array([1.0, 1.0, 0.0, 0.0]), 3)
+    f2 = np.tile(np.array([1.0, 0.0, 0.0, 1.0]), 3)
+    det = np.tile(np.array([400.0, 15.0, 380.0, 12.0]), 3)
+    mon = np.full(n, 5000.0)
+    data = ScanData(
+        file_path="full_4ch.nxs",
+        metadata=ScanMetadata(run_number="5790"),
+        variables={
+            "th": ScanVariable(0, "th", "th", "deg", "", 1, True, th),
+            "Detector1": ScanVariable(1, "Detector1", "Det", "counts", "", 0, False, det),
+            "Monitor1": ScanVariable(2, "Monitor1", "Mon", "counts", "", 0, False, mon),
+            "Flipper1": ScanVariable(3, "Flipper1", "State1", "", "", 0, False, f1),
+            "Flipper2": ScanVariable(4, "Flipper2", "State2", "", "", 0, False, f2),
+        },
+    )
+    view.add_scan(data)
+    assert view.combo_spin.currentData() == "split"
+    assert [c.spin for c in view._current_curves] == ["uu", "ud", "dd", "du"]
+    assert "Polarization filter active" not in view.lbl_processing.text()
+
+    # Filtering to NSF hides ud/du and clearly announces the hidden channels
+    view.combo_spin.setCurrentIndex(view.combo_spin.findData("nsf"))
+    assert [c.spin for c in view._current_curves] == ["uu", "dd"]
+    assert "Polarization filter active" in view.lbl_processing.text()
+    assert "ud" in view.lbl_processing.text() and "du" in view.lbl_processing.text()
+
+    # Switching back to Split restores all 4 channels and clears the filter notice
+    view.combo_spin.setCurrentIndex(view.combo_spin.findData("split"))
+    assert [c.spin for c in view._current_curves] == ["uu", "ud", "dd", "du"]
+    assert "Polarization filter active" not in view.lbl_processing.text()

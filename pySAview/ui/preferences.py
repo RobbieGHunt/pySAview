@@ -102,13 +102,16 @@ def apply_saved_scale_factor_env(settings: QSettings | None = None) -> str | Non
 
 def controls(window) -> dict[str, Any]:
     chart = window.view_charts
+    # Note: combo_spin is intentionally excluded from global QSettings (matching
+    # Detector Image and 2D Map) so a restrictive filter like "NSF only" never
+    # silently hides 4-channel ud/du curves on a later fresh launch. Per-session
+    # spin filtering is preserved in .pysaview.h5 sessions via get_session_state().
     result = {
         name: getattr(chart, name)
         for name in (
             "combo_norm",
             "combo_uncertainty",
             "combo_sigma",
-            "combo_spin",
             "combo_style",
             "combo_symbol_mode",
             "spin_wavelength",

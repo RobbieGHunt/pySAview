@@ -347,3 +347,39 @@ def test_legacy_preference_keys_values_and_unload_aliases(qtbot, tmp_path):
         assert len(fired) == 2 and set(fired) == {"unload", "close"}
     finally:
         window.close()
+
+
+def test_spin_filter_not_sticky_across_launches_in_global_preferences(qtbot, tmp_path):
+    """Global QSettings must never persist a restrictive spin filter (e.g. 'nsf') that hides 4-ch ud/du on fresh launch."""
+    settings = QSettings(str(tmp_path / "stale_spin_prefs.ini"), QSettings.Format.IniFormat)
+    settings.setValue(
+        "preferences",
+        json.dumps(
+            dict(
+                version=1,
+                controls={
+                    "combo_spin": "nsf",
+                    "combo_norm": "monitor",
+                },
+            )
+        ),
+    )
+    first = MainWindow(settings=settings)
+    qtbot.addWidget(first)
+    try:
+        # Stale combo_spin="nsf" in QSettings is ignored; Scan Charts starts on "split"
+        assert first.view_charts.combo_spin.currentData() == "split"
+        assert first.view_charts.combo_norm.currentData() == "monitor"
+
+        # Changing combo_spin to "nsf" and saving global preferences must not persist combo_spin
+        first.view_charts.combo_spin.setCurrentIndex(first.view_charts.combo_spin.findData("nsf"))
+        save_preferences(first)
+    finally:
+        first.close()
+
+    second = MainWindow(settings=settings)
+    qtbot.addWidget(second)
+    try:
+        assert second.view_charts.combo_spin.currentData() == "split"
+    finally:
+        second.close()
