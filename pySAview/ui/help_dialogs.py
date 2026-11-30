@@ -170,6 +170,7 @@ SHORTCUT_ENTRIES: tuple[tuple[str, str], ...] = (
     ("Ctrl+B", "Minimize or expand Loaded Scans sidebar"),
     ("Ctrl+D", "Toggle Dark Mode"),
     ("Ctrl+1 … Ctrl+5", "Switch tab (Hierarchy, Charts, Detector, 2D Map, Metadata)"),
+    ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous top-level tab"),
     ("F1", "Open Quick Guide"),
     # Per-tab shortcuts
     ("L / Shift+L", "Scan Charts: Toggle Log Y / Log X axis"),
@@ -241,9 +242,13 @@ class ShortcutsDialog(QDialog):
         layout.addLayout(btn_row)
 
 
-def build_about_html() -> str:
+def build_about_html(is_dark: bool = False) -> str:
     """Return the concise, dynamically versioned HTML for Help ▸ About pySAview."""
     ver = get_app_version()
+    # High-contrast accessible link color for both themes (WCAG AA >= 4.5:1):
+    # #7dd3fc on Dark (#0b1120 -> 11.9:1), #0369a1 on Light (#f1f5f9 -> 5.4:1).
+    link_color = "#7dd3fc" if is_dark else "#0369a1"
+    link_style = f'style="color: {link_color}; text-decoration: underline;"'
     return (
         f"<h3>pySAview {ver}</h3>"
         "<p>Desktop viewer, pySAred 1.5.3 data reduction suite, and 2D off-specular map explorer "
@@ -259,13 +264,14 @@ def build_about_html() -> str:
         "measurement files are strictly read-only and never overwritten</li>"
         "</ul>"
         f'<p><b>Documentation:</b> '
-        f'<a href="{REPO_URL}">GitHub Repository</a> &bull; '
-        f'<a href="{DOCS_BASE_URL}/user_guide.md">User Guide</a> &bull; '
-        f'<a href="{DOCS_BASE_URL}/reduction.md">Reduction</a> &bull; '
-        f'<a href="{DOCS_BASE_URL}/off_specular.md">Off-Specular Maps</a></p>'
+        f'<a href="{REPO_URL}" {link_style}>GitHub Repository</a> &bull; '
+        f'<a href="{DOCS_BASE_URL}/user_guide.md" {link_style}>User Guide</a> &bull; '
+        f'<a href="{DOCS_BASE_URL}/reduction.md" {link_style}>Reduction</a> &bull; '
+        f'<a href="{DOCS_BASE_URL}/off_specular.md" {link_style}>Off-Specular Maps</a></p>'
     )
 
 
 def show_about_dialog(parent: QWidget | None = None) -> None:
     """Display the About pySAview dialog."""
-    QMessageBox.about(parent, "About pySAview", build_about_html())
+    is_dark = bool(getattr(parent, "is_dark_mode", False))
+    QMessageBox.about(parent, "About pySAview", build_about_html(is_dark=is_dark))

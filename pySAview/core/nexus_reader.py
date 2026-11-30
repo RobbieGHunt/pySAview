@@ -651,6 +651,11 @@ class NexusReader:
         """Parse complete scan data: metadata, scanned variables, motors."""
         if self._cancelled():
             raise InterruptedError("File loading cancelled")
+        if self.root_group == "/" and "pysaview_session_version" in self.file.attrs:
+            raise ValueError(
+                f"'{self.path.name}' is a pySAview session file, not a raw NeXus scan. "
+                "Open it via File ▸ Open Session… (Ctrl+Shift+O)."
+            )
         root = self.root
         entry = root.get("entry0")
         if entry is None:

@@ -143,8 +143,13 @@ def _extract_run_number(text: str) -> int | None:
 
 
 def is_nexus_path(path: Path | str) -> bool:
-    """True when ``path`` has a NeXus / HDF5 extension."""
-    return Path(path).suffix.lower() in NEXUS_EXTENSIONS
+    """True when ``path`` has a NeXus / HDF5 extension (excluding ``.pysaview.h5`` sessions)."""
+    from pySAview.core.source_safety import is_session_extension
+
+    p = Path(path)
+    if is_session_extension(p):
+        return False
+    return p.suffix.lower() in NEXUS_EXTENSIONS
 
 
 def is_non_reflectivity_dat(path: Path | str) -> bool:

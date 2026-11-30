@@ -93,6 +93,8 @@ def discover_import_folder_files(folder: Path | str) -> list[Path]:
     if not root.is_dir():
         raise FileNotFoundError(f"Import directory does not exist: {root}")
 
+    from pySAview.core.session_file import is_session_path
+
     candidates: list[Path] = []
     for entry in root.iterdir():
         if entry.name.startswith("."):
@@ -102,7 +104,7 @@ def discover_import_folder_files(folder: Path | str) -> list[Path]:
                 continue
         except OSError:
             continue
-        if is_supported_scan_path(entry):
+        if is_supported_scan_path(entry) and not is_session_path(entry):
             candidates.append(entry.resolve())
 
     # Sort deterministically by filename before applying waterfall scan-number ordering.

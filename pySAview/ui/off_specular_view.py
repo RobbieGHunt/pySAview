@@ -1527,7 +1527,13 @@ class OffSpecularView(QWidget):
 
         checks_flow = FlowLayout(margin=0, h_spacing=8, v_spacing=4)
         self.chk_af_increases = QCheckBox("α_f increases with X")
-        self.chk_af_increases.setToolTip("Direction of the exit angle along displayed X")
+        self.chk_af_increases.setToolTip(
+            "Sign of the exit angle α_f along the displayed X axis (left → right). "
+            "Unchecked (SuperADAM default): higher X pixel = smaller α_f. "
+            "Checked: higher X pixel = larger α_f. "
+            "Set automatically by Transmitted-beam fit; only toggle manually in pySAred geometry "
+            "mode or if a different detector orientation mirrors α_f."
+        )
         self.chk_af_increases.toggled.connect(lambda on: self._on_calibration_edited(sign=1 if on else -1))
         self.chk_show_db = QCheckBox("Show fit / reference lines")
         self.chk_show_db.setToolTip(
@@ -1548,7 +1554,7 @@ class OffSpecularView(QWidget):
         )
         outer.addWidget(self.lbl_cal_summary)
 
-        self._set_cal_status("Calibrated automatically from the transmitted beam when the map is computed.")
+        self._set_cal_status("Auto-calibrated from transmitted beam when map loads.")
         return group
 
     def _build_curvature_panel(self) -> QGroupBox:
@@ -1689,14 +1695,33 @@ class OffSpecularView(QWidget):
         else:
             self.lbl_distance.setText(f"{cal.distance_mm(pitch):.0f} mm  (from {DETECTOR_WIDTH_MM:g} mm / {nx} px)")
             self.lbl_effective_scale.setText(f"{cal.deg_per_pixel:.5f} °/px")
-        self._set_cal_status(cal.describe(pitch))
+        self._set_cal_status(cal.describe(pitch), short=self._format_short_cal_summary(cal))
 
-    def _set_cal_status(self, text: str) -> None:
-        """Show a concise selectable calibration summary and keep full details on hover."""
+    @staticmethod
+    def _format_short_cal_summary(cal: AngleCalibration) -> str:
+        """Compact 1-line calibration readout; full fit details stay in the tooltip."""
+        if cal.mode == "pysared":
+            return f"pySAred atan geometry (x₀: {cal.x0_source}). Hover for details."
+        if cal.fit is not None:
+            parts = [f"Fit: {cal.fit.frames.size} frames, RMS {cal.fit.rms_px:.2f} px"]
+            if cal.deg_per_pixel_source == "manual" or cal.x0_source == "manual":
+                parts.append("manual override")
+            elif cal.fit_y_rows is not None:
+                parts.append(f"Y {cal.fit_y_rows[0]}–{cal.fit_y_rows[1]}")
+            return " · ".join(parts)
+        return f"Manual calibration (x₀: {cal.x0_source})."
+
+    def _set_cal_status(self, text: str, *, short: str | None = None) -> None:
+        """Show a concise 1-line calibration summary and keep full details on hover."""
         self.cal_status = text
         self.cal_group.setToolTip(text)
-        lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
-        summary = " | ".join(lines[:2]) if lines else ""
+        if short is not None:
+            summary = short
+        else:
+            lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+            summary = lines[0] if lines else ""
+            if len(summary) > 90:
+                summary = summary[:87].rstrip() + "…"
         self.lbl_cal_summary.setText(summary)
         self.lbl_cal_summary.setToolTip(text)
 
@@ -3539,8 +3564,9 @@ class OffSpecularView(QWidget):
                 except CalibrationError:
                     self.spin_x0.setValue(float(np.mean(self._roi_x_ranges()[0])))
             self.chk_af_increases.setChecked(False)
-            self._set_cal_status(self._cal_message or
-                                 "Calibrated automatically from the transmitted beam when the map is computed.")
+            self._set_cal_status(
+                self._cal_message or "Auto-calibrated from transmitted beam when map loads."
+            )
         for widget in widgets:
             widget.blockSignals(False)
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PyQt6.QtCore import QSize, Qt, QSettings, QTimer, pyqtSlot
+from PyQt6.QtCore import QEvent, QObject, QSize, Qt, QSettings, QTimer, pyqtSlot
 from PyQt6.QtGui import QAction, QDragEnterEvent, QDropEvent, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QAbstractButton,
@@ -79,6 +79,37 @@ from pySAview.ui.theme import (
     build_theme,
 )
 from pySAview.ui.wheel_guard import install_wheel_focus_guard
+
+
+class _TopLevelTabCycleFilter(QObject):
+    """Intercept Ctrl+Tab / Ctrl+Shift+Tab on nested QTabWidgets so only top-level tabs switch."""
+
+    def __init__(self, main_window: "MainWindow") -> None:
+        super().__init__(main_window)
+        self._window = main_window
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        etype = event.type()
+        if etype in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+            mods = event.modifiers()
+            if (mods & Qt.KeyboardModifier.ControlModifier) and not (
+                mods & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)
+            ):
+                key = event.key()
+                is_prev = key == Qt.Key.Key_Backtab or (
+                    key == Qt.Key.Key_Tab and bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                )
+                is_next = key == Qt.Key.Key_Tab and not bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                if is_prev or is_next:
+                    if etype == QEvent.Type.ShortcutOverride:
+                        # Let MainWindow's WindowShortcut handle Ctrl+Tab / Ctrl+Shift+Tab
+                        # rather than letting a nested QTabWidget claim it.
+                        event.ignore()
+                        return True
+                    event.accept()
+                    self._window._cycle_top_level_tab(-1 if is_prev else 1)
+                    return True
+        return False
 
 
 class MainWindow(QMainWindow):
@@ -178,6 +209,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.view_detector, "Detector Image")
         self.tabs.addTab(self.view_offspec, "2D Map")
         self.tabs.addTab(self.view_metadata, "Metadata & Motors")
+        self._install_top_level_tab_shortcuts()
 
         # Connect session files view signals
         self.session_files_view.active_file_changed.connect(lambda k: self.set_active_file(k))
@@ -380,6 +412,20 @@ class MainWindow(QMainWindow):
         act_tab4.triggered.connect(lambda: self.tabs.setCurrentIndex(4))
         menu_view.addAction(act_tab4)
 
+        menu_view.addSeparator()
+
+        self.act_next_tab = QAction("Next Top-Level Tab", self)
+        self.act_next_tab.setShortcut(QKeySequence("Ctrl+Tab"))
+        self.act_next_tab.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.act_next_tab.triggered.connect(lambda _checked=False: self._cycle_top_level_tab(1))
+        menu_view.addAction(self.act_next_tab)
+
+        self.act_prev_tab = QAction("Previous Top-Level Tab", self)
+        self.act_prev_tab.setShortcuts([QKeySequence("Ctrl+Shift+Tab"), QKeySequence("Ctrl+Backtab")])
+        self.act_prev_tab.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.act_prev_tab.triggered.connect(lambda _checked=False: self._cycle_top_level_tab(-1))
+        menu_view.addAction(self.act_prev_tab)
+
         # Help Menu
         menu_help = menubar.addMenu("&Help")
         menu_help.setToolTipsVisible(True)
@@ -413,6 +459,20 @@ class MainWindow(QMainWindow):
                 if p and p not in paths:
                     paths.append(p)
         return paths
+
+    def _install_top_level_tab_shortcuts(self) -> None:
+        """Ensure Ctrl+Tab / Ctrl+Shift+Tab always cycles the top-level tabs, never nested sub-tabs."""
+        self._tab_cycle_filter = _TopLevelTabCycleFilter(self)
+        for nested_tabs in self.tabs.findChildren(QTabWidget):
+            nested_tabs.installEventFilter(self._tab_cycle_filter)
+        self.tabs.installEventFilter(self._tab_cycle_filter)
+        self.installEventFilter(self._tab_cycle_filter)
+
+    def _cycle_top_level_tab(self, delta: int) -> None:
+        count = self.tabs.count()
+        if count <= 1:
+            return
+        self.tabs.setCurrentIndex((self.tabs.currentIndex() + delta) % count)
 
     def _loaded_source_paths(self) -> list[str]:
         paths: list[str] = []

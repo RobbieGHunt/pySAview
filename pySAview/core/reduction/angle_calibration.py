@@ -147,6 +147,25 @@ class DirectBeamFit:
     excluded_edge: int = 0
     detected_edge_px: float | None = None
 
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, DirectBeamFit):
+            return NotImplemented
+        return (
+            self.slope_px_per_deg == other.slope_px_per_deg
+            and self.intercept_px == other.intercept_px
+            and self.rms_px == other.rms_px
+            and np.array_equal(self.frames, other.frames)
+            and np.array_equal(self.positions_px, other.positions_px, equal_nan=True)
+            and np.array_equal(self.tth, other.tth, equal_nan=True)
+            and self.min_tth_used == other.min_tth_used
+            and self.max_tth_used == other.max_tth_used
+            and self.excluded_low_tth == other.excluded_low_tth
+            and self.excluded_edge == other.excluded_edge
+            and self.detected_edge_px == other.detected_edge_px
+        )
+
     @property
     def deg_per_pixel(self) -> float:
         return 1.0 / abs(self.slope_px_per_deg)

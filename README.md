@@ -91,12 +91,14 @@ All outputs live under **File ▸ Export** (or plot context menus / cut toolbars
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+O` | Open / Add File(s)… |
+| `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+Shift+O` | Save Session / Save Session As… / Open Session… |
 | `Ctrl+E` | Open Example Scans (`5572` & `5594`) |
 | `Ctrl+Shift+I` / `Shift+F5` | Set Import Folder… / Refresh Import Folder |
 | `F5` / `Ctrl+W` | Reload Active File / Unload Active File |
 | `Ctrl+Shift+E` | Export Reflectivity Data (TSV) |
-| `Ctrl+,` / `Ctrl+B` / `Ctrl+D` | Preferences / Toggle Sidebar / Dark Mode |
+| `Ctrl+,` / `Ctrl+B` / `Ctrl+D` / `F1` | Preferences / Toggle Sidebar / Dark Mode / Quick Guide |
 | `Ctrl+1` – `Ctrl+5` | Switch tabs (Hierarchy, Charts, Detector, 2D Map, Metadata) |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous top-level tab |
 | `L` / `Shift+L` / `Q` / `F` | **Scan Charts:** Log Y / Log X / toggle `θ`↔`Q` / Fit view |
 | `Left` / `Right` | **Detector Image:** Step previous / next frame |
 | `Ctrl+F` | **File Hierarchy & Metadata:** Focus search box |

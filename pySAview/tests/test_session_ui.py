@@ -641,3 +641,82 @@ def test_help_dialogs_about_a11y_and_live_font_combo_refresh(qtbot, tmp_path, mo
 
     assert win in called_roots
     assert large_popup_w > small_popup_w
+
+    # About dialog adapts link colors to Dark Mode with high contrast
+    win.act_dark_mode.setChecked(True)
+    about_calls.clear()
+    win.act_about.trigger()
+    assert len(about_calls) == 1
+    assert about_calls[0][2] == build_about_html(is_dark=True)
+    assert "#7dd3fc" in about_calls[0][2]
+    assert "#0369a1" in build_about_html(is_dark=False)
+
+
+def test_ctrl_tab_switches_only_top_level_tabs_and_import_folder_skips_sessions(qtbot, tmp_path):
+    """Ctrl+Tab / Ctrl+Shift+Tab always cycle MainWindow.tabs (never nested sub-tabs),
+    and Import Folder + NexusReader distinguish .pysaview.h5 sessions from raw .h5 data."""
+    from PyQt6.QtTest import QTest
+
+    from pySAview.core.import_folder import discover_import_folder_files
+    from pySAview.core.nexus_reader import NexusReader
+    from pySAview.core.pysared_reader import is_nexus_path, is_supported_scan_path
+    from pySAview.ui.help_dialogs import SHORTCUT_ENTRIES
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.show()
+    qtbot.waitExposed(win)
+
+    try:
+        # 1. Ctrl+Tab & Ctrl+Shift+Tab from nested Scan Charts & File Hierarchy widgets
+        assert any("Ctrl+Tab" in k for k, _ in SHORTCUT_ENTRIES)
+        for focus_widget in (
+            win.view_charts.combo_norm,
+            win.view_charts.control_tabs,
+            win.view_charts.control_tabs.tabBar(),
+            win.view_charts.curve_data_table,
+            win.session_files_view.list_files,
+        ):
+            win.tabs.setCurrentWidget(win.view_charts)
+            win.view_charts.control_tabs.setCurrentIndex(0)
+            focus_widget.setFocus()
+            QTest.keyClick(focus_widget, Qt.Key.Key_Tab, Qt.KeyboardModifier.ControlModifier)
+            assert win.tabs.currentWidget() is win.view_detector
+            assert win.view_charts.control_tabs.currentIndex() == 0
+
+        win.tabs.setCurrentWidget(win.view_charts)
+        win.view_charts.control_tabs.setCurrentIndex(1)
+        win.view_charts.combo_norm.setFocus()
+        QTest.keyClick(
+            win.view_charts.combo_norm,
+            Qt.Key.Key_Backtab,
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+        )
+        assert win.tabs.currentWidget() is win.view_hierarchy
+        assert win.view_charts.control_tabs.currentIndex() == 1
+
+        # 2. Session vs raw .h5 safety checks in path classifiers, Import Folder, and NexusReader
+        assert is_nexus_path("005572.h5") is True
+        assert is_nexus_path("work.pysaview.h5") is False
+        assert is_supported_scan_path("work.pysaview.h5") is False
+
+        folder = tmp_path / "beamtime"
+        folder.mkdir()
+        raw_copy = folder / "005572.nxs"
+        shutil.copy2(EXAMPLE_5572, raw_copy)
+        assert win.load_file(raw_copy)
+        sess_path = folder / "saved.pysaview.h5"
+        assert win._save_session_to_path(sess_path)
+        renamed_sess = folder / "renamed_session.h5"
+        shutil.copy2(sess_path, renamed_sess)
+
+        discovered = discover_import_folder_files(folder)
+        assert [p.name for p in discovered] == ["005572.nxs"]
+
+        with NexusReader(sess_path) as reader:
+            with pytest.raises(ValueError, match="pySAview session file"):
+                reader.parse_scan()
+    finally:
+        win._session_dirty = False
+        win.view_offspec.shutdown()
+

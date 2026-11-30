@@ -874,4 +874,61 @@ def test_pysared_validation_errors():
         cal_db.distance_mm()
 
 
+def test_direct_beam_fit_equality_and_ui_refit_in_alpha_and_q_modes(qtbot):
+    """Regression: refitting transmitted beam in α_i–α_f or Qx–Qz must not crash on numpy array equality,
+    and the visible calibration summary stays concise while full details remain in the tooltip."""
+    from pySAview.core.angle_calibration import DirectBeamFit
+    from pySAview.ui.main_window import MainWindow
+
+    fit_a = DirectBeamFit(
+        slope_px_per_deg=-122.0,
+        intercept_px=370.0,
+        rms_px=0.35,
+        frames=np.array([10, 11, 12]),
+        positions_px=np.array([400.0, 410.0, 420.0]),
+        tth=np.array([0.5, 0.6, 0.7]),
+    )
+    fit_b = DirectBeamFit(
+        slope_px_per_deg=-122.0,
+        intercept_px=370.0,
+        rms_px=0.35,
+        frames=np.array([10, 11, 12]),
+        positions_px=np.array([400.0, 410.0, 420.0]),
+        tth=np.array([0.5, 0.6, 0.7]),
+    )
+    fit_c = DirectBeamFit(
+        slope_px_per_deg=-122.0,
+        intercept_px=370.0,
+        rms_px=0.35,
+        frames=np.array([10, 11, 99]),
+        positions_px=np.array([400.0, 410.0, 420.0]),
+        tth=np.array([0.5, 0.6, 0.7]),
+    )
+    assert fit_a == fit_b
+    assert fit_a != fit_c
+    cal_a = AngleCalibration(1.0 / 122.0, 370.0, 1, fit=fit_a)
+    cal_b = AngleCalibration(1.0 / 122.0, 370.0, 1, fit=fit_b)
+    assert cal_a == cal_b
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    try:
+        win.load_file(DATA / "005572.nxs")
+        view = win.view_offspec
+        win.tabs.setCurrentWidget(view)
+        view._request_compute()
+        qtbot.waitUntil(lambda: view._norm is not None and not view._jobs, timeout=60000)
+
+        for mode in ("alpha", "q"):
+            view.combo_y_axis.setCurrentIndex(view.combo_y_axis.findData(mode))
+            view.btn_fit_db.click()
+            assert view.scan_data.angle_calibration is not None
+            summary = view.lbl_cal_summary.text()
+            assert 10 < len(summary) <= 75
+            assert len(view.lbl_cal_summary.toolTip()) > len(summary)
+    finally:
+        win.view_offspec.shutdown()
+
+
+
 
