@@ -11,6 +11,7 @@ from pySAview.core.colormaps import colormaps
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -494,6 +495,8 @@ class ScanPlotView(QWidget):
         data_tbl_layout.setContentsMargins(4, 4, 4, 4)
         self.curve_data_table = QTableWidget()
         self.curve_data_table.setMinimumSize(0, 0)
+        self.curve_data_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.curve_data_table.setAlternatingRowColors(True)
         data_tbl_layout.addWidget(self.curve_data_table)
         bottom_tabs.addTab(tab_data, "Plotted Data Points")
 
@@ -1567,6 +1570,10 @@ class ScanPlotView(QWidget):
             fallback = self.combo_x.findData("th" if target == "Q" else "Q")
             if fallback >= 0:
                 self.combo_x.setCurrentIndex(fallback)
+            else:
+                self.btn_toggle_q.blockSignals(True)
+                self.btn_toggle_q.setChecked(False)
+                self.btn_toggle_q.blockSignals(False)
 
     def _set_mouse_mode_pan(self) -> None:
         self.btn_pan.setChecked(True)
@@ -1860,6 +1867,13 @@ class ScanPlotView(QWidget):
                     warnings.append(f"{name}: {rw}")
 
                 valid = result.valid & np.isfinite(x_data)
+                unwritten_excluded = False
+                wf = getattr(scan, "written_frames", None)
+                if wf is not None and len(wf) == len(raw_y) and np.any(wf):
+                    wf_bool = np.asarray(wf, dtype=bool)
+                    if not np.all(wf_bool):
+                        unwritten_excluded = bool(np.any(valid & ~wf_bool))
+                        valid &= wf_bool
                 f_var = scan.variables.get("Flipper1")
                 f2_var = scan.variables.get("Flipper2")
                 effective_spin = spin_mode
@@ -1885,10 +1899,14 @@ class ScanPlotView(QWidget):
                 excluded += dropped
                 if dropped:
                     why = sorted(set(result.reasons[~result.valid]))
+                    if unwritten_excluded:
+                        why.append("unwritten detector frame")
                     if np.any(~np.isfinite(x_data)):
                         why.append("nonfinite X")
                     if effective_spin != "all" and np.any(~np.isin(f_data, [0, 1])):
                         why.append("invalid Flipper1 state")
+                    if effective_spin != "all" and f2_data is not None and np.any(~np.isin(f2_data, [0, 1])):
+                        why.append("invalid Flipper2 state")
                     warnings.append(f"{name}: {dropped} excluded ({', '.join(why)})")
                 if not np.any(valid):
                     continue

@@ -50,7 +50,11 @@ class ColormapRange(QWidget):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             position = self._position(event)
-            self._drag = "low" if abs(position-self.low) <= abs(position-self.high) else "high"
+            if self.low == self.high:
+                # Avoid locking both handles together when they meet (e.g. at 0.0).
+                self._drag = "high" if position >= self.high else "low"
+            else:
+                self._drag = "low" if abs(position - self.low) <= abs(position - self.high) else "high"
             self._move(event)
 
     def _position(self, event):

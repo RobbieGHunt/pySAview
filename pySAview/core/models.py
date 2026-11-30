@@ -183,6 +183,8 @@ class ScanData:
     roi_y_map_bounds: tuple[int, int] | None = None
     # In-memory integrated counts for this scan's background ROI (same Y as signal ROI).
     working_bkg_counts: np.ndarray | None = None
+    # Boolean mask (length n_frames) marking detector chunks written to disk (None if unknown/all written).
+    written_frames: np.ndarray | None = None
     # Pre-reduced pySAred data support (read-only; never double-reduced).
     is_reduced: bool = False
     reduced_info: ReducedScanInfo | None = None

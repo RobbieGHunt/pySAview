@@ -347,6 +347,8 @@ class AsymmetryMap(NormalizedMap):
     partner_indices: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=int))
     low_count_mask: np.ndarray | None = None  # True where raw N_u + N_d is below the display threshold
     min_counts: float = 0.0
+    up_values: np.ndarray | None = None
+    down_values: np.ndarray | None = None
 
 
 def spin_asymmetry(counts, up, down, mode: str = "raw", *, exposure=None, monitor=None,
@@ -379,7 +381,8 @@ def spin_asymmetry(counts, up, down, mode: str = "raw", *, exposure=None, monito
     warnings = list(dict.fromkeys(iu.warnings + idn.warnings))
     return AsymmetryMap(frame_indices=up, values=sa, standard_uncertainty=np.sqrt(var), mode=mode,
                         units="spin asymmetry (u−d)/(u+d)", warnings=warnings,
-                        partner_indices=down, low_count_mask=low, min_counts=float(min_counts))
+                        partner_indices=down, low_count_mask=low, min_counts=float(min_counts),
+                        up_values=iu.values, down_values=idn.values)
 
 
 __all__ = [

@@ -1093,8 +1093,7 @@ class MainWindow(QMainWindow):
                 self.set_active_file(Path(next_key))
             else:
                 self.active_file_path = None
-                self.view_hierarchy.close()
-                self.view_hierarchy.tree.clear()
+                self.view_hierarchy.clear_view()
                 self.view_detector.set_data(None, ScanData("", ScanMetadata(), {}))
                 self.view_detector._current_frame_data = None
                 self.view_detector.img_item.clear()
@@ -1268,7 +1267,7 @@ class MainWindow(QMainWindow):
         self.view_detector._current_frame_data = None
         self.view_detector.img_item.clear()
         self.view_offspec.set_data(None)
-        self.view_hierarchy.tree.clear()
+        self.view_hierarchy.clear_view()
         self.view_metadata.set_data(ScanData("", ScanMetadata(), {}))
 
     @pyqtSlot(int, object)
@@ -1579,9 +1578,12 @@ class MainWindow(QMainWindow):
             self.set_active_file(Path(next_key))
         else:
             self.active_file_path = None
-            self.view_hierarchy.close()
-            self.view_hierarchy.tree.clear()
+            self.view_hierarchy.clear_view()
+            self.view_detector.set_data(None, ScanData("", ScanMetadata(), {}))
+            self.view_detector._current_frame_data = None
+            self.view_detector.img_item.clear()
             self.view_offspec.set_data(None)
+            self.view_metadata.set_data(ScanData("", ScanMetadata(), {}))
             self.view_charts.set_active_scan(None)
             self.setWindowTitle("pySAview")
             self.status_bar.showMessage("Ready. Open NeXus (.nxs) or pySAred reduced (.dat / summary .txt) files to begin.")
@@ -1650,6 +1652,10 @@ class MainWindow(QMainWindow):
         valid_paths = [p for p in local_paths if p.is_file() and is_supported_scan_path(p)]
         if valid_paths:
             self.start_load_files(valid_paths, clear_existing=False)
+        elif local_paths:
+            self.status_bar.showMessage(
+                "Unsupported drop target. Drop .nxs/.h5 scans, pySAred .dat/summary .txt files, or a single folder."
+            )
 
     def closeEvent(self, event) -> None:
         self._auto_refresh_timer.stop()

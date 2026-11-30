@@ -43,13 +43,15 @@ class ROIRecord:
             raise ValueError("Tracked ROIs belong to their original scan and frame count. Use a fixed ROI for reuse.")
 
 
-def save_roi(path, record, source_paths=()):
+def save_roi(path, record, source_paths=(), *, overwrite: bool = False):
     target = validate_output_path(path, [record.source_path, *source_paths])
     if target.suffix.lower() != ".json":
         raise ValueError("Save ROI definitions to a separate .json file")
     text = json.dumps(asdict(record), indent=2, allow_nan=False)
-    # New sidecars only: never truncate an existing file or alias.
-    with target.open("x", encoding="utf-8") as output:
+    # Default to exclusive creation for direct callers; GUI dialogs that explicitly
+    # confirm replacement pass overwrite=True after validate_output_path succeeds.
+    mode = "w" if overwrite else "x"
+    with target.open(mode, encoding="utf-8") as output:
         output.write(text + "\n")
 
 

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import html
+from pathlib import Path
+
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QFrame,
     QGroupBox,
     QHBoxLayout,
@@ -19,7 +23,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from pySAview.core.models import MotorInfo, ScanData, ScanMetadata
+from pySAview.core.models import MotorInfo, ScanData
 
 
 class MetadataView(QWidget):
@@ -55,7 +59,9 @@ class MetadataView(QWidget):
         exp_layout = QVBoxLayout(grp_exp)
         exp_layout.setSpacing(6)
         self.lbl_exp_details = QLabel("No file loaded.")
-        self.lbl_exp_details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_exp_details.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
         self.lbl_exp_details.setWordWrap(True)
         self.lbl_exp_details.setMinimumWidth(0)
         self.lbl_exp_details.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -63,17 +69,19 @@ class MetadataView(QWidget):
         top_layout.addWidget(grp_exp, 1)
 
         # Card 2: Sample & Environment
-        grp_sample = QGroupBox("Sample & Environment")
-        grp_sample.setMinimumSize(0, 0)
-        sample_layout = QVBoxLayout(grp_sample)
+        self.grp_sample = QGroupBox("Sample & Environment")
+        self.grp_sample.setMinimumSize(0, 0)
+        sample_layout = QVBoxLayout(self.grp_sample)
         sample_layout.setSpacing(6)
         self.lbl_sample_details = QLabel("No sample metadata available.")
-        self.lbl_sample_details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_sample_details.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
         self.lbl_sample_details.setWordWrap(True)
         self.lbl_sample_details.setMinimumWidth(0)
         self.lbl_sample_details.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         sample_layout.addWidget(self.lbl_sample_details)
-        top_layout.addWidget(grp_sample, 1)
+        top_layout.addWidget(self.grp_sample, 1)
 
         top_scroll = QScrollArea()
         top_scroll.setWidgetResizable(True)
@@ -100,12 +108,15 @@ class MetadataView(QWidget):
         self.filter_motor = QLineEdit()
         self.filter_motor.setMinimumWidth(0)
         self.filter_motor.setPlaceholderText("Filter motors by name...")
+        self.filter_motor.setClearButtonEnabled(True)
         self.filter_motor.textChanged.connect(self._filter_motors)
         header_row.addWidget(self.filter_motor, 1)
         bottom_layout.addLayout(header_row)
 
         self.table_motors = QTableWidget(0, 5)
         self.table_motors.setMinimumSize(0, 0)
+        self.table_motors.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table_motors.setAlternatingRowColors(True)
         self.table_motors.setHorizontalHeaderLabels([
             "Motor Name", "Current Value", "Target Value", "Offset Value", "Units"
         ])
@@ -123,24 +134,45 @@ class MetadataView(QWidget):
 
         main_layout.addWidget(splitter, 1)
 
-    def set_data(self, scan_data: ScanData) -> None:
+    def set_data(self, scan_data: ScanData | None) -> None:
         """Assign scan data and render metadata cards and motor / reduction parameter table."""
         self.scan_data = scan_data
+        esc = html.escape
+
+        if (
+            scan_data is None
+            or (
+                not scan_data.file_path
+                and not scan_data.variables
+                and not scan_data.motors
+                and not scan_data.is_reduced
+            )
+        ):
+            self._all_motors = {}
+            self.grp_sample.setTitle("Sample & Environment")
+            self.lbl_exp_details.setText("No file loaded.")
+            self.lbl_sample_details.setText("No sample metadata available.")
+            self.lbl_motors_header.setText("<b>SUPERADAM Motors & Positioners:</b>")
+            self.filter_motor.setPlaceholderText("Filter motors by name...")
+            self.table_motors.setRowCount(0)
+            return
+
         meta = scan_data.metadata
 
         if scan_data.is_reduced and scan_data.reduced_info is not None:
             info = scan_data.reduced_info
             summary = info.summary
-            ch_names = [c.channel or "unpolarized" for c in info.channels.values()]
+            self.grp_sample.setTitle("pySAred Reduction Summary")
+            ch_names = [esc(c.channel or "unpolarized") for c in info.channels.values()]
             exp_lines = [
-                f"<b>Run Number:</b> #{meta.run_number or 'N/A'}",
-                f"<b>Base Name:</b> {info.base_name}",
-                f"<b>Format / Mode:</b> {meta.mode or info.mode}",
+                f"<b>Run Number:</b> #{esc(str(meta.run_number)) if meta.run_number is not None else 'N/A'}",
+                f"<b>Base Name:</b> {esc(info.base_name)}",
+                f"<b>Format / Mode:</b> {esc(meta.mode or info.mode)}",
                 f"<b>Loaded Channels:</b> {', '.join(ch_names) or 'N/A'}",
-                f"<b>Angle Coordinate:</b> {info.angle_mode} ({info.angle_mode_source})",
+                f"<b>Angle Coordinate:</b> {esc(info.angle_mode)} ({esc(info.angle_mode_source)})",
                 f"<b>Wavelength:</b> {info.wavelength:g} Å" if info.wavelength else "<b>Wavelength:</b> N/A (using chart λ)",
-                f"<b>Generated:</b> {meta.start_time or 'N/A'}",
-                f"<b>Source Input File:</b> {(summary.input_file if summary and summary.input_file else 'N/A')}",
+                f"<b>Generated:</b> {esc(meta.start_time or 'N/A')}",
+                f"<b>Source Input File:</b> {esc(summary.input_file if summary and summary.input_file else 'N/A')}",
             ]
             self.lbl_exp_details.setText("<br>".join(exp_lines))
 
@@ -149,15 +181,15 @@ class MetadataView(QWidget):
                 if summary.corrections:
                     sample_lines.append("<b>Applied Reduction Corrections:</b>")
                     for k, v in summary.corrections.items():
-                        sample_lines.append(f"  • {k}: {v or '(empty)'}")
+                        sample_lines.append(f"  • {esc(k)}: {esc(v or '(empty)')}")
                 if summary.roi_settings:
                     sample_lines.append("<b>ROI Settings:</b>")
                     for k, v in summary.roi_settings.items():
-                        sample_lines.append(f"  • {k}: {v}")
+                        sample_lines.append(f"  • {esc(k)}: {esc(v)}")
                 if summary.slit_values:
                     sample_lines.append("<b>Slit Values:</b>")
                     for k, v in summary.slit_values.items():
-                        sample_lines.append(f"  • {k}: {v}")
+                        sample_lines.append(f"  • {esc(k)}: {esc(v)}")
             if not sample_lines:
                 sample_lines = ["No companion pySAred reduction summary file found."]
             self.lbl_sample_details.setText("<br>".join(sample_lines))
@@ -165,8 +197,10 @@ class MetadataView(QWidget):
             self.lbl_motors_header.setText("<b>pySAred Reduction Parameters & Channel Details:</b>")
             self.filter_motor.setPlaceholderText("Filter parameters by name...")
             self._populate_reduced_table(scan_data)
+            self._filter_motors(self.filter_motor.text())
             return
 
+        self.grp_sample.setTitle("Sample & Environment")
         self.lbl_motors_header.setText("<b>SUPERADAM Motors & Positioners:</b>")
         self.filter_motor.setPlaceholderText("Filter motors by name...")
         self.table_motors.setColumnCount(5)
@@ -180,40 +214,49 @@ class MetadataView(QWidget):
         self.table_motors.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
 
         # Format experiment card
+        mode_str = esc(meta.mode) if meta.mode else "N/A"
+        preset_str = f" (Preset: {meta.preset:g})" if meta.preset is not None else ""
         exp_lines = [
-            f"<b>Run Number:</b> #{meta.run_number or 'N/A'}",
-            f"<b>Title:</b> {meta.title or 'N/A'}",
-            f"<b>Proposal:</b> {meta.proposal or 'N/A'}",
-            f"<b>User:</b> {meta.user or 'N/A'} (Local Contact: {meta.local_contact or 'N/A'})",
-            f"<b>Start Time:</b> {meta.start_time or 'N/A'}",
-            f"<b>End Time:</b> {meta.end_time or 'N/A'}",
-            f"<b>Duration:</b> {meta.duration:.1f} s" if meta.duration else "<b>Duration:</b> N/A",
-            f"<b>Mode:</b> {meta.mode} (Preset: {meta.preset})",
-            f"<b>Reactor Power:</b> {meta.reactor_power:.2f} kW" if meta.reactor_power else "<b>Reactor Power:</b> N/A",
+            f"<b>Run Number:</b> #{esc(str(meta.run_number)) if meta.run_number is not None else 'N/A'}",
+            f"<b>Title:</b> {esc(meta.title or 'N/A')}",
         ]
+        if meta.subtitle:
+            exp_lines.append(f"<b>Subtitle:</b> {esc(meta.subtitle)}")
+        exp_lines.extend([
+            f"<b>Proposal:</b> {esc(meta.proposal or 'N/A')}",
+            f"<b>User:</b> {esc(meta.user or 'N/A')} (Local Contact: {esc(meta.local_contact or 'N/A')})",
+            f"<b>Start Time:</b> {esc(meta.start_time or 'N/A')}",
+            f"<b>End Time:</b> {esc(meta.end_time or 'N/A')}",
+            f"<b>Duration:</b> {meta.duration:.1f} s" if meta.duration is not None else "<b>Duration:</b> N/A",
+            f"<b>Mode:</b> {mode_str}{preset_str}",
+            f"<b>Reactor Power:</b> {meta.reactor_power:.2f} kW" if meta.reactor_power is not None else "<b>Reactor Power:</b> N/A",
+        ])
         self.lbl_exp_details.setText("<br>".join(exp_lines))
 
         # Format sample & environment card
+        mass_str = f"{esc(meta.sample_mass)} g" if meta.sample_mass else "N/A"
+        area_str = f"{esc(meta.surface_area)} mm²" if meta.surface_area else "N/A"
         sample_lines = [
-            f"<b>Sample ID:</b> {meta.sample_id or 'N/A'}",
-            f"<b>Formula:</b> {meta.chemical_formula or 'N/A'}",
-            f"<b>Consistence:</b> {meta.sample_consistance or 'N/A'}",
-            f"<b>Mass / Area:</b> {meta.sample_mass or 'N/A'} g / {meta.surface_area or 'N/A'} mm²",
+            f"<b>Sample ID:</b> {esc(meta.sample_id or 'N/A')}",
+            f"<b>Formula:</b> {esc(meta.chemical_formula or 'N/A')}",
+            f"<b>Consistence:</b> {esc(meta.sample_consistance or 'N/A')}",
+            f"<b>Mass / Area:</b> {mass_str} / {area_str}",
         ]
+        if meta.sample_size:
+            sample_lines.append(f"<b>Sample Size:</b> {esc(meta.sample_size)}")
         if meta.environment_variables:
             sample_lines.append("<b>Environment Sensors:</b>")
             for k, val in meta.environment_variables.items():
-                sensor_name = k.split("/")[-1]
+                sensor_name = esc(k.split("/")[-1])
                 sample_lines.append(f"  • {sensor_name}: {val:.4g}")
         self.lbl_sample_details.setText("<br>".join(sample_lines))
 
         # Motor table
         self._all_motors = scan_data.motors
         self._populate_motor_table(self._all_motors)
+        self._filter_motors(self.filter_motor.text())
 
     def _populate_reduced_table(self, scan_data: ScanData) -> None:
-        from pathlib import Path
-
         info = scan_data.reduced_info
         rows: list[tuple[str, str, str]] = []
         if info is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 from pathlib import Path
 from typing import Any
 
@@ -253,7 +254,7 @@ class SessionFilesView(QWidget):
         self.lbl_mini_count.setToolTip("Loaded Scans Count — Click to Expand")
         self.lbl_mini_count.setStyleSheet(
             "background-color: #0284c7; color: #ffffff; border-radius: 9px; "
-            "font-size: 10px; font-weight: 700; min-width: 18px; max-width: 18px; min-height: 18px;"
+            "font-size: 10px; font-weight: 700; min-width: 18px; min-height: 18px; padding: 0 4px;"
         )
         mini_layout.addWidget(self.lbl_mini_count, 0, Qt.AlignmentFlag.AlignHCenter)
 
@@ -556,18 +557,19 @@ class SessionFilesView(QWidget):
         sub = scan.metadata.subtitle
 
         self.lbl_info_title.setText(f"Active: {name} {f'({run_str})' if run_str else ''}")
-        sub_html = f"<b>Subtitle:</b> {sub[:60]}<br>" if sub else ""
+        safe_title = html.escape(title[:50])
+        sub_html = f"<b>Subtitle:</b> {html.escape(sub[:60])}<br>" if sub else ""
         if scan.is_reduced and scan.reduced_info is not None:
             info = scan.reduced_info
-            ch_list = [c.channel or "NR" for c in info.channels.values()]
+            ch_list = [html.escape(c.channel or "NR") for c in info.channels.values()]
             self.lbl_info_desc.setText(
-                f"<b>Title:</b> {title[:50]}<br>"
+                f"<b>Title:</b> {safe_title}<br>"
                 f"{sub_html}"
                 f"<b>Channels:</b> {', '.join(ch_list)} &bull; <b>Points:</b> {n_steps}"
             )
         else:
             self.lbl_info_desc.setText(
-                f"<b>Title:</b> {title[:50]}<br>"
+                f"<b>Title:</b> {safe_title}<br>"
                 f"{sub_html}"
                 f"<b>Scan steps:</b> {n_steps} &bull; <b>Motors:</b> {len(scan.motors)}"
             )
@@ -588,7 +590,7 @@ class SessionFilesView(QWidget):
             self.minimized_container.setStyleSheet("background-color: #0f172a; border-right: 1px solid #334155;")
             self.lbl_mini_count.setStyleSheet(
                 "background-color: #38bdf8; color: #0f172a; border-radius: 9px; "
-                "font-size: 10px; font-weight: 700; min-width: 18px; max-width: 18px; min-height: 18px;"
+                "font-size: 10px; font-weight: 700; min-width: 18px; min-height: 18px; padding: 0 4px;"
             )
             self.import_folder_frame.setStyleSheet("""
                 QFrame#importFolderFrame {
@@ -613,7 +615,7 @@ class SessionFilesView(QWidget):
             self.minimized_container.setStyleSheet("background-color: #f1f5f9; border-right: 1px solid #cbd5e1;")
             self.lbl_mini_count.setStyleSheet(
                 "background-color: #0284c7; color: #ffffff; border-radius: 9px; "
-                "font-size: 10px; font-weight: 700; min-width: 18px; max-width: 18px; min-height: 18px;"
+                "font-size: 10px; font-weight: 700; min-width: 18px; min-height: 18px; padding: 0 4px;"
             )
             self.import_folder_frame.setStyleSheet("""
                 QFrame#importFolderFrame {

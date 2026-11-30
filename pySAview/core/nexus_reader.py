@@ -736,6 +736,11 @@ class NexusReader:
         has_det = det_ds is not None
         det_shape = det_ds.shape if has_det else None
         roi = self.get_detector_roi()
+        written_mask: np.ndarray | None = None
+        if has_det and det_ds is not None:
+            from pySAview.core.off_specular import _written_frames
+
+            written_mask = _written_frames(det_ds)
 
         if has_det and roi:
             roi_counts = self.compute_full_scan_roi(roi)
@@ -772,4 +777,5 @@ class NexusReader:
             detector_path=det_path if has_det else "",
             reduction_params=red_params,
             slit_defaults=slit_defaults,
+            written_frames=written_mask,
         )

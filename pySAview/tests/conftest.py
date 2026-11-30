@@ -5,8 +5,11 @@ from PyQt6.QtWidgets import QApplication
 
 @pytest.fixture(autouse=True)
 def isolate_preferences(tmp_path, monkeypatch):
-    monkeypatch.setattr("pySAview.ui.main_window.QSettings",
-                        lambda *a: QSettings(str(tmp_path / "preferences.ini"), QSettings.Format.IniFormat))
+    def _isolated_settings(*_a, **_kw):
+        return QSettings(str(tmp_path / "preferences.ini"), QSettings.Format.IniFormat)
+
+    monkeypatch.setattr("pySAview.ui.main_window.QSettings", _isolated_settings)
+    monkeypatch.setattr("pySAview.ui.preferences.QSettings", _isolated_settings)
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)

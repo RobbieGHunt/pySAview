@@ -1480,7 +1480,12 @@ class OffSpecularView(QWidget):
         self.slider_curvature.setRange(-300, 300)
         self.slider_curvature.setValue(0)
         self.slider_curvature.setToolTip("Fine curvature slider (−0.300 to +0.300 rad)")
+        self._curv_slider_timer = QTimer(self)
+        self._curv_slider_timer.setSingleShot(True)
+        self._curv_slider_timer.setInterval(60)
+        self._curv_slider_timer.timeout.connect(self._flush_curvature_slider)
         self.slider_curvature.valueChanged.connect(self._on_curvature_slider_changed)
+        self.slider_curvature.sliderReleased.connect(self._flush_curvature_slider)
 
         grid.addWidget(QLabel("γ:"), 0, 0)
         grid.addWidget(self.spin_curvature, 0, 1)
@@ -1514,12 +1519,22 @@ class OffSpecularView(QWidget):
         self.curvature_changed.emit(self.scan_data.file_path)
 
     def _on_curvature_spin_changed(self, value: float) -> None:
+        self._curv_slider_timer.stop()
         self._apply_curvature_value(value)
 
     def _on_curvature_slider_changed(self, tick: int) -> None:
-        self._apply_curvature_value(tick / 1000.0)
+        # Update numeric readout immediately while debouncing heavy redraw + Scan Charts sync
+        self.spin_curvature.blockSignals(True)
+        self.spin_curvature.setValue(tick / 1000.0)
+        self.spin_curvature.blockSignals(False)
+        self._curv_slider_timer.start()
+
+    def _flush_curvature_slider(self) -> None:
+        self._curv_slider_timer.stop()
+        self._apply_curvature_value(self.slider_curvature.value() / 1000.0)
 
     def _reset_curvature(self) -> None:
+        self._curv_slider_timer.stop()
         self._apply_curvature_value(0.0)
 
     def refresh_reduction(self) -> None:
@@ -1608,6 +1623,7 @@ class OffSpecularView(QWidget):
         self._clear_alpha_items()
         self._clear_roi_overlay()
         self._clear_cuts()
+        self.lbl_coords.setText("")
         self._cal_message = ""
         self._sync_cal_controls()
         self._sync_curvature_controls()
@@ -1713,14 +1729,24 @@ class OffSpecularView(QWidget):
 
     def _update_spin_options(self) -> None:
         flipper = self._variable("Flipper1")
-        has_both = flipper is not None and np.any(flipper == 1) and np.any(flipper == 0)
+        has_up = flipper is not None and bool(np.any(flipper == 1))
+        has_down = flipper is not None and bool(np.any(flipper == 0))
+        has_both = has_up and has_down
         self.combo_spin.blockSignals(True)
         self.combo_spin.setEnabled(flipper is not None)
-        if has_both and self.combo_spin.currentData() == "all":
+        cur = self.combo_spin.currentData()
+        if has_both and cur == "all":
             # Interleaved spin states make stripes; show one polarisation by default.
             self.combo_spin.setCurrentIndex(self.combo_spin.findData("up"))
         elif flipper is None:
             self.combo_spin.setCurrentIndex(0)
+        elif not has_both:
+            # Single-spin scan: never leave selection stranded on missing spin or pair mode.
+            if cur in ("sum", "asym") or (cur == "up" and not has_up) or (cur == "down" and not has_down):
+                fallback = "up" if has_up else ("down" if has_down else "all")
+                idx = self.combo_spin.findData(fallback)
+                if idx >= 0:
+                    self.combo_spin.setCurrentIndex(idx)
         self.combo_spin.blockSignals(False)
         asym = self._asym_mode()
         self.spin_min_counts.setVisible(asym)
@@ -2474,10 +2500,11 @@ class OffSpecularView(QWidget):
         if checked:
             self._update_roi_sum_cut()
         else:
+            self._fix_cut_ranges()
             self._update_cuts()
 
     def _update_roi_sum_cut(self) -> None:
-        """Plot X-integrated intensity across the Signal ROI in plot_col (live curvature feedback)."""
+        """Plot X-integrated intensity (or ROI-integrated spin asymmetry) across the Signal ROI in plot_col."""
         if not self._map_ready() or self._cut_values is None:
             self._col_curve.setData([], [])
             self._col_curve.setVisible(False)
@@ -2488,13 +2515,26 @@ class OffSpecularView(QWidget):
             self._col_curve.setData([], [])
             self._col_curve.setVisible(False)
             return
-        roi_sum = np.nansum(self._cut_values[:, sx0:sx1], axis=1)
+        is_asym = isinstance(self._norm, AsymmetryMap)
+        if is_asym and self._norm.up_values is not None and self._norm.down_values is not None:
+            iu_sum = np.nansum(self._norm.up_values[:, sx0:sx1], axis=1)
+            id_sum = np.nansum(self._norm.down_values[:, sx0:sx1], axis=1)
+            denom = iu_sum + id_sum
+            roi_sum = np.where(np.isfinite(denom) & (denom > 0.0), (iu_sum - id_sum) / denom, np.nan)
+        else:
+            roi_sum = np.nansum(self._cut_values[:, sx0:sx1], axis=1)
         log = self._log_active()
         vals = np.where(roi_sum > 0, roi_sum, np.nan) if log else roi_sum
         if self._theta_mode() and self._th_geom is not None:
             g = self._th_geom
             order = np.argsort(g["theta"], kind="stable")
             xs = g["theta"][order]
+            ys = vals[g["rows"][order]]
+        elif self._q_mode() and self._alpha_geom is not None:
+            g = self._alpha_geom
+            order = np.argsort(g["alpha_i"], kind="stable")
+            # Specular ridge Qz = (4π / λ) sin(α_i) matching plot_col's Qz (Å⁻¹) axis
+            _, xs = q_from_angles(g["alpha_i"][order], g["alpha_i"][order], self.spin_wavelength.value())
             ys = vals[g["rows"][order]]
         elif self._alpha_mode() and self._alpha_geom is not None:
             g = self._alpha_geom
@@ -2510,7 +2550,8 @@ class OffSpecularView(QWidget):
         self.plot_col.setLogMode(y=log)
         self.plot_col.getViewBox().enableAutoRange()
         curv = self.scan_data.reduction_params.curvature_rad if self.scan_data is not None else 0.0
-        self.lbl_col_cut.setText(f"ROI-summed profile (X [{sx0}..{sx1}], γ = {curv:+.4f} rad):")
+        kind_lbl = "ROI-integrated spin asymmetry" if is_asym else "ROI-summed profile"
+        self.lbl_col_cut.setText(f"{kind_lbl} (X [{sx0}..{sx1}], γ = {curv:+.4f} rad):")
 
     def _update_cuts(self) -> None:
         if not self._crosshair_placed or not self._map_ready():
@@ -2870,12 +2911,15 @@ class OffSpecularView(QWidget):
             finally:
                 self._preserve_levels = False
 
-    def _on_axes_changed(self) -> None:
+    def _sync_axis_dependent_controls(self) -> None:
         self._smooth_group.setVisible(self._alpha_mode())
         if self._display_bar.layout() is not None:
             self._display_bar.layout().invalidate()
             self._display_bar.layout().activate()
         self._display_bar.updateGeometry()
+
+    def _on_axes_changed(self) -> None:
+        self._sync_axis_dependent_controls()
         self._redraw()
         if self._map_ready():
             self.plot.autoRange()

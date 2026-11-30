@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QSettings, QSignalBlocker
+from PyQt6.QtCore import QSettings, QSignalBlocker, Qt
 from PyQt6.QtWidgets import QAbstractButton, QApplication, QComboBox, QDoubleSpinBox, QSpinBox
 
 from pySAview.ui.plot_tools import ExportPreferences
@@ -255,6 +255,8 @@ def restore_preferences(window) -> None:
         ):
             w, h = _clamp_window_size(int(round(win_sz[0])), int(round(win_sz[1])))
             window.resize(w, h)
+        if data.get("window_maximized") is True:
+            window.setWindowState(window.windowState() | Qt.WindowState.WindowMaximized)
 
     # Import folder auto-refresh
     if type(data.get("auto_refresh_enabled")) is bool:
@@ -292,6 +294,7 @@ def restore_preferences(window) -> None:
     chart._on_axis_or_setting_changed()
     window.view_detector._on_cmap_changed(window.view_detector.combo_cmap.currentText())
     window.view_offspec._on_cmap_changed(window.view_offspec.combo_cmap.currentText())
+    window.view_offspec._sync_axis_dependent_controls()
     window.view_offspec._set_enabled(False)
     if type(data.get("dark")) is bool:
         window.act_dark_mode.setChecked(data["dark"])

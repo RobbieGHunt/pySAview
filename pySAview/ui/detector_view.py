@@ -49,7 +49,7 @@ from pySAview.ui.flow_layout import (
     fit_combo_popup,
     make_flow_group,
 )
-from pySAview.ui.plot_tools import export_plot_image, install_context_export, tool_button
+from pySAview.ui.plot_tools import ask_output_path, export_plot_image, install_context_export, tool_button
 from pySAview.ui.theme import apply_plot_font_size, apply_plot_theme, get_safe_colormap
 from pySAview.ui.wheel_guard import install_wheel_focus_guard
 
@@ -89,6 +89,12 @@ class DetectorView(QWidget):
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(120)  # ~8 fps
         self._play_timer.timeout.connect(self._step_forward)
+
+        # Debounce timer so dragging the cyan BKG ROI does not trigger 60 Hz full-scan HDF5 reads
+        self._bkg_emit_timer = QTimer(self)
+        self._bkg_emit_timer.setSingleShot(True)
+        self._bkg_emit_timer.setInterval(90)
+        self._bkg_emit_timer.timeout.connect(self._flush_bkg_roi_changed)
 
         self._roi_rect_item: pg.RectROI | None = None
         self._bkg_roi_rect_item: pg.RectROI | None = None
@@ -363,6 +369,7 @@ class DetectorView(QWidget):
         bkg_vx = QVBoxLayout()
         bkg_vx.addWidget(QLabel("BKG X Min:"))
         self.spin_bkg_x0 = QSpinBox()
+        self.spin_bkg_x0.setKeyboardTracking(False)
         self.spin_bkg_x0.setMinimumWidth(55)
         self.spin_bkg_x0.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.spin_bkg_x0.setRange(0, 1023)
@@ -371,6 +378,7 @@ class DetectorView(QWidget):
 
         bkg_vx.addWidget(QLabel("BKG X Max:"))
         self.spin_bkg_x1 = QSpinBox()
+        self.spin_bkg_x1.setKeyboardTracking(False)
         self.spin_bkg_x1.setMinimumWidth(55)
         self.spin_bkg_x1.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.spin_bkg_x1.setRange(1, 1024)
@@ -381,6 +389,7 @@ class DetectorView(QWidget):
         bkg_vy = QVBoxLayout()
         bkg_vy.addWidget(QLabel("BKG Y Min:"))
         self.spin_bkg_y0 = QSpinBox()
+        self.spin_bkg_y0.setKeyboardTracking(False)
         self.spin_bkg_y0.setMinimumWidth(55)
         self.spin_bkg_y0.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.spin_bkg_y0.setRange(0, 1023)
@@ -389,6 +398,7 @@ class DetectorView(QWidget):
 
         bkg_vy.addWidget(QLabel("BKG Y Max:"))
         self.spin_bkg_y1 = QSpinBox()
+        self.spin_bkg_y1.setKeyboardTracking(False)
         self.spin_bkg_y1.setMinimumWidth(55)
         self.spin_bkg_y1.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.spin_bkg_y1.setRange(1, 1024)
@@ -484,27 +494,38 @@ class DetectorView(QWidget):
 
         if not scan_data.has_detector_2d or scan_data.detector_shape is None:
             self._play_timer.stop()
+            self._bkg_emit_timer.stop()
+            self.btn_play.setIcon(icons.get_icon("play", is_dark=self.is_dark_mode))
             self._frame_data = None
             self._frame_dirty = False
             self._frame_total_counts = None
+            self._total_frames = 0
+            self._filtered_indices = []
+            self._paired_frames = {}
             self.img_item.clear()
             self.plot_x_cut.clear()
             self.plot_y_cut.clear()
+            has_file = bool(scan_data.file_path)
             self.lbl_frame_info.setText(
                 "No 2D detector data (pre-reduced pySAred file)."
                 if getattr(scan_data, "is_reduced", False)
-                else "No 2D detector data found in this NeXus file."
+                else ("No 2D detector data found in this NeXus file." if has_file else "No scan loaded.")
             )
-            self.slider_step.setEnabled(False)
-            self.spin_step.setEnabled(False)
-            self.btn_play.setEnabled(False)
-            self.btn_auto_fit.setEnabled(False)
-            self.btn_apply_roi.setEnabled(False)
-            self.combo_spin_filter.setEnabled(False)
-            self.chk_enable_bkg.setEnabled(False)
-            for sp in (self.spin_bkg_x0, self.spin_bkg_x1, self.spin_bkg_y0, self.spin_bkg_y1):
-                sp.setEnabled(False)
-            self.btn_bkg_auto.setEnabled(False)
+            self.lbl_img_coords.setText("Pixel: (X: ----, Y: ----)  |  Counts: --------")
+            self.lbl_roi_metrics.setText("No 2D detector frame loaded." if has_file else "No scan loaded.")
+            self.lbl_roi_status.setText("")
+            self.lbl_bkg_metrics.setText("BKG ROI inactive (enable to subtract background in Scan Charts).")
+            for w in (
+                self.slider_step, self.spin_step, self.btn_play, self.btn_prev, self.btn_next,
+                self.btn_auto_fit, self.btn_apply_roi, self.btn_reset_roi, self.btn_save_roi, self.btn_load_roi,
+                self.spin_x0, self.spin_x1, self.spin_y0, self.spin_y1,
+                self.combo_spin_filter, self.chk_enable_bkg, self.btn_bkg_auto,
+                self.spin_bkg_x0, self.spin_bkg_x1, self.spin_bkg_y0, self.spin_bkg_y1,
+                self.chk_log_img, self.chk_show_roi, self.combo_cmap,
+                self.btn_img_pan, self.btn_img_box_zoom, self.btn_img_zoom_in,
+                self.btn_img_zoom_out, self.btn_img_reset, self.btn_img_export,
+            ):
+                w.setEnabled(False)
             if self._roi_rect_item is not None:
                 self.plot_2d.removeItem(self._roi_rect_item)
                 self._roi_rect_item = None
@@ -531,11 +552,15 @@ class DetectorView(QWidget):
             else:
                 self.lbl_roi_status.setText("Restored this scan's fixed ROI.")
         self._total_frames = scan_data.detector_shape[0]
-        self.slider_step.setEnabled(True)
-        self.spin_step.setEnabled(True)
-        self.btn_play.setEnabled(True)
-        self.btn_auto_fit.setEnabled(True)
-        self.btn_apply_roi.setEnabled(True)
+        for w in (
+            self.slider_step, self.spin_step, self.btn_play, self.btn_prev, self.btn_next,
+            self.btn_auto_fit, self.btn_apply_roi, self.btn_reset_roi, self.btn_save_roi, self.btn_load_roi,
+            self.spin_x0, self.spin_x1, self.spin_y0, self.spin_y1,
+            self.chk_log_img, self.chk_show_roi, self.combo_cmap,
+            self.btn_img_pan, self.btn_img_box_zoom, self.btn_img_zoom_in,
+            self.btn_img_zoom_out, self.btn_img_reset, self.btn_img_export,
+        ):
+            w.setEnabled(True)
 
         # Setup interactive RectROI with scale and move handles
         if self._roi_rect_item is not None:
@@ -599,6 +624,7 @@ class DetectorView(QWidget):
         self._bkg_roi_rect_item.addScaleHandle([1, 0], [0, 1])
         self._bkg_roi_rect_item.addScaleHandle([0, 1], [1, 0])
         self._bkg_roi_rect_item.sigRegionChanged.connect(self._on_bkg_roi_dragged)
+        self._bkg_roi_rect_item.sigRegionChangeFinished.connect(self._flush_bkg_roi_changed)
         self.plot_2d.addItem(self._bkg_roi_rect_item)
         self._bkg_roi_rect_item.setVisible(self.chk_show_roi.isChecked() and params.subtract_background)
 
@@ -606,6 +632,12 @@ class DetectorView(QWidget):
         for sp in (self.spin_bkg_x0, self.spin_bkg_x1, self.spin_bkg_y0, self.spin_bkg_y1):
             sp.setEnabled(True)
         self.btn_bkg_auto.setEnabled(True)
+        self._updating_roi_internally = True
+        self.spin_x0.setRange(0, max(0, nx - 1))
+        self.spin_x1.setRange(1, max(1, nx))
+        self.spin_y0.setRange(0, max(0, ny - 1))
+        self.spin_y1.setRange(1, max(1, ny))
+        self._updating_roi_internally = False
         self._updating_bkg_internally = True
         self.chk_enable_bkg.setChecked(bool(params.subtract_background))
         self.spin_bkg_x0.setRange(0, max(0, nx - 1))
@@ -644,29 +676,46 @@ class DetectorView(QWidget):
 
         mode = self.combo_spin_filter.currentData() or "all"
         flipper = self.scan_data.variables.get("Flipper1")
+        written = getattr(self.scan_data, "written_frames", None)
+        if written is None and (
+            self.reader is not None and self.scan_data.detector_path
+            and self.scan_data.detector_path in self.reader.file
+        ):
+            written = _written_frames(self.reader.file[self.scan_data.detector_path])
+        if written is not None and len(written) == self._total_frames and np.any(written):
+            written_ok = np.asarray(written, dtype=bool)
+        else:
+            written_ok = None
+
         if mode == "all" or flipper is None:
-            self._filtered_indices = list(range(self._total_frames))
+            self._filtered_indices = [
+                i for i in range(self._total_frames)
+                if written_ok is None or bool(written_ok[i])
+            ]
         elif mode == "up":
             f_data = flipper.data
-            self._filtered_indices = [i for i in range(min(self._total_frames, len(f_data))) if float(f_data[i]) == 1]
+            self._filtered_indices = [
+                i for i in range(min(self._total_frames, len(f_data)))
+                if float(f_data[i]) == 1 and (written_ok is None or bool(written_ok[i]))
+            ]
         elif mode == "down":
             f_data = flipper.data
-            self._filtered_indices = [i for i in range(min(self._total_frames, len(f_data))) if float(f_data[i]) == 0]
+            self._filtered_indices = [
+                i for i in range(min(self._total_frames, len(f_data)))
+                if float(f_data[i]) == 0 and (written_ok is None or bool(written_ok[i]))
+            ]
         elif mode == "sum":
             f_data = np.asarray(flipper.data, dtype=float)[:self._total_frames]
             th_var = self.scan_data.variables.get("th")
             tth_var = self.scan_data.variables.get("tth")
-            written = None
-            if (self.reader is not None and self.scan_data.detector_path
-                    and self.scan_data.detector_path in self.reader.file):
-                written = _written_frames(self.reader.file[self.scan_data.detector_path])
             if th_var is not None and tth_var is not None:
                 ups, downs = pair_spin_frames(
-                    th_var.data[:self._total_frames], tth_var.data[:self._total_frames], f_data, written,
+                    th_var.data[:self._total_frames], tth_var.data[:self._total_frames], f_data, written_ok,
                 )
             else:
-                ups_raw = np.flatnonzero(f_data == 1)
-                downs_raw = np.flatnonzero(f_data == 0)
+                mask_w = np.ones(len(f_data), dtype=bool) if written_ok is None else written_ok[:len(f_data)]
+                ups_raw = np.flatnonzero((f_data == 1) & mask_w)
+                downs_raw = np.flatnonzero((f_data == 0) & mask_w)
                 n_p = min(ups_raw.size, downs_raw.size)
                 ups, downs = ups_raw[:n_p], downs_raw[:n_p]
             self._paired_frames = {int(u): int(d) for u, d in zip(ups, downs)}
@@ -796,8 +845,8 @@ class DetectorView(QWidget):
         vb = self.plot_2d.getViewBox()
         if vb.sceneBoundingRect().contains(pos):
             pt = vb.mapSceneToView(pos)
-            x = int(round(pt.x()))
-            y = int(round(pt.y()))
+            x = int(np.floor(pt.x()))
+            y = int(np.floor(pt.y()))
             ny, nx = self._current_frame_data.shape
             if 0 <= x < nx and 0 <= y < ny:
                 val = self._current_frame_data[y, x]
@@ -872,11 +921,12 @@ class DetectorView(QWidget):
         return (min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1))
 
     def _sync_spinboxes_from_bounds(self, x0: float, x1: float, y0: float, y1: float) -> None:
+        nx, ny = self._detector_nx(), self._detector_ny()
         self._updating_roi_internally = True
-        self.spin_x0.setValue(max(0, min(1023, int(round(x0)))))
-        self.spin_x1.setValue(max(0, min(1024, int(round(x1)))))
-        self.spin_y0.setValue(max(0, min(1023, int(round(y0)))))
-        self.spin_y1.setValue(max(0, min(1024, int(round(y1)))))
+        self.spin_x0.setValue(max(0, min(nx - 1, int(round(x0)))))
+        self.spin_x1.setValue(max(1, min(nx, int(round(x1)))))
+        self.spin_y0.setValue(max(0, min(ny - 1, int(round(y0)))))
+        self.spin_y1.setValue(max(1, min(ny, int(round(y1)))))
         self._updating_roi_internally = False
 
     def _on_roi_region_changed(self) -> None:
@@ -928,7 +978,7 @@ class DetectorView(QWidget):
 
     def _reset_to_file_roi(self) -> None:
         """Reset ROI to the default file detector ROI."""
-        if self.scan_data is None:
+        if self.scan_data is None or not self.scan_data.has_detector_2d or self.scan_data.detector_shape is None:
             return
         self._auto_fit_active = False
         self._per_frame_rois = None
@@ -1049,7 +1099,13 @@ class DetectorView(QWidget):
             self._update_profiles_and_counts(sx0, sx1, sy0, sy1)
         else:
             self._refresh_bkg_metrics(sx0, sx1, sy0, sy1)
-        self.bkg_roi_changed.emit(self.scan_data.file_path)
+        # Debounce full-scan HDF5 re-integration while dragging; flushed immediately on release.
+        self._bkg_emit_timer.start()
+
+    def _flush_bkg_roi_changed(self) -> None:
+        self._bkg_emit_timer.stop()
+        if self.scan_data is not None:
+            self.bkg_roi_changed.emit(self.scan_data.file_path)
 
     def _on_bkg_spin_changed(self, _value: int = 0) -> None:
         if self._updating_bkg_internally or self.scan_data is None or self._bkg_roi_rect_item is None:
@@ -1078,6 +1134,7 @@ class DetectorView(QWidget):
             self._update_profiles_and_counts(sx0, sx1, sy0, sy1)
         else:
             self._refresh_bkg_metrics(sx0, sx1, sy0, sy1)
+        self._bkg_emit_timer.stop()
         self.bkg_roi_changed.emit(self.scan_data.file_path)
 
     def _reset_bkg_to_default(self) -> None:
@@ -1159,11 +1216,18 @@ class DetectorView(QWidget):
     def _save_roi_definition(self):
         if self.scan_data is None or not self.scan_data.has_detector_2d:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save ROI definition (new file)", "scan.roi.json", "ROI definitions (*.json)")
-        if not path:
-            return
+        stem = Path(self.scan_data.file_path).stem if self.scan_data.file_path else "scan"
         try:
-            save_roi(path, self._current_roi_record())
+            target = ask_output_path(
+                self,
+                "Save ROI Definition",
+                f"{stem}.roi.json",
+                "ROI definitions (*.json)",
+                self._source_paths(),
+            )
+            if target is None:
+                return
+            save_roi(target, self._current_roi_record(), source_paths=self._source_paths(), overwrite=True)
         except (ValueError, OSError, TypeError) as error:
             QMessageBox.warning(self, "ROI not saved", str(error))
             return
@@ -1329,7 +1393,7 @@ class DetectorView(QWidget):
         ix0, ix1, iy0, iy1 = pixel_bounds((x0, x1, y0, y1), frame.shape[1], frame.shape[0])
         bkg_on = bool(self.scan_data is not None and self.scan_data.reduction_params.subtract_background)
         if bkg_on and iy1 > iy0:
-            bx0, bx1, _, _ = resolve_bkg_roi(
+            bx0, bx1, by0, by1 = resolve_bkg_roi(
                 (x0, x1, y0, y1),
                 self.scan_data.reduction_params.bkg_roi_bounds,
                 self.scan_data.reduction_params.bkg_x_bounds,
@@ -1341,6 +1405,13 @@ class DetectorView(QWidget):
             vx1 = min(frame.shape[1], max(ix1, bx1) + pad)
             wide_prof = np.sum(frame[iy0:iy1, vx0:vx1], axis=0, dtype=float)
             self.plot_x_cut.plot(np.arange(vx0, vx1), wide_prof, pen=pg.mkPen(pen_x, width=2))
+            if (by0, by1) != (iy0, iy1) and by1 > by0 and bx1 > bx0:
+                bkg_prof = np.sum(frame[by0:by1, bx0:bx1], axis=0, dtype=float)
+                self.plot_x_cut.plot(
+                    np.arange(bx0, bx1),
+                    bkg_prof,
+                    pen=pg.mkPen("#06b6d4", width=2, style=Qt.PenStyle.DashLine),
+                )
             sig_band = pg.LinearRegionItem([ix0, ix1], movable=False, brush=pg.mkBrush(250, 204, 21, 55), pen=pg.mkPen("#facc15", width=1))
             bkg_band = pg.LinearRegionItem([bx0, bx1], movable=False, brush=pg.mkBrush(6, 182, 212, 55), pen=pg.mkPen("#06b6d4", width=1, style=Qt.PenStyle.DashLine))
             self.plot_x_cut.addItem(sig_band)

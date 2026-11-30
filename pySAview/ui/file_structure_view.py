@@ -10,6 +10,7 @@ import pyqtgraph as pg
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QGroupBox,
@@ -115,6 +116,7 @@ class FileStructureView(QWidget):
         self.tree.header().resizeSection(1, 150)
         self.tree.itemExpanded.connect(self._on_item_expanded)
         self.tree.itemClicked.connect(self._on_item_clicked)
+        self.tree.currentItemChanged.connect(self._on_current_item_changed)
         tree_exp_layout.addWidget(self.tree, 1)
 
         left_layout.addWidget(self.tree_expanded_container, 1)
@@ -163,7 +165,9 @@ class FileStructureView(QWidget):
         self.lbl_path.setWordWrap(True)
         self.lbl_path.setMinimumWidth(0)
         self.lbl_path.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_path.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
         self.lbl_path.setStyleSheet("font-weight: 600; font-family: monospace;")
         path_row.addWidget(self.lbl_path, 1)
 
@@ -178,12 +182,16 @@ class FileStructureView(QWidget):
         self.lbl_summary.setWordWrap(True)
         self.lbl_summary.setMinimumWidth(0)
         self.lbl_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_summary.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
         meta_layout.addWidget(self.lbl_summary)
 
         # Attributes table
         self.attr_table = QTableWidget(0, 2)
         self.attr_table.setMinimumSize(0, 0)
+        self.attr_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.attr_table.setAlternatingRowColors(True)
         self.attr_table.setHorizontalHeaderLabels(["Attribute Name", "Value"])
         self.attr_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.attr_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -248,6 +256,8 @@ class FileStructureView(QWidget):
         tbl_layout.setContentsMargins(6, 6, 6, 6)
         self.data_table = QTableWidget()
         self.data_table.setMinimumSize(0, 0)
+        self.data_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.data_table.setAlternatingRowColors(True)
         tbl_layout.addWidget(self.data_table)
         self.prev_tabs.addTab(tab_table, "Spreadsheet Table")
 
@@ -454,6 +464,24 @@ class FileStructureView(QWidget):
             self._owns_reader = False
         self._pending_root_expand = False
 
+    def clear_view(self) -> None:
+        """Reset tree and all node detail / preview panels to empty state."""
+        self.close()
+        self._reduced_previews = {}
+        self._current_node = None
+        self.tree.clear()
+        self.lbl_path.setText("Select a node from the hierarchy tree to view details.")
+        self.lbl_summary.setText("")
+        self.attr_table.setRowCount(0)
+        self.plot_widget.clear()
+        self.plot_widget.setVisible(True)
+        self.text_preview.clear()
+        self.text_preview.setVisible(False)
+        self.lbl_stats.setText("")
+        self.data_table.clear()
+        self.data_table.setRowCount(0)
+        self.data_table.setColumnCount(0)
+
     def _collapse_all(self) -> None:
         self.tree.collapseAll()
 
@@ -540,14 +568,37 @@ class FileStructureView(QWidget):
         self._current_node = node
         self._display_node(node)
 
+    def _on_current_item_changed(self, current: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None) -> None:
+        if current is None:
+            return
+        node: NodeInfo = current.data(0, Qt.ItemDataRole.UserRole)
+        if node is None or node == self._current_node:
+            return
+        if self.reader is None and not self._reduced_previews:
+            return
+        self._current_node = node
+        self._display_node(node)
+
     def _copy_current_path(self) -> None:
         if self._current_node is not None:
             QApplication.clipboard().setText(self._current_node.path)
 
+    def _ensure_tree_materialized(self, item: QTreeWidgetItem | None) -> None:
+        """Recursively replace lazy 'Loading...' placeholders so search inspects the whole HDF5 tree."""
+        if item is None or self.reader is None:
+            return
+        if item.childCount() == 1 and item.child(0).data(0, Qt.ItemDataRole.UserRole) is None and "Loading..." in item.child(0).text(0):
+            self._on_item_expanded(item)
+        for i in range(item.childCount()):
+            self._ensure_tree_materialized(item.child(i))
+
     def _on_search_text_changed(self, text: str) -> None:
         query = text.strip().lower()
-        if query and self._pending_root_expand and self.reader is not None:
-            self._expand_root_items()
+        if query and self.reader is not None:
+            if self._pending_root_expand:
+                self._expand_root_items()
+            for i in range(self.tree.topLevelItemCount()):
+                self._ensure_tree_materialized(self.tree.topLevelItem(i))
         if not query:
             for i in range(self.tree.topLevelItemCount()):
                 self._filter_tree_item(self.tree.topLevelItem(i), "")
@@ -566,11 +617,11 @@ class FileStructureView(QWidget):
             return True
 
         node: NodeInfo = item.data(0, Qt.ItemDataRole.UserRole)
-        match_self = False
-        if node is not None:
-            match_self = query in node.name.lower() or query in node.path.lower()
-        else:
-            match_self = query in item.text(0).lower()
+        if node is None:
+            # Never match dummy 'Loading...' placeholder rows
+            item.setHidden(True)
+            return False
+        match_self = query in node.name.lower() or query in node.path.lower()
 
         match_child = False
         for i in range(item.childCount()):
@@ -631,15 +682,26 @@ class FileStructureView(QWidget):
                 return
             _, prev = entry
 
+        stats_parts: list[str] = []
         if prev.stats:
-            stats_str = f"Min: {prev.stats.get('min', 0):.4g}  |  Max: {prev.stats.get('max', 0):.4g}  |  Mean: {prev.stats.get('mean', 0):.4g}"
-            self.lbl_stats.setText(stats_str)
+            stats_parts.append(
+                f"Min: {prev.stats.get('min', 0):.4g}  |  Max: {prev.stats.get('max', 0):.4g}  |  Mean: {prev.stats.get('mean', 0):.4g}"
+            )
+        if prev.truncated and prev.text:
+            stats_parts.append(prev.text)
+        elif prev.truncated:
+            stats_parts.append("(truncated preview)")
 
         # Visual preview
-        if prev.text and prev.data is None:
+        is_empty_or_scalar = (
+            prev.data is None
+            or prev.data.size == 0
+            or (prev.shape == () and prev.text is not None)
+        )
+        if is_empty_or_scalar:
             self.plot_widget.setVisible(False)
             self.text_preview.setVisible(True)
-            self.text_preview.setText(prev.text)
+            self.text_preview.setText(prev.text or "(empty dataset)")
         elif prev.data is not None and prev.data.size > 0:
             self.text_preview.setVisible(False)
             self.plot_widget.setVisible(True)
@@ -691,28 +753,30 @@ class FileStructureView(QWidget):
                 if self.chk_log_y.isChecked():
                     img_data = np.log10(np.maximum(img_data, 1.0))
                 img.setImage(img_data)
-                # Default colormap: turbo (safe)
                 img.setColorMap(get_safe_colormap("turbo"))
                 self.plot_widget.addItem(img)
                 self.plot_widget.setLabel("bottom", "X Pixel", color=text_color)
                 self.plot_widget.setLabel("left", "Y Pixel", color=text_color)
 
-            apply_plot_theme(self.plot_widget, self.is_dark_mode)
+            apply_plot_theme(self.plot_widget, self.is_dark_mode, font_size_pt=getattr(self, "_plot_font_size", None))
 
         # Tabular data preview
         if prev.data is not None and prev.data.size > 0:
-            self._populate_table_preview(prev.data)
+            trunc_note = self._populate_table_preview(prev.data)
+            if trunc_note and not prev.truncated:
+                stats_parts.append(trunc_note)
             if self.reader is None and "columns" in attrs:
                 col_headers = [c.strip() for c in attrs["columns"].split(",") if c.strip()]
                 if len(col_headers) == self.data_table.columnCount():
                     self.data_table.setHorizontalHeaderLabels(col_headers)
+        self.lbl_stats.setText("  |  ".join(stats_parts))
 
     def _on_log_toggled(self) -> None:
         if self._current_node is not None:
             self._display_node(self._current_node)
 
-    def _populate_table_preview(self, data: np.ndarray, max_rows: int = 500, max_cols: int = 30) -> None:
-        """Populate spreadsheet table preview with data array."""
+    def _populate_table_preview(self, data: np.ndarray, max_rows: int = 500, max_cols: int = 30) -> str:
+        """Populate spreadsheet table preview with data array; return truncation note if clipped."""
         if data.ndim == 1:
             n_rows = min(len(data), max_rows)
             self.data_table.setRowCount(n_rows)
@@ -723,6 +787,8 @@ class FileStructureView(QWidget):
                 val = data[r]
                 val_str = f"{val:.6g}" if isinstance(val, (int, float, np.floating)) else str(val)
                 self.data_table.setItem(r, 1, QTableWidgetItem(val_str))
+            if len(data) > max_rows:
+                return f"Table showing first {n_rows} of {len(data)} rows"
         elif data.ndim == 2:
             n_rows = min(data.shape[0], max_rows)
             n_cols = min(data.shape[1], max_cols)
@@ -734,3 +800,6 @@ class FileStructureView(QWidget):
                     val = data[r, c]
                     val_str = f"{val:.5g}" if isinstance(val, (int, float, np.floating)) else str(val)
                     self.data_table.setItem(r, c, QTableWidgetItem(val_str))
+            if data.shape[0] > max_rows or data.shape[1] > max_cols:
+                return f"Table showing {n_rows}×{n_cols} of {data.shape[0]}×{data.shape[1]}"
+        return ""
