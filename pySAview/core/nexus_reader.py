@@ -213,26 +213,72 @@ def _integrate_roi_gzip_parallel(dataset: h5py.Dataset, bounds, cancelled) -> np
     return counts
 
 
+def _normalize_root_group(root_group: str | None) -> str:
+    """Normalize an HDF5 subgroup root path (``'/'`` for file root, else ``'/a/b'``)."""
+    if root_group is None:
+        return "/"
+    parts = [part for part in str(root_group).strip().split("/") if part]
+    if any(part == ".." for part in parts):
+        raise ValueError(f"Invalid root_group path: {root_group!r}")
+    return "/" + "/".join(parts) if parts else "/"
+
+
 class NexusReader:
-    """Read-only lazy accessor for NeXus (.nxs) files."""
+    """Read-only lazy accessor for NeXus (.nxs) files or embedded session HDF5 subgroups."""
 
     _DETECTOR_PATH = "entry0/data_scan/detector_data/data"
 
-    def __init__(self, path: str | Path, *, cancelled=None) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        cancelled=None,
+        root_group: str = "/",
+    ) -> None:
         self._cancelled = cancelled or (lambda: False)
         self.path = Path(path)
+        self.root_group: str = _normalize_root_group(root_group)
+        self._file: h5py.File | None = None
+        self._root: h5py.Group | None = None
+        self._detector_ds: h5py.Dataset | None = None
+        self._detector_ds_checked: bool = False
+        self._open_handle()
+
+    def _open_handle(self) -> None:
         if not self.path.exists():
             raise FileNotFoundError(f"File not found: {self.path}")
         try:
-            self._file: h5py.File | None = h5py.File(self.path, "r", locking=False)
+            fh: h5py.File = h5py.File(self.path, "r", locking=False)
         except TypeError:
-            self._file = h5py.File(self.path, "r")
-        self._detector_ds: h5py.Dataset | None = None
-        self._detector_ds_checked: bool = False
+            fh = h5py.File(self.path, "r")
+        self._file = fh
+        if self.root_group == "/":
+            self._root = fh
+        else:
+            if self.root_group not in fh:
+                self.close()
+                raise KeyError(f"Root group '{self.root_group}' not found in '{self.path}'")
+            obj = fh[self.root_group]
+            if not isinstance(obj, h5py.Group):
+                self.close()
+                raise TypeError(f"Root path '{self.root_group}' in '{self.path}' is not an HDF5 Group")
+            self._root = obj
+        self._detector_ds = None
+        self._detector_ds_checked = False
+
+    def reopen(self, path: str | Path | None = None, *, root_group: str | None = None) -> None:
+        """Close and reopen the underlying read-only HDF5 handle (e.g. after atomic session replace)."""
+        new_path = Path(path) if path is not None else self.path
+        new_root = _normalize_root_group(root_group if root_group is not None else self.root_group)
+        self.close()
+        self.path = new_path
+        self.root_group = new_root
+        self._open_handle()
 
     def close(self) -> None:
         self._detector_ds = None
         self._detector_ds_checked = False
+        self._root = None
         if self._file is not None:
             try:
                 self._file.close()
@@ -240,11 +286,39 @@ class NexusReader:
                 pass
             self._file = None
 
+    @property
+    def root(self) -> h5py.Group:
+        """Logical root HDF5 group (the file root or the configured ``root_group`` subgroup)."""
+        if self._file is None or self._root is None:
+            raise RuntimeError(f"NeXus file '{self.path}' is closed")
+        return self._root
+
+    def _resolve_node(self, h5path: str) -> h5py.Group | h5py.Dataset:
+        """Resolve a logical path (rooted at ``'/'``) relative to ``self.root``."""
+        root = self.root
+        parts = [part for part in str(h5path).strip().split("/") if part]
+        if any(part == ".." for part in parts):
+            raise KeyError(f"Invalid HDF5 path: {h5path!r}")
+        if not parts:
+            return root
+        return root["/".join(parts)]
+
+    def _to_logical_path(self, full_name: str) -> str:
+        """Strip ``self.root_group`` prefix so external callers always see logical ``'/'`` paths."""
+        if self.root_group == "/":
+            return full_name
+        if full_name == self.root_group:
+            return "/"
+        prefix = self.root_group + "/"
+        if full_name.startswith(prefix):
+            return "/" + full_name[len(prefix):]
+        return full_name
+
     def _get_detector_dataset(self) -> h5py.Dataset | None:
         """Return cached read-only detector 3D dataset handle (or None)."""
-        f = self.file
+        root = self.root
         if not self._detector_ds_checked:
-            ds = f.get(self._DETECTOR_PATH)
+            ds = root.get(self._DETECTOR_PATH)
             self._detector_ds = ds if isinstance(ds, h5py.Dataset) else None
             self._detector_ds_checked = True
         return self._detector_ds
@@ -263,7 +337,7 @@ class NexusReader:
 
     def list_children(self, h5path: str = "/") -> list[NodeInfo]:
         """List immediate child nodes under group h5path, sorted groups first, then datasets."""
-        obj = self.file[h5path] if h5path != "/" else self.file
+        obj = self._resolve_node(h5path)
         if not isinstance(obj, h5py.Group):
             return []
 
@@ -272,10 +346,11 @@ class NexusReader:
 
         for name, sub in obj.items():
             sub_attrs = {k: decode_attr_str(v) for k, v in sub.attrs.items()}
+            logical_path = self._to_logical_path(sub.name)
             if isinstance(sub, h5py.Group):
                 groups.append(
                     NodeInfo(
-                        path=sub.name,
+                        path=logical_path,
                         name=name,
                         kind="group",
                         n_children=len(sub),
@@ -285,7 +360,7 @@ class NexusReader:
             elif isinstance(sub, h5py.Dataset):
                 datasets.append(
                     NodeInfo(
-                        path=sub.name,
+                        path=logical_path,
                         name=name,
                         kind="dataset",
                         shape=sub.shape,
@@ -299,20 +374,21 @@ class NexusReader:
         return groups + datasets
 
     def get_node_info(self, h5path: str) -> NodeInfo:
-        """Get NodeInfo for an arbitrary path."""
-        obj = self.file[h5path]
-        name = h5path.rstrip("/").split("/")[-1] or "/"
+        """Get NodeInfo for an arbitrary logical path."""
+        obj = self._resolve_node(h5path)
+        logical_path = self._to_logical_path(obj.name)
+        name = logical_path.rstrip("/").split("/")[-1] or "/"
         attrs = {k: decode_attr_str(v) for k, v in obj.attrs.items()}
         if isinstance(obj, h5py.Group):
             return NodeInfo(
-                path=obj.name,
+                path=logical_path,
                 name=name,
                 kind="group",
                 n_children=len(obj),
                 attrs=attrs,
             )
         return NodeInfo(
-            path=obj.name,
+            path=logical_path,
             name=name,
             kind="dataset",
             shape=obj.shape,
@@ -321,16 +397,17 @@ class NexusReader:
         )
 
     def get_attributes(self, h5path: str) -> dict[str, str]:
-        """Return decoded attributes dictionary for the given path."""
-        obj = self.file[h5path]
+        """Return decoded attributes dictionary for the given logical path."""
+        obj = self._resolve_node(h5path)
         return {k: decode_attr_str(v) for k, v in obj.attrs.items()}
 
     def read_preview(self, h5path: str, max_elements: int = 150_000) -> DatasetPreview:
-        """Safely fetch a preview of the dataset at h5path."""
-        ds = self.file[h5path]
+        """Safely fetch a preview of the dataset at logical path h5path."""
+        ds = self._resolve_node(h5path)
         if not isinstance(ds, h5py.Dataset):
             raise TypeError(f"Path '{h5path}' is a Group, not a Dataset.")
 
+        logical_path = self._to_logical_path(ds.name)
         shape = ds.shape
         dtype_str = str(ds.dtype)
         attrs = {k: decode_attr_str(v) for k, v in ds.attrs.items()}
@@ -347,7 +424,7 @@ class NexusReader:
             else:
                 text_preview = str(decoded)
             return DatasetPreview(
-                path=ds.name,
+                path=logical_path,
                 shape=shape,
                 dtype=dtype_str,
                 data=None,
@@ -359,7 +436,7 @@ class NexusReader:
 
         if ds.size == 0:
             return DatasetPreview(
-                path=ds.name,
+                path=logical_path,
                 shape=shape,
                 dtype=dtype_str,
                 data=np.array([]),
@@ -373,7 +450,7 @@ class NexusReader:
         if ds.size == 1:
             val = ds[()].item()
             return DatasetPreview(
-                path=ds.name,
+                path=logical_path,
                 shape=shape,
                 dtype=dtype_str,
                 data=np.array([val]),
@@ -397,7 +474,7 @@ class NexusReader:
             except Exception:
                 pass
             return DatasetPreview(
-                path=ds.name,
+                path=logical_path,
                 shape=shape,
                 dtype=dtype_str,
                 data=arr,
@@ -428,7 +505,7 @@ class NexusReader:
                 pass
 
         return DatasetPreview(
-            path=ds.name,
+            path=logical_path,
             shape=shape,
             dtype=dtype_str,
             data=arr,
@@ -450,7 +527,7 @@ class NexusReader:
 
     def get_detector_roi(self) -> tuple[float, float, float, float] | None:
         """Get (roi_x0, roi_x1, roi_y0, roi_y1) if present in SUPERADAM/Detector1."""
-        det = self.file.get("entry0/SUPERADAM/Detector1")
+        det = self.root.get("entry0/SUPERADAM/Detector1")
         if det is None:
             return None
         try:
@@ -464,7 +541,7 @@ class NexusReader:
 
     def get_virtual_slit_widths(self) -> tuple[float, float] | None:
         """Read scalar horizontal slit openings ``(s1h, s2h)`` in mm from ``SUPERADAM/VirtualSlit``."""
-        vs = self.file.get("entry0/SUPERADAM/VirtualSlit")
+        vs = self.root.get("entry0/SUPERADAM/VirtualSlit")
         if not isinstance(vs, h5py.Group):
             return None
         try:
@@ -490,6 +567,7 @@ class NexusReader:
             y_range=y_range,
             cancelled=self._cancelled,
             source_path=str(self.path),
+            root_group=self.root_group,
         )
 
     def compute_full_scan_roi(
@@ -569,14 +647,14 @@ class NexusReader:
             skip_first_n=skip_first_n,
         )
 
-    def parse_scan(self) -> ScanData:
+    def parse_scan(self, *, compute_roi: bool = True) -> ScanData:
         """Parse complete scan data: metadata, scanned variables, motors."""
         if self._cancelled():
             raise InterruptedError("File loading cancelled")
-        f = self.file
-        entry = f.get("entry0")
+        root = self.root
+        entry = root.get("entry0")
         if entry is None:
-            entry = f[next(iter(f.keys()))]
+            entry = root[next(iter(root.keys()))]
 
         # 1. Metadata
         def _read_ds_scalar(ds: Any, default: Any = None) -> Any:
@@ -677,7 +755,7 @@ class NexusReader:
                     if err_ds is not None:
                         error_data = np.asarray(err_ds[()], dtype=float)
                         if error_data.shape != raw_data.shape:
-                            raise ValueError(f"{sv.name}/{error_key} does not match scan data shape")
+                            raise ValueError(f"{self._to_logical_path(sv.name)}/{error_key} does not match scan data shape")
                         if error_key == "errors":
                             error_data = np.where(error_data >= 0, error_data**2, np.nan)
                         variances = error_data
@@ -742,7 +820,7 @@ class NexusReader:
 
             written_mask = _written_frames(det_ds)
 
-        if has_det and roi:
+        if compute_roi and has_det and roi:
             roi_counts = self.compute_full_scan_roi(roi)
             if roi_counts is not None:
                 variables["ROI_Counts"] = ScanVariable(
@@ -766,6 +844,7 @@ class NexusReader:
             red_params.bkg_x_bounds = (bx0, bx1)
             red_params.bkg_roi_bounds = (bx0, bx1, float(roi[2]), float(roi[3]))
 
+        is_subgrouped = self.root_group != "/"
         return ScanData(
             file_path=str(self.path),
             metadata=meta,
@@ -778,4 +857,6 @@ class NexusReader:
             reduction_params=red_params,
             slit_defaults=slit_defaults,
             written_frames=written_mask,
+            nexus_root_group=self.root_group if is_subgrouped else "",
+            nexus_source_path=str(self.path) if is_subgrouped else "",
         )

@@ -50,6 +50,7 @@ class OffSpecularMap:
     row_bounds: np.ndarray  # (n_frames, 2) clipped half-open displayed rows [iy0, iy1) per frame
     source_path: str = ""
     written: np.ndarray | None = None  # per-frame: chunk stored in the file (None = all)
+    root_group: str = ""
 
     @property
     def y_bounds(self) -> tuple[int, int]:
@@ -151,9 +152,24 @@ def _integrate_gzip_frames_parallel(dataset, row_bounds, cancelled, progress) ->
     return counts
 
 
+def _normalize_root_group(root_group: str | None) -> str:
+    """Normalize optional HDF5 subgroup prefix (``''`` for file root, else ``'/a/b'``)."""
+    if root_group is None:
+        return ""
+    parts = [part for part in str(root_group).strip().split("/") if part]
+    if any(part == ".." for part in parts):
+        raise ValueError(f"Invalid root_group path: {root_group!r}")
+    return "/" + "/".join(parts) if parts else ""
+
+
 def compute_off_specular_map(dataset, y_range=None, *, cancelled=None, progress=None, source_path="",
-                             parallel=True) -> OffSpecularMap:
+                             parallel=True, root_group="/") -> OffSpecularMap:
     """Chunked integration of an HDF5 (or array) detector volume over displayed Y.
+
+    ``dataset`` may be a 3D array/``h5py.Dataset``, an open ``h5py.File`` or
+    ``h5py.Group``, or a file path (``str`` / ``os.PathLike``). When a path or
+    HDF5 container is supplied, the detector volume is located at
+    ``DETECTOR_PATH`` relative to ``root_group`` (default ``'/'``).
 
     ``y_range`` is None (full height), one (y0, y1) window for every frame, or
     a sequence of per-frame windows (e.g. a tracked ROI whose Y bounds vary).
@@ -161,6 +177,47 @@ def compute_off_specular_map(dataset, y_range=None, *, cancelled=None, progress=
     (``parallel=False`` forces the plain h5py path, used to cross-check).
     """
     cancelled = cancelled or (lambda: False)
+    norm_root = _normalize_root_group(root_group)
+
+    if isinstance(dataset, (str, os.PathLike)):
+        import h5py
+
+        file_path = os.fspath(dataset)
+        try:
+            handle = h5py.File(file_path, "r", locking=False)
+        except TypeError:
+            handle = h5py.File(file_path, "r")
+        with handle:
+            return compute_off_specular_map(
+                handle,
+                y_range=y_range,
+                cancelled=cancelled,
+                progress=progress,
+                source_path=source_path or str(file_path),
+                parallel=parallel,
+                root_group=root_group,
+            )
+
+    if not isinstance(dataset, np.ndarray):
+        try:
+            import h5py
+        except ImportError:  # pragma: no cover - h5py is a hard dependency
+            h5py = None
+        if h5py is not None and isinstance(dataset, h5py.Group):
+            grp = dataset
+            if norm_root:
+                rel_root = norm_root.lstrip("/")
+                if rel_root not in dataset:
+                    raise KeyError(f"Root group '{norm_root}' not found in HDF5 container")
+                sub = dataset[rel_root]
+                if not isinstance(sub, h5py.Group):
+                    raise TypeError(f"Path '{norm_root}' is not an HDF5 Group")
+                grp = sub
+            ds = grp.get(DETECTOR_PATH)
+            if not isinstance(ds, h5py.Dataset):
+                raise ValueError("No 2D detector data in this file")
+            dataset = ds
+
     if dataset.ndim != 3:
         raise ValueError("Detector data must be a 3D (frame, x, y) volume")
     n_frames, nx, ny = dataset.shape
@@ -168,7 +225,7 @@ def compute_off_specular_map(dataset, y_range=None, *, cancelled=None, progress=
     if parallel and _supports_parallel_gzip(dataset):
         counts = _integrate_gzip_frames_parallel(dataset, row_bounds, cancelled, progress)
         return OffSpecularMap(counts=counts, row_bounds=row_bounds, source_path=str(source_path),
-                              written=_written_frames(dataset))
+                              written=_written_frames(dataset), root_group=norm_root)
     counts = np.zeros((n_frames, nx), dtype=float)
     if np.any(row_bounds != row_bounds[0]):
         for i, (a, b) in enumerate(row_bounds):
@@ -179,7 +236,7 @@ def compute_off_specular_map(dataset, y_range=None, *, cancelled=None, progress=
             if progress is not None:
                 progress(i + 1, n_frames)
         return OffSpecularMap(counts=counts, row_bounds=row_bounds, source_path=str(source_path),
-                              written=_written_frames(dataset))
+                              written=_written_frames(dataset), root_group=norm_root)
     iy0, iy1 = (int(v) for v in row_bounds[0])
     if iy1 > iy0:
         itemsize = getattr(getattr(dataset, "dtype", None), "itemsize", 8)
@@ -194,7 +251,7 @@ def compute_off_specular_map(dataset, y_range=None, *, cancelled=None, progress=
             if progress is not None:
                 progress(stop, n_frames)
     return OffSpecularMap(counts=counts, row_bounds=row_bounds, source_path=str(source_path),
-                          written=_written_frames(dataset))
+                          written=_written_frames(dataset), root_group=norm_root)
 
 
 def log_display(values: np.ndarray) -> np.ndarray:

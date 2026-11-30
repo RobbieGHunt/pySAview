@@ -26,10 +26,51 @@ def test_output_guard_blocks_sources_and_hardlinks(tmp_path):
     source.write_bytes(b"counts")
     alias = tmp_path / "export.csv"
     alias.hardlink_to(source)
-    for target in (source, alias, tmp_path / "other.NXS"):
+    for target in (source, alias, tmp_path / "other.NXS", tmp_path / "session.pysaview.h5"):
         with pytest.raises(ValueError):
             validate_output_path(target, [source])
     assert validate_output_path(tmp_path / "safe.csv", [source]).name == "safe.csv"
+
+
+def test_output_guard_allow_session_permits_only_compound_extension(tmp_path):
+    raw_nxs = tmp_path / "005572.nxs"
+    raw_nxs.write_bytes(b"nexus")
+    raw_dat = tmp_path / "005560_uu.dat"
+    raw_dat.write_bytes(b"dat")
+    hardlink_session = tmp_path / "alias.pysaview.h5"
+    hardlink_session.hardlink_to(raw_nxs)
+
+    # Default allow_session=False rejects .pysaview.h5
+    with pytest.raises(ValueError):
+        validate_output_path(tmp_path / "work.pysaview.h5", [raw_nxs, raw_dat])
+
+    # allow_session=True accepts .pysaview.h5 (case-insensitive) when distinct from sources
+    ok = validate_output_path(tmp_path / "work.pysaview.h5", [raw_nxs, raw_dat], allow_session=True)
+    assert ok.name == "work.pysaview.h5"
+    ok_upper = validate_output_path(tmp_path / "WORK.PYSAVIEW.H5", [raw_nxs, raw_dat], allow_session=True)
+    assert ok_upper.name == "WORK.PYSAVIEW.H5"
+
+    # allow_session=True still blocks plain .h5, .nxs, .nexus, .hdf5, .hdf, bare extension,
+    # and any collision (direct or hardlink) with source_paths.
+    for blocked in (
+        tmp_path / "plain.h5",
+        tmp_path / "other.nxs",
+        tmp_path / "other.nexus",
+        tmp_path / "other.hdf5",
+        tmp_path / "other.hdf",
+        tmp_path / ".pysaview.h5",
+        raw_nxs,
+        raw_dat,
+        hardlink_session,
+    ):
+        with pytest.raises(ValueError):
+            validate_output_path(blocked, [raw_nxs, raw_dat], allow_session=True)
+
+    # Direct collision with a .pysaview.h5 explicitly in source_paths is also rejected.
+    existing_session = tmp_path / "existing.pysaview.h5"
+    existing_session.write_bytes(b"session")
+    with pytest.raises(ValueError):
+        validate_output_path(existing_session, [existing_session], allow_session=True)
 
 
 def test_working_roi_is_independent_for_each_scan(qtbot):

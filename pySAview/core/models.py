@@ -190,6 +190,15 @@ class ScanData:
     reduced_info: ReducedScanInfo | None = None
     source_files: list[str] = field(default_factory=list)
     display_name: str = ""
+    # Optional HDF5 subgroup prefix and backing session path when loaded from a
+    # self-contained .pysaview.h5 session file (empty for standard standalone files).
+    nexus_root_group: str = ""
+    nexus_source_path: str = ""
+
+    @property
+    def hdf5_backing_path(self) -> str:
+        """Readable HDF5 file path (embedded session file if set, else ``file_path``)."""
+        return self.nexus_source_path or self.file_path
 
     def all_source_paths(self) -> list[str]:
         """Return every backing read-only source file path for this scan."""
