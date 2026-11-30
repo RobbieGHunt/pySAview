@@ -99,24 +99,29 @@ recorded θ/2θ have a small misalignment. In the example scans the direct-beam
 line extrapolates to about 6 px (≈0.05°) below the specular peak at 2θ = 0,
 consistent with such an offset.
 
-The mapping from pixel to angle is linear, which is the form the calibration
-fits. In the example scans the detector covers about −3° to +5.4° around x₀;
-over that range the linear mapping differs from flat-detector atan geometry by
-at most ~0.006°, less than one pixel (0.0082°). Fitting the direct beam with atan geometry instead does not reduce the residuals,
-so the data cannot tell the two apart.
+In **Transmitted-beam fit** (`mode="direct_beam"`, default) mode, the mapping from
+pixel to angle is linear — the exact form the direct-beam calibration fits — whereas
+**pySAred geometry** (`mode="pysared"`) uses the flat-detector `arctan` mapping above.
+In the example scans the detector covers about −3° to +5.4° around x₀; over that range
+the linear mapping differs from flat-detector `arctan` geometry by at most ~0.006°,
+less than one pixel (0.0082°). Fitting the direct beam with `arctan` geometry instead
+does not reduce the residuals, so the data cannot tell the two apart.
 
 ## Sample curvature and background ROI overlay
 
 Per-scan **Sample curvature** (`γ`, in radians, default `0.0`, following pySAred 1.5.3)
 can be adjusted directly in **2D Map** (synced bidirectionally with
-**Scan Charts ▸ Reduction**). Shearing is applied non-destructively per spin state
-inside the signal ROI columns (and independently inside the background ROI columns
-when enabled); resetting `γ = 0` restores the exact uncorrected map. Automatic colour-bar
-levels are anchored to the uncurved (`γ = 0`) baseline (and any manual colour-bar range is
-preserved during curvature adjustment) so fractional interpolated edge counts never cause
-the palette scale to jump. Enable **ROI-summed profile** in the cuts panel to watch Kiessig
-fringes sharpen live as `γ` is tuned. When background ROI subtraction is active, dashed
-cyan lines mark the background ROI boundaries on the map. See [Data reduction](reduction.md).
+**Scan Charts ▸ Reduction**). Shearing and linear regridding are applied non-destructively
+per spin state (`Flipper1`, or all 4 `(Flipper1, Flipper2)` channels `uu`, `ud`, `dd`,
+`du` when `Flipper2` is active) inside the signal ROI columns — and independently inside
+the background ROI columns when enabled; resetting `γ = 0` restores the exact uncorrected
+map. Sample curvature requires a fixed Signal ROI and is skipped with a notice when a
+per-frame tracked ROI is active. Automatic colour-bar levels are anchored to the uncurved
+(`γ = 0`) baseline (and any manual colour-bar range is preserved during curvature
+adjustment) so fractional interpolated edge counts never cause the palette scale to jump.
+Enable **ROI-summed profile** in the cuts panel to watch Kiessig fringes sharpen live as
+`γ` is tuned. When background ROI subtraction is active, dashed cyan lines mark the
+background ROI boundaries on the map. See [Data reduction](reduction.md).
 
 ## Display smoothing (`α_i vs α_f` and `Qx vs Qz`)
 
@@ -128,12 +133,15 @@ exact analytic inverse `(Qx, Qz) → (α_i, α_f) → (frame, pixel)`. This elim
 rectangular boxing artifacts at every zoom level.
 
 When the radius `σ > 0 px` (default `1.0 px`, range `0.0–4.0 px`), a separable
-edge-preserving **bilateral filter** is applied in display (`log₁₀`) space before
-re-binning: noisy regions of similar log-intensity are smoothed without linear-space
-blooming across sharp specular ridges, Kiessig fringes, or Bragg sheets (`σ = 0.0 px`
-applies pure bilinear re-binning with no denoising). Colour-bar levels remain anchored to
-the unsmoothed baseline, and all numerical data (`_norm`, cursor readouts, 1D cuts, and
-exported tables) remain strictly exact and unsmoothed.
+edge-preserving **bilateral filter** is applied in **display space** before re-binning —
+in `log₁₀` space when **Log Scale** is active, and in linear space when **Log Scale** is
+off or in Spin Asymmetry mode: noisy regions of similar display intensity are smoothed
+without linear-space blooming across sharp specular ridges, Kiessig fringes, or Bragg
+sheets (`σ = 0.0 px` applies pure bilinear re-binning with no denoising). Colour-bar
+levels remain anchored to the unsmoothed baseline. **Smooth** is strictly display-only:
+all numerical data (`_norm`, cursor readouts, 1D cuts, and exported tab-delimited tables)
+remain strictly exact and unsmoothed. Exporting a map **image** while Smooth is active
+saves the rasterized smooth viewport-resampled output matching what is shown on screen.
 
 **Sample-to-detector distance.** In **Transmitted-beam fit** mode no distance is
 needed or entered: Δ is measured directly in degrees per pixel, and α_f, Qx and
@@ -171,22 +179,40 @@ for backward compatibility):
   iso-contours.
 * `normalization.py` — 1D and 2D count normalization with exact Garwood /
   Clopper–Pearson Poisson intervals and first-order uncertainty propagation.
-* `polarization.py` — spin-state selection, 1D flipper splitting, angle-matched
-  `u`/`d` pairing, pooled `u + d` sum maps, and spin asymmetry.
+* `polarization.py` — 2-channel (`Flipper1`) and 4-channel (`Flipper1` + `Flipper2`:
+  `uu`, `ud`, `dd`, `du`) spin-state selection, 1D flipper splitting, angle-matched
+  NSF (`u`/`d` or `uu`/`dd`) and SF (`ud`/`du`) pairing, pooled channel sum maps, and
+  spin asymmetry.
 
 ## Display and checks
 
-* Each frame is drawn as its own strip of pixel cells at its measured θ. The
-  α_i width of a strip extends halfway to the neighbouring θ values and only
-  affects the display. Counts are never interpolated or regridded. Frames at a
-  repeated θ overlap; the last one is drawn on top, and hover and cuts report
-  that visible frame.
-* The view requires a single spin state, because u and d frames share angles
-  and would overlap. Frames whose detector chunk was never written (for
-  example an aborted scan) are omitted and counted in a notice above the map.
-* **Show fit / reference lines** draws the fitted direct-beam line on the
-  pixel map, and the lines α_f = α_i (specular) and α_f = −α_i (direct beam)
-  on the α map. Data that follow these lines confirm the calibration.
+* In the default exact-cell renderer (with `γ = 0` and **Smooth** off), each frame is
+  drawn as its own strip of pixel cells at its measured θ. The α_i width of a strip
+  extends halfway to the neighbouring θ values and only affects the display; counts are
+  not interpolated or regridded. The two explicit exceptions are **Sample curvature
+  (`γ != 0`)** (reversible per-spin linear regridding inside ROI columns) and **Smooth**
+  display mode (display-only inverse-bilinear re-binning with optional bilateral
+  filtering in `α_i vs α_f` / `Qx vs Qz`). Frames at a repeated θ overlap; the last one
+  is drawn on top, and hover and cuts report that visible frame. The default intensity
+  colormap is **`viridis`** (diverging **`RdBu_r`** for Spin Asymmetry).
+* In angle- and `θ`-mapped views (`X pixel vs θ`, `α_i vs α_f`, `Qx vs Qz`), **All
+  frames** is disallowed on polarized scans because interleaved spin states share angles
+  and would overlap. Instead, **2D Map** supports:
+  * single spin states (`u` or `d` on 2-channel scans; `uu`, `ud`, `dd`, or `du` on
+    4-channel `Flipper2` scans),
+  * pooled channel sums (`u + d`, or 4-channel NSF `uu + dd` and SF `ud + du`), and
+  * spin asymmetry (`(I_u − I_d)/(I_u + I_d)`, or 4-channel NSF `(uu − dd)/(uu + dd)` and
+    SF `(ud − du)/(ud + du)`).
+  Frames whose detector chunk was never written (for example an aborted scan) are omitted
+  and counted in a notice above the map.
+* **Show fit / reference lines** draws the fitted direct-beam line (dotted magenta) on
+  the pixel/θ maps, and the specular line α_f = α_i / Qx = 0 (dash-dot; high-contrast
+  dark slate on Spin Asymmetry maps, white otherwise) plus the direct-beam line α_f = −α_i
+  on the α map. Overlays use distinct pen styles as well as colours (solid yellow Signal
+  ROI, dashed cyan Background ROI, dashed sky horizontal cut, dash-dot rose vertical cut).
+  In **α_i vs α_f** and **Qx vs Qz** modes, unticking **Show fit / reference lines** hides
+  all overlays on the map — including the Signal and Background ROI overlays — for an
+  unobstructed view. Data that follow the reference lines confirm the calibration.
 
 ## Scope and storage
 
@@ -209,35 +235,42 @@ Qx = (2π/λ)(cos α_f − cos α_i)      Qz = (2π/λ)(sin α_f + sin α_i)
 
 These are the formulas pySAred uses. Qx is shown as defined here (pySAred
 plots −Qx), in units of 10⁻³ Å⁻¹ because it is about 100× smaller than Qz;
-the axes are not aspect-locked. Each pixel cell is drawn exactly by mapping
-its four (α_i, α_f) corners to Q, so cells are slightly curved quadrilaterals.
-Nothing is interpolated or regridded. The specular rod lies on Qx = 0 (white
-reference line). The direct beam (α_f = −α_i) collapses to the origin and
-has no reference line in this view.
+the axes are not aspect-locked. In the default exact-cell mode (with `γ = 0` and
+**Smooth** off), each pixel cell is drawn exactly by mapping its four (α_i, α_f)
+corners to Q, so cells are slightly curved quadrilaterals and nothing is interpolated
+or regridded. The specular rod lies on Qx = 0 (dash-dot reference line). The direct
+beam (α_f = −α_i) collapses to the origin and has no reference line in this view.
 
-Drawing ~150 000 cell polygons on every repaint makes panning slow, so the
-cells are rendered once into images. While the view moves, those images are
-only shifted and scaled. About 0.1 s after it stops, the visible region is
-re-rendered at screen resolution from the same cells. Image exports always
-draw the cells directly. This changes the display only, never the values.
+Drawing ~150 000 cell polygons on every repaint makes panning slow, so in exact-cell
+mode (`CachedMeshItem`) the cells are rendered once into images. While the view moves,
+those images are only shifted and scaled. About 0.1 s after it stops, the visible region
+is re-rendered at screen resolution from the same cells. In exact-cell mode, image
+exports always draw the cells directly; when **Smooth** display mode
+(`SmoothResampledMapItem`) is active, image exports save the rasterized smooth
+viewport-resampled output. Neither renderer alters the underlying numerical values.
 
 Cuts follow lines in Q: the horizontal cut is at constant Qz versus Qx, and
 the vertical cut is at constant Qx versus Qz. Each measured point contributes
 the one pixel whose centre lies on the line; points whose detector does not
-reach the line are left out. The readout adds Qx and Qz for the pixel under
-the cursor.
+reach the line are left out. Active 1D cuts (Horizontal, Vertical, and/or
+ROI-summed profile) can be exported directly from the cuts panel as tab-delimited
+text (**Export Cuts (TSV)…**) or copied to the clipboard (**Copy Cut**). The
+readout adds Qx and Qz for the pixel under the cursor.
 
 ## Pooled spin sum and spin asymmetry
 
-Choosing **u + d — Sum of channels** or **Spin asymmetry** pairs each spin-up
-frame (Flipper1 = 1, OFF) with the spin-down frame (0, ON) measured at the same
-θ and 2θ (within 0.002°); unwritten frames are never paired.
+Choosing a pooled sum (**u + d — Sum of channels**, or on 4-channel `Flipper2` scans
+**uu + dd (NSF sum)** / **ud + du (SF sum)**) or **Spin asymmetry** (2-channel `u`/`d`,
+or 4-channel NSF `uu`/`dd` and SF `ud`/`du`) pairs each spin-up frame with its matching
+spin-down partner measured at the same θ and 2θ (within 0.002°): `Flipper1 = 1` (OFF)
+with `0` (ON) on 2-channel scans, `uu` (`1,1`) with `dd` (`0,0`) for NSF, and `ud`
+(`1,0`) with `du` (`0,1`) for SF. Unwritten frames are never paired.
 
-For **u + d — Sum of channels**, counts and exposures are pooled across each
-pair (`N_u + N_d`, `(N_u + N_d) / (t_u + t_d)`, or `(N_u + N_d) / (M_u + M_d)`)
-with first-order Poisson uncertainty from `N_tot = N_u + N_d` and
-`M_tot = M_u + M_d` (or supplied monitor variances `v_Mu + v_Md`). Pairs where
-either frame has an invalid exposure or monitor are excluded as `NaN`.
+For pooled sums, counts and exposures are pooled across each pair (`N_a + N_b`,
+`(N_a + N_b) / (t_a + t_b)`, or `(N_a + N_b) / (M_a + M_b)`) with first-order Poisson
+uncertainty from `N_tot = N_a + N_b` and `M_tot = M_a + M_b` (or supplied monitor
+variances `v_Ma + v_Mb`). Pairs where either frame has an invalid exposure or monitor
+are excluded as `NaN`.
 
 For **Spin asymmetry**, at every pixel
 
@@ -246,36 +279,44 @@ SA = (I_u − I_d) / (I_u + I_d)
 var(SA) = (2 I_d / S²)² var(I_u) + (2 I_u / S²)² var(I_d),   S = I_u + I_d
 ```
 
-where I_u and I_d use the selected normalization. With raw counts, SA assumes
-equal u and d exposure (in the example files the monitor ratio is ≈ 0.99), so
-**Counts / Monitor1** is recommended. Pixels with S ≤ 0 are undefined. Pixels
-with fewer raw counts in u + d than the threshold (default 10) are blanked on
-the map and cuts only; the values themselves are unchanged. The colour scale
-is diverging and symmetric about zero. Log scaling does not apply. The direct
-beam, which does not interact with the sample, shows SA ≈ 0 and is a useful
-check.
+(using `(I_uu, I_dd)` for 4-channel NSF asymmetry or `(I_ud, I_du)` for 4-channel SF
+asymmetry), where the channel intensities use the selected normalization. With raw counts,
+SA assumes equal exposure in both states (in the example files the monitor ratio is
+≈ 0.99), so **Counts / Monitor1** is recommended. Pixels with S ≤ 0 are undefined. Pixels
+with fewer raw counts in the paired sum than the threshold (default 10) are blanked on
+the map and cuts only; the values themselves are unchanged. The colour scale is diverging
+(`RdBu_r`) and symmetric about zero. Log scaling does not apply. The direct beam, which
+does not interact with the sample, shows SA ≈ 0 and is a useful check.
 
 ## Export
 
 **File ▸ Export ▸ Off-Specular Map Data** writes the map exactly as currently
-selected (axes, spin or asymmetry, Y rows, normalization) as tab-delimited text,
-one row per frame and displayed X pixel: `Frame` (0-based; asymmetry adds the
-paired d frame as `PartnerFrame`), `XPixel`, the view's coordinates (θ; α_i and
-α_f; or Qx and Qz in Å⁻¹, at pixel centres), `Value` and its first-order 1σ
-`StdUncertainty`. In the angle views only the drawn frames are written. The
-`#` header records the source file, Y rows, normalization, calibration and
-wavelength. Values are linear and unblanked: the log colour scale and the
-asymmetry low-count threshold are display only. **Off-Specular Map Image**
-(or the toolbar's export button, or right-click ▸ **Export Image…**) saves the
-map as shown as PNG or SVG.
+selected (axes, spin, pooled sum or asymmetry, Y rows, curvature, normalization) as
+tab-delimited text, one row per frame and displayed X pixel: `Frame` (0-based; both
+pooled sum and spin asymmetry modes add the paired partner frame as `PartnerFrame`),
+`XPixel`, the view's coordinates (θ; α_i and α_f; or Qx and Qz in Å⁻¹, at pixel
+centres), `Value` and its first-order 1σ `StdUncertainty`. In the angle views only the
+drawn frames are written. The `#` header records the source file, Y rows, normalization,
+calibration, curvature, and wavelength. Values are linear, unsmoothed, and unblanked:
+the log colour scale, Smooth display mode, and the asymmetry low-count threshold are
+display-only.
+
+**Off-Specular Map Image** (or the toolbar's export button, or right-click ▸ **Export
+Image…**) saves the map as shown as PNG or SVG (exact cells in default mode; rasterized
+viewport-resampled output when Smooth display mode is active).
+
+Active 1D cuts in the cuts panel (Horizontal, Vertical, and/or ROI-summed profile) can be
+saved as tab-delimited text via **Export Cuts (TSV)…** (with `#` metadata headers and
+source-path protection) or copied straight to the clipboard via **Copy Cut**.
 
 Only problems and caveats (a missing channel, omitted frames, raw-count
-asymmetry) appear in the notice line above the map; the controls already show
-what is plotted.
+asymmetry, skipped curvature) appear in the notice line above the map; the controls
+already show what is plotted.
 
 ## Readout
 
-Hovering shows θ, 2θ (and α_f in the α view), the X pixel and the map value
-without uncertainty. Angles are given to the resolution of the scan: the
-fewest decimals that resolve the scan's finest angular step (α_f: the
+Hovering shows θ, 2θ, α_f (in the α and Q views), **Qx and Qz** (in the Qx–Qz view),
+the X pixel, and the map value without uncertainty — including paired raw counts
+`SA ±... (u ... / d ...)` in Spin Asymmetry mode. Angles are given to the resolution of
+the scan: the fewest decimals that resolve the scan's finest angular step (α_f: the
 calibrated step per pixel).

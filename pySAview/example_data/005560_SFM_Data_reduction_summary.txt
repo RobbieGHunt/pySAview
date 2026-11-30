@@ -1,6 +1,6 @@
 pySAred Data reduction Summary
 Generated: 2026-10-20T17:06:24
-Input file: C:/Users/robhu413/OneDrive - Uppsala universitet/UU/TbCo Multilayers/PNR Atmosphere/PNR_5-72-70/in-plane/rawdata_full scans/005560.nxs
+Input file: example_data/005560.nxs
 Reduction mode: Single File Mode reduction
 
 Nomad unpacking:
@@ -17,8 +17,8 @@ Nomad unpacking:
   Monitor source: Monitor1 (monitor)
 
 Output data files:
-  C:/Users/robhu413/OneDrive - Uppsala universitet/UU/TbCo Multilayers/PNR Atmosphere/PNR_5-72-70/in-plane/reduced/005560_uu () SFM.dat
-  C:/Users/robhu413/OneDrive - Uppsala universitet/UU/TbCo Multilayers/PNR Atmosphere/PNR_5-72-70/in-plane/reduced/005560_dd () SFM.dat
+  example_data/005560_uu () SFM.dat
+  example_data/005560_dd () SFM.dat
 
 Instrument and export values:
   Wavelength: 5.183

@@ -33,7 +33,7 @@ mode; it requires monitor counts but not a second division by dwell time.
 ## pySAred 1.5.3 uncertainty convention (Scan Charts)
 
 **Scan Charts** uses the counting-uncertainty and propagation rules from
-`pySAred 1.5.3` (`pySAview/core/reduction.py`):
+`pySAred 1.5.3` (`pySAview/core/reduction/pysared.py`):
 
 1. **Raw count uncertainty**:
    ```
@@ -41,10 +41,12 @@ mode; it requires monitor counts but not a second division by dwell time.
    dI = sqrt(I)     when I > 0
    ```
 2. **Background subtraction** (applied **before** monitor or dwell-time division,
-   for points with `Qz > bkg_skip_qz` and `I_bkg > 0`):
+   for points with `Qz > bkg_skip_qz` and `I_bkg > 0`, with exact pixel-area ratio
+   `k = A_sig / A_bkg`, reducing to `k = 1` when the Signal and Background ROIs have
+   equal pixel area):
    ```
-   dI = sqrt(I + I_bkg)
-   I  = I - I_bkg
+   dI = sqrt(max(I, 0) + k² · I_bkg)
+   I  = I - k · I_bkg
    ```
 3. **Exposure propagation**:
    ```
@@ -60,9 +62,10 @@ mode; it requires monitor counts but not a second division by dwell time.
    When enabled, both `val` and `sigma` are divided by `c₀` and/or `scale_factor`.
 5. **Display Sigma selector**:
    The **Sigma** selector in Scan Charts defaults to **1σ** (matching pySAred 1.5.3)
-   and scales the plotted symmetric bounds to `value ± selected_sigma * sigma` for
-   `1σ`–`6σ`. The numerical `StdUncertainty` table/export column and pySAred `.dat`
-   `dI` column always retain the **1σ** standard uncertainty.
+   and scales the plotted symmetric bounds to `value ± selected_sigma · sigma` for
+   `1σ`–`6σ`. The exported `StdUncertainty` TSV column (shown as `Std uncertainty` in
+   the Scan Charts data table) and the pySAred `.dat` `dI` column always retain the
+   **1σ** standard uncertainty.
 
 Independent supplied variance arrays (`ScanVariable.variance`) override the raw
 count rule using first-order propagation:
@@ -79,23 +82,35 @@ If the selected numerator is `Monitor1` itself, the shared measurement cancels:
 `M/M = 1` (or `r_ref` in reference-rate mode), with zero statistical uncertainty
 for positive valid `M`. It is never treated as two independent observations.
 
-## Exact counting confidence intervals (`core/normalization.py`)
+## Exact counting confidence intervals and 2D Map uncertainty (`core/reduction/normalization.py`)
 
-For standalone statistical analysis and **Off-Specular** normalization,
-`pySAview/core/normalization.py` retains exact Garwood Poisson limits and
-Clopper-Pearson Poisson-ratio limits at Gaussian-equivalent coverage
-`confidence = erf(sigma / sqrt(2))` (`1σ`–`6σ`):
+`pySAview/core/reduction/normalization.py` (re-exported via `pySAview/core/normalization.py`)
+provides both 2D Map first-order normalization and exact discrete-count intervals:
 
-```
-lower = 0                               when N = 0
-lower = 0.5 * chi2.ppf(alpha/2, 2*N)     otherwise
-upper = 0.5 * chi2.isf(alpha/2, 2*(N+1))
-```
+- **2D Map / Off-Specular (`normalize_map`)** computes first-order `1σ` standard
+  uncertainty `sqrt(variance)` per pixel (`var = N` for raw counts, `N / t²` for dwell
+  time, `N / M² + N² · v_M / M⁴` for monitor normalization with `v_M = M` unless
+  supplied).
+- **Exact Garwood & Clopper-Pearson intervals** (`poisson_interval`,
+  `poisson_ratio_interval`, `normalize_signal(..., uncertainty="exact")`) are retained
+  for standalone statistical analysis and regression verification at Gaussian-equivalent
+  coverage `confidence = erf(sigma / sqrt(2))` (`1σ`–`6σ`), evaluated directly via
+  `scipy.special.gammaincinv` and `scipy.special.gammainccinv` (avoiding `scipy.stats`
+  imports while remaining mathematically identical to `0.5 * chi2.ppf` / `0.5 * chi2.isf`):
 
-For independent detector and monitor Poisson counts measured simultaneously,
-conditioning on `N+M` yields a binomial proportion with Clopper-Pearson limits
-transformed via `p/(1-p)`. Exact intervals apply only to finite, nonnegative
-integer, unweighted counts without background subtraction.
+  ```
+  lower = 0                               when N = 0
+  lower = gammaincinv(N, alpha/2)         otherwise   (= 0.5 * chi2.ppf(alpha/2, 2*N))
+  upper = gammainccinv(N + 1, alpha/2)                (= 0.5 * chi2.isf(alpha/2, 2*(N+1)))
+  ```
+
+  For independent detector and monitor Poisson counts measured simultaneously,
+  conditioning on `N + M` yields a binomial proportion whose equal-tailed
+  Clopper-Pearson limits are computed via `scipy.special.betaincinv` and transformed
+  via `p / (1 - p)`. Exact intervals apply only to finite, nonnegative integer,
+  unweighted counts without background subtraction.
+- **Scan Charts** uses the **pySAred 1.5.3** propagated intervals above (scaled by the
+  `1σ`–`6σ` **Sigma** selector) rather than exact Garwood/Clopper-Pearson bounds.
 
 ## Validation and display
 
@@ -141,4 +156,4 @@ ROI bounds are expressed in displayed detector coordinates (`displayed_frame = r
 
 Gaussian-equivalent coverage follows the [normal distribution CDF](https://docs.scipy.org/doc/scipy/tutorial/stats/continuous_norm.html); Poisson limits still use the exact count construction above.
 
-The Sigma selector applies to both exact and propagated display modes. The numerical StandardUncertainty column always retains the 1σ standard uncertainty, while LowerBound/UpperBound and their method describe the selected display width.
+The Sigma selector (`1σ`–`6σ`) applies to both exact intervals (Gaussian-equivalent coverage) and pySAred / first-order propagated bounds. The exported `StdUncertainty` TSV column (shown as `Std uncertainty` in the Scan Charts UI table) always retains the 1σ standard uncertainty, while `LowerBound`/`UpperBound` and the uncertainty method describe the selected display width.

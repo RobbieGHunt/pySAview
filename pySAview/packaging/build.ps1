@@ -1,10 +1,10 @@
-# Build script for SuperADAM NeXus Explorer standalone windowed executable
+# Build script for pySAview standalone windowed executable
 $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent (Split-Path -Parent $ScriptDir)
 
-Write-Host "Building SuperADAM Explorer standalone executable with PyInstaller..." -ForegroundColor Cyan
+Write-Host "Building pySAview standalone executable with PyInstaller..." -ForegroundColor Cyan
 
 # Clean previous build artifacts
 $BuildDir = Join-Path $RootDir "build\pySAview"
