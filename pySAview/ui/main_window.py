@@ -12,14 +12,17 @@ import numpy as np
 from PyQt6.QtCore import QSize, Qt, QSettings, QTimer, pyqtSlot
 from PyQt6.QtGui import QAction, QDragEnterEvent, QDropEvent, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QLabel,
     QMainWindow,
     QProgressDialog,
     QMessageBox,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QStatusBar,
     QTabWidget,
@@ -44,11 +47,22 @@ from pySAview.core.pysared_reader import (
     load_pysared_scan,
     merge_reduced_scans,
 )
+from pySAview.core.session_file import (
+    SESSION_EXTENSION,
+    is_session_path,
+    load_session,
+    save_session as write_session_file,
+)
+from pySAview.core.source_safety import is_session_extension, validate_output_path
 from pySAview.ui.file_loading import FileLoadThread, warm_scipy_special_async
 from pySAview.ui import icons
+from pySAview.ui.flow_layout import refresh_combo_popups
+from pySAview.ui.help_dialogs import QuickGuideDialog, ShortcutsDialog, show_about_dialog
 from pySAview.ui.plot_tools import ExportPreferences, set_export_preferences
 from pySAview.ui.preferences import (
     DEFAULT_AUTO_REFRESH_INTERVAL_S,
+    MAX_RECENT_PATHS,
+    _sanitize_recent_paths,
     capture_control_values,
     restore_preferences,
     save_preferences,
@@ -84,6 +98,13 @@ class MainWindow(QMainWindow):
         self.loaded_readers: dict[str, NexusReader] = {}
         self.loaded_scans: dict[str, Any] = {}
         self.active_file_path: Path | None = None
+        self._active_scan_key: str | None = None
+        self.current_session_path: Path | None = None
+        self._session_dirty: bool = False
+        self._suppress_dirty_tracking: bool = False
+        self.recent_paths: list[str] = []
+        self._quick_guide_dialog: QuickGuideDialog | None = None
+        self._shortcuts_dialog: ShortcutsDialog | None = None
         self.import_directory: Path | None = None
         self._file_snapshots: dict[str, FileSnapshot] = {}
         self.is_dark_mode: bool = False
@@ -101,10 +122,15 @@ class MainWindow(QMainWindow):
         self.settings = settings if settings is not None else QSettings("ILL SuperADAM", "pySAview")
         self.last_load_directory = str(Path.home())
         self._init_ui()
+        self._connect_session_view_dirty_signals()
         install_wheel_focus_guard(self)
         self._default_control_values = capture_control_values(self)
         self._apply_app_theme()
-        restore_preferences(self)
+        self._suppress_dirty_tracking = True
+        try:
+            restore_preferences(self)
+        finally:
+            self._suppress_dirty_tracking = False
 
     @property
     def current_file_path(self) -> Path | None:
@@ -154,8 +180,9 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.view_metadata, "Metadata & Motors")
 
         # Connect session files view signals
-        self.session_files_view.active_file_changed.connect(lambda k: self.set_active_file(Path(k)))
-        self.session_files_view.overlay_selection_changed.connect(self.view_charts.set_overlay_keys)
+        self.session_files_view.active_file_changed.connect(lambda k: self.set_active_file(k))
+        self.session_files_view.overlay_selection_changed.connect(self._on_overlay_selection_changed)
+        self.session_files_view.minimized_changed.connect(self._on_sidebar_minimized_changed)
         self.session_files_view.open_requested.connect(self._on_action_open)
         self.session_files_view.add_requested.connect(self._on_action_add)
         self.session_files_view.close_requested.connect(self.close_active_file)
@@ -163,12 +190,14 @@ class MainWindow(QMainWindow):
         self.session_files_view.refresh_import_folder_requested.connect(self.refresh_import_directory)
         self.session_files_view.clear_import_folder_requested.connect(self.clear_import_directory)
 
-        # Connect interactive ROI, background ROI, and curvature synchronization signals
+        # Connect interactive ROI, background ROI, calibration, and curvature synchronization signals
         self.view_detector.roi_applied.connect(self._on_detector_roi_applied)
         self.view_detector.bkg_roi_changed.connect(self._on_detector_bkg_roi_changed)
         self.view_offspec.curvature_changed.connect(self._on_offspec_curvature_changed)
+        self.view_offspec.calibration_changed.connect(self._on_offspec_calibration_changed)
         self.view_charts.curvature_changed.connect(self._on_charts_curvature_changed)
         self.view_charts.background_toggled.connect(self._on_charts_background_toggled)
+        self.view_charts.reduction_params_changed.connect(self._on_charts_reduction_changed)
         self.view_charts.jump_to_detector_requested.connect(lambda: self.tabs.setCurrentWidget(self.view_detector))
         self.view_charts.jump_to_offspec_requested.connect(lambda: self.tabs.setCurrentWidget(self.view_offspec))
         self.view_charts.spin_axis_font_size.valueChanged.connect(self._on_chart_axis_font_changed)
@@ -192,12 +221,41 @@ class MainWindow(QMainWindow):
 
         # File Menu
         menu_file = menubar.addMenu("&File")
+        menu_file.setToolTipsVisible(True)
 
         self.act_open = QAction("&Open / Add File(s)…", self)
         self.act_open.setShortcut(QKeySequence.StandardKey.Open)
         self.act_open.setToolTip("Open and add scan or reduced file(s) to the current session")
         self.act_open.triggered.connect(self._on_action_open)
         menu_file.addAction(self.act_open)
+
+        self.act_open_session = QAction("Open &Session…", self)
+        self.act_open_session.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        self.act_open_session.setToolTip(
+            "Open a self-contained .pysaview.h5 session file (Ctrl+Shift+O)"
+        )
+        self.act_open_session.triggered.connect(lambda _checked=False: self.open_session_dialog())
+        menu_file.addAction(self.act_open_session)
+
+        self.act_save_session = QAction("&Save Session", self)
+        self.act_save_session.setShortcut(QKeySequence.StandardKey.Save)
+        self.act_save_session.setToolTip(
+            "Save the current workspace to a self-contained .pysaview.h5 session file (Ctrl+S)"
+        )
+        self.act_save_session.triggered.connect(lambda _checked=False: self.save_session())
+        menu_file.addAction(self.act_save_session)
+
+        self.act_save_session_as = QAction("Save Session &As…", self)
+        self.act_save_session_as.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        self.act_save_session_as.setToolTip(
+            "Save the current workspace to a new self-contained .pysaview.h5 session file (Ctrl+Shift+S)"
+        )
+        self.act_save_session_as.triggered.connect(lambda _checked=False: self.save_session_as())
+        menu_file.addAction(self.act_save_session_as)
+
+        self.menu_recent = menu_file.addMenu("&Recent Files && Sessions")
+        self.menu_recent.setToolTipsVisible(True)
+        self._rebuild_recent_menu()
 
         menu_file.addSeparator()
 
@@ -235,6 +293,9 @@ class MainWindow(QMainWindow):
         menu_file.addAction(self.act_open_example)
 
         self.act_open_example_reduced = QAction("Open Example pySAred &Reduced Scan (5560)", self)
+        self.act_open_example_reduced.setToolTip(
+            "Load bundled example pySAred reduced scan (005560) for quick comparison"
+        )
         self.act_open_example_reduced.triggered.connect(self._on_action_open_example_reduced)
         menu_file.addAction(self.act_open_example_reduced)
 
@@ -321,10 +382,37 @@ class MainWindow(QMainWindow):
 
         # Help Menu
         menu_help = menubar.addMenu("&Help")
-        act_about = QAction("&About pySAview", self)
-        act_about.setIcon(icons.get_icon("info", is_dark=self.is_dark_mode))
-        act_about.triggered.connect(self._show_about)
-        menu_help.addAction(act_about)
+        menu_help.setToolTipsVisible(True)
+
+        self.act_quick_guide = QAction("&Quick Guide…", self)
+        self.act_quick_guide.setShortcut(QKeySequence.StandardKey.HelpContents)
+        self.act_quick_guide.setToolTip(
+            "Open the concise 1-page guide for getting each plot and running reductions (F1)"
+        )
+        self.act_quick_guide.triggered.connect(lambda _checked=False: self.show_quick_guide())
+        menu_help.addAction(self.act_quick_guide)
+
+        self.act_shortcuts = QAction("&Keyboard Shortcuts…", self)
+        self.act_shortcuts.setToolTip("View global and per-tab keyboard shortcuts")
+        self.act_shortcuts.triggered.connect(lambda _checked=False: self.show_shortcuts_dialog())
+        menu_help.addAction(self.act_shortcuts)
+
+        menu_help.addSeparator()
+
+        self.act_about = QAction("&About pySAview", self)
+        self.act_about.setIcon(icons.get_icon("info", is_dark=self.is_dark_mode))
+        self.act_about.setToolTip("Show pySAview version, features, and repository documentation links")
+        self.act_about.triggered.connect(self._show_about)
+        menu_help.addAction(self.act_about)
+
+    def _raw_measurement_source_paths(self) -> list[str]:
+        """Return every raw measurement file path loaded in the current workspace."""
+        paths: list[str] = []
+        for scan in self.loaded_scans.values():
+            for p in scan.all_source_paths():
+                if p and p not in paths:
+                    paths.append(p)
+        return paths
 
     def _loaded_source_paths(self) -> list[str]:
         paths: list[str] = []
@@ -332,6 +420,10 @@ class MainWindow(QMainWindow):
             for p in [str(key), *scan.all_source_paths()]:
                 if p and p not in paths:
                     paths.append(p)
+        if self.current_session_path is not None:
+            sp = str(self.current_session_path)
+            if sp not in paths:
+                paths.append(sp)
         return paths
 
     def _create_export_menu(self, menu_file) -> None:
@@ -347,11 +439,13 @@ class MainWindow(QMainWindow):
         self.act_export_pysared_dat.setToolTip("Space-delimited 3- or 4-column pySAred 1.5.3 .dat file(s) (angle  I  dI  [Resolution])")
         self.act_export_pysared_dat.triggered.connect(lambda: self.view_charts.export_pysared_dat())
         self.act_export_refl_image = QAction("Reflectivity &Plot Image (PNG/SVG)…", self)
+        self.act_export_refl_image.setToolTip("Save the current Scan Charts figure as a PNG or SVG image")
         self.act_export_refl_image.triggered.connect(lambda: self.view_charts.export_image())
         self.act_export_offspec_data = QAction("&Off-Specular Map Data (tab-delimited)…", self)
         self.act_export_offspec_data.setToolTip("The active scan's map in the current axes, spin and normalization")
         self.act_export_offspec_data.triggered.connect(lambda: self._export_offspec(image=False))
         self.act_export_offspec_image = QAction("Off-Specular &Map Image (PNG/SVG)…", self)
+        self.act_export_offspec_image.setToolTip("Save the current 2D off-specular map as a PNG or SVG image")
         self.act_export_offspec_image.triggered.connect(lambda: self._export_offspec(image=True))
 
         self.menu_export.addAction(self.act_export_refl_data)
@@ -402,11 +496,13 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(lbl_active)
 
         self.combo_active_file = QComboBox()
+        self.combo_active_file.setAccessibleName("Active file")
         self.combo_active_file.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_active_file.setMinimumContentsLength(6)
         self.combo_active_file.setMinimumWidth(0)
         self.combo_active_file.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.combo_active_file.currentIndexChanged.connect(self._on_active_file_combo_changed)
+        lbl_active.setBuddy(self.combo_active_file)
         toolbar.addWidget(self.combo_active_file)
 
         toolbar.addAction(self.act_reload)
@@ -433,6 +529,10 @@ class MainWindow(QMainWindow):
         # Action vector icons
         self.act_toggle_sidebar.setIcon(icons.get_icon("panel_left", is_dark=is_d))
         self.act_open.setIcon(icons.get_icon("file_plus", is_dark=is_d))
+        self.act_open_session.setIcon(icons.get_icon("folder_open", is_dark=is_d))
+        self.act_save_session.setIcon(icons.get_icon("layers", is_dark=is_d))
+        self.act_save_session_as.setIcon(icons.get_icon("layers", is_dark=is_d))
+        self.menu_recent.setIcon(icons.get_icon("folder", is_dark=is_d))
         self.act_set_import_dir.setIcon(icons.get_icon("folder", is_dark=is_d))
         self.act_refresh_import_dir.setIcon(icons.get_icon("refresh_cw", is_dark=is_d))
         self.act_clear_import_dir.setIcon(icons.get_icon("x_circle", is_dark=is_d))
@@ -442,15 +542,20 @@ class MainWindow(QMainWindow):
         self.act_unload_all.setIcon(icons.get_icon("x_circle", is_dark=is_d))
         self.act_reload.setIcon(icons.get_icon("rotate_cw", is_dark=is_d))
         self.act_preferences.setIcon(icons.get_icon("sliders", is_dark=is_d))
+        self.act_quick_guide.setIcon(icons.get_icon("info", is_dark=is_d))
+        self.act_shortcuts.setIcon(icons.get_icon("sliders", is_dark=is_d))
+        self.act_about.setIcon(icons.get_icon("info", is_dark=is_d))
         self.menu_export.setIcon(icons.get_icon("download", is_dark=is_d))
         dark_icon_name = "sun" if is_d else "moon"
         self.act_dark_mode.setIcon(icons.get_icon(dark_icon_name, is_dark=is_d))
+        self._rebuild_recent_menu()
 
         self.session_files_view.set_theme(is_d)
         self.view_hierarchy.set_theme(is_d)
         self.view_charts.set_theme(is_d)
         self.view_detector.set_theme(is_d)
         self.view_offspec.set_theme(is_d)
+        refresh_combo_popups(self)
 
     def _on_chart_axis_font_changed(self, value: float) -> None:
         self.plot_font_size = max(6, min(32, int(round(value))))
@@ -541,8 +646,502 @@ class MainWindow(QMainWindow):
         "SuperADAM Files (*.nxs *.h5 *.hdf5 *.dat *_Data_reduction_summary.txt);;"
         "NeXus / HDF5 Files (*.nxs *.h5 *.hdf5);;"
         "pySAred Reduced Data (*.dat *_Data_reduction_summary.txt);;"
+        f"pySAview Sessions (*{SESSION_EXTENSION});;"
         "All Files (*.*)"
     )
+
+    _SESSION_FILE_FILTER = (
+        f"pySAview Sessions (*{SESSION_EXTENSION});;"
+        "HDF5 Session Files (*.h5);;"
+        "All Files (*.*)"
+    )
+
+    # ------------------------------------------------- Session, Dirty State & Recent Files
+
+    def _connect_session_view_dirty_signals(self) -> None:
+        """Connect view display controls so edits to an open .pysaview.h5 session mark dirty."""
+        mark_view = lambda *_args: self._mark_session_dirty(analysis_edit=False)
+
+        charts = self.view_charts
+        chart_widgets: list[QWidget] = [
+            charts.combo_x,
+            charts.combo_y,
+            charts.combo_norm,
+            charts.spin_reference_rate,
+            charts.combo_sigma,
+            charts.spin_wavelength,
+            charts.combo_spin,
+            charts.combo_style,
+            charts.chk_log_x,
+            charts.chk_log_y,
+            charts.chk_errors,
+            charts.chk_show_legend,
+            charts.chk_show_data_panel,
+            charts.spin_axis_font_size,
+            charts.chk_waterfall,
+            charts.combo_waterfall_mode,
+            charts.spin_waterfall_spacing,
+            charts.combo_symbol_mode,
+        ]
+        for controls in charts.spin_style_controls.values():
+            chart_widgets.extend([
+                controls["colormap"],
+                controls["symbol"],
+                controls["line_style"],
+                controls["line_width"],
+                controls["marker_size"],
+            ])
+            preview = controls.get("preview")
+            if preview is not None and hasattr(preview, "rangeChanged"):
+                preview.rangeChanged.connect(mark_view)
+
+        det = self.view_detector
+        det_widgets: list[QWidget] = [
+            det.combo_cmap,
+            det.chk_log_img,
+            det.chk_show_roi,
+            det.combo_spin_filter,
+            det.chk_lock_levels,
+            det.chk_x_cut_log,
+            det.chk_y_cut_log,
+        ]
+
+        off = self.view_offspec
+        off_widgets: list[QWidget] = [
+            off.combo_spin,
+            off.spin_min_counts,
+            off.combo_y_source,
+            off.spin_y0,
+            off.spin_y1,
+            off.combo_norm,
+            off.combo_y_axis,
+            off.chk_log,
+            off.chk_show_roi,
+            off.chk_show_db,
+            off.combo_cmap,
+            off.chk_smooth_map,
+            off.spin_smooth_sigma,
+            off.spin_wavelength,
+            off.btn_cut_h,
+            off.btn_cut_v,
+            off.chk_roi_sum_cut,
+        ]
+
+        for widget in (*chart_widgets, *det_widgets, *off_widgets):
+            if isinstance(widget, QAbstractButton):
+                widget.toggled.connect(mark_view)
+            elif isinstance(widget, QComboBox):
+                widget.currentIndexChanged.connect(mark_view)
+            elif isinstance(widget, (QDoubleSpinBox, QSpinBox)):
+                widget.valueChanged.connect(mark_view)
+
+    def _update_window_title(self) -> None:
+        dirty_prefix = "*" if self._session_dirty else ""
+        session_part = f" [{self.current_session_path.name}]" if self.current_session_path is not None else ""
+        if not self.loaded_scans:
+            if self.current_session_path is not None:
+                self.setWindowTitle(f"{dirty_prefix}pySAview — {self.current_session_path.name}")
+            else:
+                self.setWindowTitle("pySAview")
+            return
+
+        key = self._active_scan_key or (str(self.active_file_path) if self.active_file_path else None)
+        scan_data = self.loaded_scans.get(key) if key else None
+        if scan_data is None and self.loaded_scans:
+            key, scan_data = next(iter(self.loaded_scans.items()))
+        display = (scan_data.display_name or Path(str(key)).name) if scan_data is not None else ""
+        run_str = f"#{scan_data.metadata.run_number}" if (scan_data and scan_data.metadata.run_number) else ""
+        n_total = len(self.loaded_scans)
+        file_word = "file" if n_total == 1 else "files"
+        self.setWindowTitle(
+            f"{dirty_prefix}pySAview — {display} ({run_str}) [{n_total} {file_word} loaded]{session_part}"
+        )
+
+    def _set_session_dirty(self, dirty: bool) -> None:
+        dirty = bool(dirty)
+        if self._session_dirty != dirty:
+            self._session_dirty = dirty
+            self._update_window_title()
+
+    def _mark_session_dirty(self, *, analysis_edit: bool = False) -> None:
+        """Mark the session dirty for analysis edits (always) or workspace/view edits (saved session only)."""
+        if self._suppress_dirty_tracking or self._closing or not self.loaded_scans:
+            return
+        if analysis_edit or self.current_session_path is not None:
+            self._set_session_dirty(True)
+
+    def _on_overlay_selection_changed(self, keys: list[str]) -> None:
+        self.view_charts.set_overlay_keys(keys)
+        self._mark_session_dirty(analysis_edit=False)
+
+    def _on_sidebar_minimized_changed(self, _minimized: bool) -> None:
+        self._mark_session_dirty(analysis_edit=False)
+
+    def _add_recent_path(self, path: Path | str, *, save: bool = True) -> None:
+        try:
+            resolved = str(Path(path).resolve())
+        except OSError:
+            resolved = str(path)
+        if not resolved:
+            return
+        updated = _sanitize_recent_paths([resolved, *self.recent_paths])[:MAX_RECENT_PATHS]
+        if updated != self.recent_paths:
+            self.recent_paths = updated
+            self._rebuild_recent_menu()
+            if save:
+                save_preferences(self)
+
+    def clear_recent_paths(self) -> None:
+        """Clear the Recent Files & Sessions list and persist the change."""
+        self.recent_paths = []
+        self._rebuild_recent_menu()
+        save_preferences(self)
+
+    def _rebuild_recent_menu(self) -> None:
+        if not hasattr(self, "menu_recent"):
+            return
+        self.menu_recent.clear()
+        if not self.recent_paths:
+            empty_act = QAction("(No recent files or sessions)", self)
+            empty_act.setEnabled(False)
+            self.menu_recent.addAction(empty_act)
+            return
+
+        name_counts: dict[str, int] = {}
+        for p_str in self.recent_paths:
+            nm = Path(p_str).name.lower()
+            name_counts[nm] = name_counts.get(nm, 0) + 1
+
+        for idx, p_str in enumerate(self.recent_paths[:MAX_RECENT_PATHS]):
+            p = Path(p_str)
+            is_sess = is_session_extension(p)
+            display_name = p.name or p_str
+            if name_counts.get(display_name.lower(), 0) > 1 and p.parent.name:
+                display_name = f"{display_name} — {p.parent.name}"
+            mnemonic = f"&{idx + 1} " if idx < 9 else "1&0 "
+            suffix = " [Session]" if is_sess else ""
+            act = QAction(f"{mnemonic}{display_name}{suffix}", self)
+            act.setData(p_str)
+            act.setToolTip(p_str)
+            act.setIcon(icons.get_icon("layers" if is_sess else "file_plus", is_dark=self.is_dark_mode))
+            act.triggered.connect(lambda _checked=False, target=p_str: self._open_recent_path(target))
+            self.menu_recent.addAction(act)
+
+        self.menu_recent.addSeparator()
+        act_clear = QAction("Clear Recent", self)
+        act_clear.setToolTip("Clear all entries from Recent Files & Sessions")
+        act_clear.triggered.connect(lambda _checked=False: self.clear_recent_paths())
+        self.menu_recent.addAction(act_clear)
+
+    def _open_recent_path(self, path_str: str) -> None:
+        target = Path(path_str)
+        if not target.exists():
+            norm_target = normalize_path_key(path_str)
+            self.recent_paths = [p for p in self.recent_paths if normalize_path_key(p) != norm_target]
+            self._rebuild_recent_menu()
+            save_preferences(self)
+            QMessageBox.warning(
+                self,
+                "Recent File Not Found",
+                f"This file no longer exists and has been removed from Recent Files:\n{target}",
+            )
+            self.status_bar.showMessage(f"Removed missing recent entry: {target.name}")
+            return
+        if is_session_path(target):
+            self.open_session(target)
+        else:
+            self.start_load_files([target], clear_existing=False)
+
+    def _confirm_discard_or_save(self, *, action_label: str = "closing") -> bool:
+        """If unsaved session edits exist, prompt Save / Discard / Cancel."""
+        if not self._session_dirty:
+            return True
+        if self.current_session_path is not None:
+            detail = f"Session '{self.current_session_path.name}' has unsaved changes."
+        else:
+            detail = "You have unsaved ROI, reduction, or angle-calibration changes in memory."
+        reply = QMessageBox.question(
+            self,
+            "Unsaved Session Changes",
+            f"{detail}\n\nSave to a self-contained .pysaview.h5 session before {action_label}?",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if reply == QMessageBox.StandardButton.Save:
+            return self.save_session()
+        if reply == QMessageBox.StandardButton.Discard:
+            return True
+        return False
+
+    def _collect_session_view_state(self) -> dict[str, Any]:
+        return {
+            "active_tab": int(self.tabs.currentIndex()),
+            "sidebar_minimized": bool(self.session_files_view.is_minimized),
+            "charts": self.view_charts.get_session_state(),
+            "detector": self.view_detector.get_session_state(),
+            "offspec": self.view_offspec.get_session_state(),
+        }
+
+    def save_session(self) -> bool:
+        """Save the current workspace to ``current_session_path`` or prompt via Save Session As."""
+        if not self.loaded_scans:
+            QMessageBox.information(
+                self,
+                "Nothing to Save",
+                "Load at least one scan before saving a session.",
+            )
+            return False
+        if self.current_session_path is not None:
+            return self._save_session_to_path(self.current_session_path)
+        return self.save_session_as()
+
+    def save_session_as(self) -> bool:
+        """Prompt for a ``.pysaview.h5`` destination and save the current workspace."""
+        if not self.loaded_scans:
+            QMessageBox.information(
+                self,
+                "Nothing to Save",
+                "Load at least one scan before saving a session.",
+            )
+            return False
+        if self.current_session_path is not None:
+            suggested = str(self.current_session_path)
+        else:
+            base_dir = (
+                Path(self.last_load_directory)
+                if Path(self.last_load_directory).is_dir()
+                else Path.home()
+            )
+            stem = "session"
+            if self.active_file_path is not None and self.active_file_path.stem:
+                stem = self.active_file_path.stem
+            suggested = str(base_dir / f"{stem}{SESSION_EXTENSION}")
+
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save pySAview Session",
+            suggested,
+            self._SESSION_FILE_FILTER,
+        )
+        if not chosen:
+            return False
+
+        target = Path(chosen)
+        lower_name = target.name.lower()
+        if not target.suffix:
+            target = Path(f"{chosen}{SESSION_EXTENSION}")
+        elif lower_name.endswith(".pysaview"):
+            target = Path(f"{chosen}.h5")
+        return self._save_session_to_path(target)
+
+    def _save_session_to_path(self, target_path: Path | str) -> bool:
+        """Validate destination and write a self-contained ``.pysaview.h5`` session."""
+        if self._load_jobs:
+            QMessageBox.information(
+                self,
+                "Loading in Progress",
+                "Please wait for file loading to finish before saving the session.",
+            )
+            return False
+
+        target = Path(target_path)
+        raw_sources = self._raw_measurement_source_paths()
+        try:
+            validate_output_path(target, source_paths=raw_sources, allow_session=True)
+            if not is_session_extension(target):
+                raise ValueError(
+                    f"Save pySAview sessions to a '{SESSION_EXTENSION}' file (got '{target.name}')."
+                )
+        except ValueError as exc:
+            QMessageBox.critical(self, "Invalid Session Output Path", str(exc))
+            return False
+
+        # Flush any pending debounced background ROI edit and stop background HDF5 readers.
+        if self.view_detector._bkg_emit_timer.isActive():
+            self.view_detector._bkg_emit_timer.stop()
+            self.view_detector._flush_bkg_roi_changed()
+        self.view_detector._play_timer.stop()
+        was_offspec_busy = bool(getattr(self.view_offspec, "_jobs", None))
+        self.view_offspec.shutdown()
+
+        # Collect scans in exact sidebar order.
+        ordered_keys = self.session_files_view.ordered_keys()
+        for k in self.loaded_scans:
+            if k not in ordered_keys:
+                ordered_keys.append(k)
+        ordered_scans = [self.loaded_scans[k] for k in ordered_keys if k in self.loaded_scans]
+        checked_keys = self.session_files_view.get_checked_keys()
+        active_key = self._active_scan_key or (str(self.active_file_path) if self.active_file_path else None)
+        view_state = self._collect_session_view_state()
+
+        try:
+            saved_path = write_session_file(
+                target,
+                ordered_scans,
+                checked_keys=checked_keys,
+                active_key=active_key,
+                view_state=view_state,
+                readers=self.loaded_readers,
+                source_paths=raw_sources,
+                original_import_folder=str(self.import_directory or ""),
+            )
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Save Session Failed",
+                f"Failed to save session:\n{target}\n\n{exc}",
+            )
+            return False
+
+        self.current_session_path = saved_path
+        self.last_load_directory = str(saved_path.parent)
+        self._session_dirty = False
+        self._update_window_title()
+        self._add_recent_path(saved_path)
+
+        if (
+            was_offspec_busy
+            and self.tabs.currentWidget() is self.view_offspec
+            and self.view_offspec._map is None
+            and self.view_offspec.scan_data is not None
+            and self.view_offspec.scan_data.has_detector_2d
+        ):
+            self.view_offspec._request_compute()
+
+        size_mb = (saved_path.stat().st_size / (1024 * 1024)) if saved_path.exists() else 0.0
+        n_scans = len(ordered_scans)
+        self.status_bar.showMessage(
+            f"Saved session: {saved_path.name} ({size_mb:.2f} MB, {n_scans} scan{'s' if n_scans != 1 else ''})."
+        )
+        return True
+
+    def open_session_dialog(self) -> bool:
+        """Prompt for a ``.pysaview.h5`` file and load it as the active session."""
+        if self.current_session_path is not None and self.current_session_path.parent.is_dir():
+            start_dir = str(self.current_session_path.parent)
+        elif Path(self.last_load_directory).is_dir():
+            start_dir = self.last_load_directory
+        else:
+            start_dir = str(Path.home())
+
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open pySAview Session",
+            start_dir,
+            self._SESSION_FILE_FILTER,
+        )
+        if not chosen:
+            return False
+        return self.open_session(Path(chosen))
+
+    def open_session(self, path: Path | str) -> bool:
+        """Open a self-contained ``.pysaview.h5`` session strictly read-only, replacing the workspace."""
+        target = Path(path).resolve()
+        if not target.is_file():
+            QMessageBox.critical(self, "Session Error", f"Session file does not exist:\n{target}")
+            return False
+
+        if not self._confirm_discard_or_save(action_label="opening another session"):
+            return False
+
+        try:
+            payload = load_session(target)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Open Session Failed",
+                f"Failed to open session:\n{target.name}\n\n{exc}",
+            )
+            return False
+
+        self.cancel_loading()
+        prev_defer = getattr(self.view_charts, "_defer_plot", False)
+        self._suppress_dirty_tracking = True
+        self.view_charts._defer_plot = True
+        try:
+            self._clear_workspace()
+            # Never auto-link or overwrite from an old Import Folder stored as metadata.
+            if self.import_directory is not None:
+                self.import_directory = None
+                self._update_import_folder_ui()
+
+            # Temporarily move off 2D Map so set_active_file doesn't compute with stale settings
+            # before OffSpecularView.apply_session_state restores y_source/rows/axes.
+            if self.tabs.currentWidget() is self.view_offspec:
+                self.tabs.setCurrentIndex(1)
+
+            checked_set = set(payload.checked_keys)
+            for scan in payload.scans:
+                key = scan.file_path
+                reader = payload.readers.pop(key, None)
+                self.loaded_scans[key] = scan
+                if reader is not None:
+                    self.loaded_readers[key] = reader
+                is_checked = key in checked_set
+                self.view_charts.add_scan(scan, make_checked=is_checked, make_active=False)
+                self.session_files_view.blockSignals(True)
+                try:
+                    self.session_files_view.add_file(scan, is_checked=is_checked, make_active=False)
+                finally:
+                    self.session_files_view.blockSignals(False)
+            payload.close_readers()
+
+            self.view_charts.set_overlay_keys(self.session_files_view.get_checked_keys())
+            self._update_file_combo()
+
+            act_key = (
+                payload.active_key
+                if (payload.active_key and payload.active_key in self.loaded_scans)
+                else (payload.scans[0].file_path if payload.scans else None)
+            )
+            if act_key is not None:
+                self.set_active_file(act_key)
+
+            self.view_charts._defer_plot = prev_defer
+            self.view_charts._refresh_axis_combos()
+
+            view_state = payload.view_state if isinstance(payload.view_state, Mapping) else {}
+            charts_state = view_state.get("charts")
+            if isinstance(charts_state, dict) and charts_state:
+                self.view_charts.apply_session_state(charts_state)
+                self.plot_font_size = int(round(self.view_charts.spin_axis_font_size.value()))
+                self._apply_plot_font_size(update_chart_spin=False)
+            elif not prev_defer:
+                self.view_charts._update_plot()
+
+            det_state = view_state.get("detector")
+            if isinstance(det_state, Mapping):
+                self.view_detector.apply_session_state(det_state)
+
+            off_state = view_state.get("offspec")
+            if isinstance(off_state, Mapping):
+                self.view_offspec.apply_session_state(off_state)
+
+            if "sidebar_minimized" in view_state:
+                self.session_files_view.set_minimized(bool(view_state["sidebar_minimized"]))
+
+            tab_idx = view_state.get("active_tab")
+            if isinstance(tab_idx, int) and 0 <= tab_idx < self.tabs.count():
+                self.tabs.setCurrentIndex(tab_idx)
+            elif payload.scans:
+                self.tabs.setCurrentIndex(1)
+
+            self.current_session_path = target
+            self.last_load_directory = str(target.parent)
+            self._session_dirty = False
+            self._update_window_title()
+        finally:
+            self.view_charts._defer_plot = prev_defer
+            self._suppress_dirty_tracking = False
+
+        self._add_recent_path(target)
+        n_scans = len(payload.scans)
+        self.status_bar.showMessage(
+            f"Opened session: {target.name} ({n_scans} scan{'s' if n_scans != 1 else ''})."
+        )
+        return True
 
     def _on_action_open(self) -> None:
         warm_scipy_special_async()
@@ -554,9 +1153,16 @@ class MainWindow(QMainWindow):
             self._OPEN_FILE_FILTER,
         )
         if file_paths:
-            self.last_load_directory = str(Path(file_paths[0]).resolve().parent)
+            paths = [Path(p) for p in file_paths]
+            self.last_load_directory = str(paths[0].resolve().parent)
+            session_paths = [p for p in paths if is_session_path(p)]
+            other_paths = [p for p in paths if not is_session_path(p)]
+            if session_paths:
+                if self.open_session(session_paths[0]) and other_paths:
+                    self.start_load_files(other_paths, clear_existing=False)
+                return
             # Opening individual or multi-selected files appends by default without unloading existing scans.
-            self.start_load_files([Path(p) for p in file_paths], clear_existing=False)
+            self.start_load_files(other_paths, clear_existing=False)
 
     def _on_action_add(self) -> None:
         """Backward-compatible alias: Open now appends selected files by default."""
@@ -567,7 +1173,7 @@ class MainWindow(QMainWindow):
         self.cancel_loading()
         self._clear_workspace()
         self._update_file_combo()
-        self.setWindowTitle("pySAview")
+        self._update_window_title()
         self.status_bar.showMessage("Unloaded all scans.")
 
     def _on_action_open_example(self) -> None:
@@ -761,9 +1367,9 @@ class MainWindow(QMainWindow):
         return plan
 
     def _on_action_reload(self) -> None:
-        if not self.active_file_path:
+        key = self._active_scan_key or (str(self.active_file_path) if self.active_file_path else None)
+        if not key:
             return
-        key = str(self.active_file_path)
         scan = self.loaded_scans.get(key)
         if scan is not None and scan.is_reduced and scan.reduced_info is not None:
             reload_paths = [
@@ -776,12 +1382,21 @@ class MainWindow(QMainWindow):
             if reload_paths:
                 self.start_load_files(reload_paths, replace_reduced=True)
                 return
-        if self.active_file_path.exists():
+            if self.current_session_path is not None:
+                self.status_bar.showMessage(
+                    "Active scan is embedded in a session file; original source files are not on disk."
+                )
+            return
+        if self.active_file_path and self.active_file_path.exists():
             self._release_reader_for_reload(key)
             self.start_load_files(
                 [self.active_file_path],
                 replace_reduced=True,
                 reloaded_keys=[key],
+            )
+        elif scan is not None and scan.nexus_source_path:
+            self.status_bar.showMessage(
+                "Active scan is embedded in a session file; original source file is not on disk."
             )
 
     def _find_all_existing_reduced_keys(self, scan: ScanData) -> list[str]:
@@ -830,14 +1445,24 @@ class MainWindow(QMainWindow):
         return None
 
     def _resolve_loaded_key(self, path: Path | str) -> str | None:
-        target = str(Path(path).resolve())
+        raw = str(path)
+        if raw in self.loaded_scans:
+            return raw
+        raw_norm = normalize_path_key(raw)
+        for key in self.loaded_scans:
+            if key and normalize_path_key(key) == raw_norm:
+                return key
+        try:
+            target = str(Path(path).resolve())
+        except OSError:
+            target = raw
         if target in self.loaded_scans:
             return target
         target_norm = normalize_path_key(target)
         for key, scan in self.loaded_scans.items():
             if key and normalize_path_key(key) == target_norm:
                 return key
-            if any(normalize_path_key(p) == target_norm for p in scan.all_source_paths()):
+            if any(normalize_path_key(p) in (raw_norm, target_norm) for p in scan.all_source_paths()):
                 return key
         return None
 
@@ -1061,6 +1686,10 @@ class MainWindow(QMainWindow):
 
         if was_active and old_key != key:
             self.active_file_path = Path(key)
+            self._active_scan_key = key
+
+        if not was_existing:
+            self._mark_session_dirty(analysis_edit=False)
 
         return key, was_existing, was_active
 
@@ -1069,7 +1698,8 @@ class MainWindow(QMainWindow):
         if not keys:
             return False
         active_removed = False
-        active_norm = normalize_path_key(self.active_file_path) if self.active_file_path else None
+        active_key = self._active_scan_key or (str(self.active_file_path) if self.active_file_path else None)
+        active_norm = normalize_path_key(active_key) if active_key else None
         for key in keys:
             if active_norm is not None and normalize_path_key(key) == active_norm:
                 active_removed = True
@@ -1087,20 +1717,26 @@ class MainWindow(QMainWindow):
 
         self.view_charts.set_overlay_keys(self.session_files_view.get_checked_keys())
         self._update_file_combo()
-        if active_removed:
-            if self.loaded_scans:
-                next_key = next(iter(self.loaded_scans.keys()))
-                self.set_active_file(Path(next_key))
-            else:
-                self.active_file_path = None
-                self.view_hierarchy.clear_view()
-                self.view_detector.set_data(None, ScanData("", ScanMetadata(), {}))
-                self.view_detector._current_frame_data = None
-                self.view_detector.img_item.clear()
-                self.view_offspec.set_data(None)
-                self.view_metadata.set_data(ScanData("", ScanMetadata(), {}))
-                self.view_charts.set_active_scan(None)
-                self.setWindowTitle("pySAview")
+        if not self.loaded_scans:
+            self.active_file_path = None
+            self._active_scan_key = None
+            self.current_session_path = None
+            self._session_dirty = False
+            self.view_hierarchy.clear_view()
+            self.view_detector.set_data(None, ScanData("", ScanMetadata(), {}))
+            self.view_detector._current_frame_data = None
+            self.view_detector.img_item.clear()
+            self.view_offspec.set_data(None)
+            self.view_metadata.set_data(ScanData("", ScanMetadata(), {}))
+            self.view_charts.set_active_scan(None)
+            self._update_window_title()
+        elif active_removed:
+            next_key = next(iter(self.loaded_scans.keys()))
+            self.set_active_file(next_key)
+            self._mark_session_dirty(analysis_edit=False)
+        else:
+            self._mark_session_dirty(analysis_edit=False)
+            self._update_window_title()
         return active_removed
 
     def _load_refresh_sync(self, paths: list[Path], refresh_context: dict[str, Any]) -> None:
@@ -1261,6 +1897,9 @@ class MainWindow(QMainWindow):
         self.loaded_scans.clear()
         self._file_snapshots.clear()
         self.active_file_path = None
+        self._active_scan_key = None
+        self.current_session_path = None
+        self._session_dirty = False
         self.session_files_view.clear_all()
         self.view_charts.clear_scans()
         self.view_detector.set_data(None, ScanData("", ScanMetadata(), {}))
@@ -1348,6 +1987,17 @@ class MainWindow(QMainWindow):
                     )
                 )
             else:
+                if job.accepted and refresh_ctx is None:
+                    for p in job.accepted:
+                        scan = self.loaded_scans.get(str(p))
+                        recent_target: Path | str = p
+                        if scan is not None and scan.is_reduced and scan.reduced_info is not None:
+                            if scan.reduced_info.summary_path:
+                                recent_target = scan.reduced_info.summary_path
+                            elif scan.source_files:
+                                recent_target = scan.source_files[0]
+                        self._add_recent_path(recent_target, save=False)
+                    save_preferences(self)
                 state = "Cancelled" if job.cancelled.is_set() else "Finished"
                 self.status_bar.showMessage(f"{state}: {len(job.accepted)} files loaded, {len(job.errors)} failed.")
             if job.errors:
@@ -1402,11 +2052,14 @@ class MainWindow(QMainWindow):
         return target
 
     def load_file(self, path: Path | str, make_active: bool = True) -> bool:
-        """Load and parse a single NeXus or pySAred reduced file into the session."""
+        """Load and parse a single NeXus, pySAred reduced, or ``.pysaview.h5`` session file."""
         target = Path(path).resolve()
         if not target.exists():
             QMessageBox.critical(self, "File Error", f"File does not exist:\n{target}")
             return False
+
+        if is_session_path(target):
+            return self.open_session(target)
 
         try:
             specs = group_input_paths([target])
@@ -1445,6 +2098,7 @@ class MainWindow(QMainWindow):
                 self._register_loaded_scan(
                     scan_data, reader=reader, make_active=make_active, read_snapshots=read_snaps
                 )
+            self._add_recent_path(target, save=False)
             return True
         except Exception as e:
             QMessageBox.critical(self, "Error Loading File", f"Failed to load file:\n{target.name}\n\n{e}")
@@ -1484,6 +2138,10 @@ class MainWindow(QMainWindow):
                             make_active=(first_loaded is None),
                             read_snapshots=read_snaps,
                         )
+                        self._add_recent_path(
+                            payload.summary_path or (payload.dat_paths[0] if payload.dat_paths else loaded_path),
+                            save=False,
+                        )
                         if first_loaded is None:
                             first_loaded = loaded_path
                     except Exception as e:
@@ -1507,42 +2165,47 @@ class MainWindow(QMainWindow):
         if key is None:
             return
 
+        prev_key = self._active_scan_key
         target = Path(key)
         scan_data = self.loaded_scans[key]
         reader = self.loaded_readers.get(key)
         if not scan_data.is_reduced and reader is None:
             return
 
+        self._active_scan_key = key
         self.active_file_path = target
 
-        # Update views
-        if scan_data.is_reduced:
-            self.view_hierarchy.set_reduced_scan(scan_data)
-        else:
-            self.view_hierarchy.set_reader(reader, owned=False)
-        self.view_charts.set_active_scan(scan_data)
-        self.view_detector.set_data(reader, scan_data)
-        self.view_offspec.set_data(scan_data)
-        self.view_metadata.set_data(scan_data)
+        # Update views without triggering spurious dirty signals while switching active scan
+        prev_suppress = self._suppress_dirty_tracking
+        self._suppress_dirty_tracking = True
+        try:
+            if scan_data.is_reduced:
+                self.view_hierarchy.set_reduced_scan(scan_data)
+            else:
+                self.view_hierarchy.set_reader(reader, owned=False)
+            self.view_charts.set_active_scan(scan_data)
+            self.view_detector.set_data(reader, scan_data)
+            self.view_offspec.set_data(scan_data)
+            self.view_metadata.set_data(scan_data)
 
-        # Update session files sidebar active selection
-        self.session_files_view.set_active_key(key, emit_signal=False)
+            # Update session files sidebar active selection
+            self.session_files_view.set_active_key(key, emit_signal=False)
 
-        # Update combo selection without triggering recursive signal
-        self.combo_active_file.blockSignals(True)
-        idx = self.combo_active_file.findData(key)
-        if idx >= 0:
-            self.combo_active_file.setCurrentIndex(idx)
-        self.combo_active_file.blockSignals(False)
+            # Update combo selection without triggering recursive signal
+            self.combo_active_file.blockSignals(True)
+            idx = self.combo_active_file.findData(key)
+            if idx >= 0:
+                self.combo_active_file.setCurrentIndex(idx)
+            self.combo_active_file.blockSignals(False)
+        finally:
+            self._suppress_dirty_tracking = prev_suppress
 
         # Update window title and status bar
         display = scan_data.display_name or target.name
         n_steps = len(next(iter(scan_data.variables.values())).data) if scan_data.variables else 0
         run_str = f"#{scan_data.metadata.run_number}" if scan_data.metadata.run_number else ""
         n_total = len(self.loaded_scans)
-        self.setWindowTitle(
-            f"pySAview — {display} ({run_str}) [{n_total} file{'s' if n_total != 1 else ''} loaded]"
-        )
+        self._update_window_title()
         if scan_data.is_reduced and scan_data.reduced_info is not None:
             n_ch = len(scan_data.reduced_info.channels)
             self.status_bar.showMessage(
@@ -1550,18 +2213,23 @@ class MainWindow(QMainWindow):
                 f"Points: {n_steps} ({n_ch} ch)  |  Total Loaded: {n_total}"
             )
         else:
-            size_mb = (target.stat().st_size / (1024 * 1024)) if target.exists() else 0.0
+            if target.exists():
+                size_tag = f"({target.stat().st_size / (1024 * 1024):.2f} MB)"
+            elif scan_data.nexus_source_path:
+                size_tag = "(session)"
+            else:
+                size_tag = "(0.00 MB)"
             self.status_bar.showMessage(
-                f"Active: {target.name} ({size_mb:.2f} MB)  |  Run: {run_str}  |  Steps: {n_steps}  |  Total Loaded: {n_total}"
+                f"Active: {display} {size_tag}  |  Run: {run_str}  |  Steps: {n_steps}  |  Total Loaded: {n_total}"
             )
 
     def close_active_file(self) -> None:
         """Close the currently active file from the explorer session."""
-        if self.active_file_path is None:
+        key = self._active_scan_key or (str(self.active_file_path) if self.active_file_path else None)
+        if key is None:
             return
 
         self.cancel_loading()
-        key = str(self.active_file_path)
         self._release_reader_for_reload(key)
 
         closed_scan = self.loaded_scans.pop(key, None)
@@ -1570,14 +2238,23 @@ class MainWindow(QMainWindow):
                 self._file_snapshots.pop(normalize_path_key(p), None)
 
         self.view_charts.remove_scan(key)
-        self.session_files_view.remove_file(key)
+        self.session_files_view.blockSignals(True)
+        try:
+            self.session_files_view.remove_file(key)
+        finally:
+            self.session_files_view.blockSignals(False)
+        self.view_charts.set_overlay_keys(self.session_files_view.get_checked_keys())
         self._update_file_combo()
 
         if self.loaded_scans:
             next_key = next(iter(self.loaded_scans.keys()))
-            self.set_active_file(Path(next_key))
+            self._mark_session_dirty(analysis_edit=False)
+            self.set_active_file(next_key)
         else:
             self.active_file_path = None
+            self._active_scan_key = None
+            self.current_session_path = None
+            self._session_dirty = False
             self.view_hierarchy.clear_view()
             self.view_detector.set_data(None, ScanData("", ScanMetadata(), {}))
             self.view_detector._current_frame_data = None
@@ -1585,7 +2262,7 @@ class MainWindow(QMainWindow):
             self.view_offspec.set_data(None)
             self.view_metadata.set_data(ScanData("", ScanMetadata(), {}))
             self.view_charts.set_active_scan(None)
-            self.setWindowTitle("pySAview")
+            self._update_window_title()
             self.status_bar.showMessage("Ready. Open NeXus (.nxs) or pySAred reduced (.dat / summary .txt) files to begin.")
 
     def _update_file_combo(self) -> None:
@@ -1599,8 +2276,9 @@ class MainWindow(QMainWindow):
             self.combo_active_file.addItem(lbl, k)
             self.combo_active_file.setItemData(self.combo_active_file.count()-1, lbl, Qt.ItemDataRole.ToolTipRole)
 
-        if self.active_file_path:
-            idx = self.combo_active_file.findData(str(self.active_file_path))
+        cur_key = self._active_scan_key or (str(self.active_file_path) if self.active_file_path else None)
+        if cur_key:
+            idx = self.combo_active_file.findData(cur_key)
             if idx >= 0:
                 self.combo_active_file.setCurrentIndex(idx)
         self.combo_active_file.blockSignals(False)
@@ -1608,13 +2286,14 @@ class MainWindow(QMainWindow):
     def _on_active_file_combo_changed(self, index: int) -> None:
         key = self.combo_active_file.itemData(index)
         if key:
-            self.set_active_file(Path(key))
+            self.set_active_file(str(key))
 
     def _on_detector_roi_applied(self, roi_counts: Any, roi_bounds: tuple[float, float, float, float]) -> None:
         """Update scan plot view when a new ROI is applied from detector view."""
-        cur_path = str(self.active_file_path) if self.active_file_path else None
+        cur_path = self._active_scan_key or (str(self.active_file_path) if self.active_file_path else None)
         self.view_charts.update_roi_counts(roi_counts, roi_bounds, file_path=cur_path)
         self.view_offspec.refresh_roi()
+        self._mark_session_dirty(analysis_edit=True)
         x0, x1, y0, y1 = roi_bounds
         self.status_bar.showMessage(
             f"User ROI Applied to Scan Charts: X [{x0:.0f}..{x1:.0f}], Y [{y0:.0f}..{y1:.0f}]  |  Total ROI Counts: {np.sum(roi_counts):,.0f}"
@@ -1624,19 +2303,31 @@ class MainWindow(QMainWindow):
         """Sync background ROI edits from Detector Image into Scan Charts and 2D Map."""
         self.view_charts.refresh_reduction()
         self.view_offspec.refresh_reduction()
+        self._mark_session_dirty(analysis_edit=True)
 
     def _on_offspec_curvature_changed(self, _file_path: str) -> None:
         """Sync curvature changes from 2D Map into Scan Charts."""
         self.view_charts.refresh_reduction()
+        self._mark_session_dirty(analysis_edit=True)
+
+    def _on_offspec_calibration_changed(self, _file_path: str) -> None:
+        """Track explicit per-scan angle calibration edits as unsaved session changes."""
+        self._mark_session_dirty(analysis_edit=True)
 
     def _on_charts_curvature_changed(self, _file_path: str) -> None:
         """Sync curvature changes from Scan Charts into 2D Map."""
         self.view_offspec.refresh_reduction()
+        self._mark_session_dirty(analysis_edit=True)
 
     def _on_charts_background_toggled(self, _file_path: str) -> None:
         """Sync background subtraction toggle from Scan Charts into Detector Image and 2D Map."""
         self.view_detector.sync_from_scan()
         self.view_offspec.refresh_reduction()
+        self._mark_session_dirty(analysis_edit=True)
+
+    def _on_charts_reduction_changed(self, _file_path: str) -> None:
+        """Track per-scan ReductionParams edits as unsaved session changes."""
+        self._mark_session_dirty(analysis_edit=True)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
@@ -1649,12 +2340,22 @@ class MainWindow(QMainWindow):
         if len(dirs) == 1 and len(local_paths) == 1:
             self.set_import_directory(dirs[0])
             return
+        session_paths = [p for p in local_paths if p.is_file() and is_session_path(p)]
+        if session_paths:
+            other_valid = [
+                p for p in local_paths
+                if p.is_file() and not is_session_path(p) and is_supported_scan_path(p)
+            ]
+            if self.open_session(session_paths[0]) and other_valid:
+                self.start_load_files(other_valid, clear_existing=False)
+            return
         valid_paths = [p for p in local_paths if p.is_file() and is_supported_scan_path(p)]
         if valid_paths:
             self.start_load_files(valid_paths, clear_existing=False)
         elif local_paths:
             self.status_bar.showMessage(
-                "Unsupported drop target. Drop .nxs/.h5 scans, pySAred .dat/summary .txt files, or a single folder."
+                "Unsupported drop target. Drop .nxs/.h5 scans, pySAred .dat/summary .txt files, "
+                ".pysaview.h5 sessions, or a single folder."
             )
 
     def closeEvent(self, event) -> None:
@@ -1668,6 +2369,15 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage("Finishing the current file read before closing…")
             event.ignore()
             return
+        if self._session_dirty and not self._confirm_discard_or_save(action_label="closing"):
+            self._closing = False
+            self._update_auto_refresh_timer()
+            event.ignore()
+            return
+        if self._quick_guide_dialog is not None:
+            self._quick_guide_dialog.close()
+        if self._shortcuts_dialog is not None:
+            self._shortcuts_dialog.close()
         save_preferences(self)
         self.view_offspec.shutdown()
         for reader in self.loaded_readers.values():
@@ -1679,21 +2389,29 @@ class MainWindow(QMainWindow):
         self.view_hierarchy.close()
         super().closeEvent(event)
 
+    def show_quick_guide(self) -> QuickGuideDialog:
+        """Show the concise 1-page Quick Guide dialog (Help ▸ Quick Guide…, F1)."""
+        if self._quick_guide_dialog is not None:
+            self._quick_guide_dialog.close()
+            self._quick_guide_dialog.deleteLater()
+        dlg = QuickGuideDialog(self, is_dark=self.is_dark_mode)
+        self._quick_guide_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
+
+    def show_shortcuts_dialog(self) -> ShortcutsDialog:
+        """Show the keyboard shortcuts reference dialog (Help ▸ Keyboard Shortcuts…)."""
+        if self._shortcuts_dialog is not None:
+            self._shortcuts_dialog.close()
+            self._shortcuts_dialog.deleteLater()
+        dlg = ShortcutsDialog(self, is_dark=self.is_dark_mode)
+        self._shortcuts_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
+
     def _show_about(self) -> None:
-        QMessageBox.about(
-            self,
-            "About pySAview",
-            "<h3>pySAview</h3>"
-            "<p>A specialized GUI explorer for ILL SuperADAM polarized neutron reflectometry NeXus (.nxs) scan files.</p>"
-            "<p><b>Features:</b></p>"
-            "<ul>"
-            "<li>Multi-file loading and comparison overlay</li>"
-            "<li>Aesthetic HDF5 hierarchy tree browser and dataset inspector with Lucide vector icons</li>"
-            "<li>Scan charting with spin-state splitting (Flipper 0/1) and log scaling</li>"
-            "<li>Poisson count error propagation and monitor rate normalization</li>"
-            "<li>Q momentum transfer conversion with wavelength selection</li>"
-            "<li>2D detector frame movie player (90° CW oriented) with interactive ROI overlay</li>"
-            "<li>Off-specular map: detector frames integrated along Y versus X pixel and scan point</li>"
-            "<li>Motor positions and sample environment dashboard</li>"
-            "</ul>",
-        )
+        show_about_dialog(self)

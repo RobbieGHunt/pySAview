@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from pySAview.ui.flow_layout import refresh_combo_popups
 from pySAview.ui.plot_tools import ExportPreferences
 from pySAview.ui.preferences import (
     DEFAULT_AUTO_REFRESH_INTERVAL_S,
@@ -33,6 +34,7 @@ from pySAview.ui.theme import (
     DEFAULT_UI_FONT_SIZE,
     MAX_UI_FONT_SIZE,
     MIN_UI_FONT_SIZE,
+    set_semantic_role,
 )
 
 _SCALE_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -81,6 +83,7 @@ class PreferencesDialog(QDialog):
 
         self._build_ui()
         self._load_from_window()
+        self._apply_theme_styles()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -95,7 +98,6 @@ class PreferencesDialog(QDialog):
 
         self.lbl_restart_hint = QLabel("")
         self.lbl_restart_hint.setWordWrap(True)
-        self.lbl_restart_hint.setStyleSheet("color: #b45309; font-size: 11px; font-weight: 600;")
         self.lbl_restart_hint.setVisible(False)
         root.addWidget(self.lbl_restart_hint)
 
@@ -166,10 +168,11 @@ class PreferencesDialog(QDialog):
         )
         layout.addWidget(self.chk_remember_window)
 
-        hint = QLabel("UI font size, theme, and plot font size update live. UI scaling applies on restart.")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #64748b; font-size: 11px;")
-        layout.addWidget(hint)
+        self._lbl_appearance_hint = QLabel(
+            "UI font size, theme, and plot font size update live. UI scaling applies on restart."
+        )
+        self._lbl_appearance_hint.setWordWrap(True)
+        layout.addWidget(self._lbl_appearance_hint)
         layout.addStretch(1)
         return page
 
@@ -194,13 +197,12 @@ class PreferencesDialog(QDialog):
         form.addRow("Refresh interval:", self.combo_refresh_interval)
         layout.addLayout(form)
 
-        hint = QLabel(
+        self._lbl_import_hint = QLabel(
             "Auto-refresh runs only while an import folder is set, skips quietly when nothing has changed, "
             "and never interrupts a load already in progress."
         )
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #64748b; font-size: 11px;")
-        layout.addWidget(hint)
+        self._lbl_import_hint.setWordWrap(True)
+        layout.addWidget(self._lbl_import_hint)
         layout.addStretch(1)
         return page
 
@@ -246,25 +248,36 @@ class PreferencesDialog(QDialog):
         dir_row.setSpacing(4)
         self.edit_export_dir = QLineEdit()
         self.edit_export_dir.setPlaceholderText("Default save dialog folder")
+        self.edit_export_dir.setAccessibleName("Default export folder")
         dir_row.addWidget(self.edit_export_dir, 1)
 
         self.btn_browse_export_dir = QPushButton("Browse…")
+        self.btn_browse_export_dir.setAccessibleName("Browse for default export folder")
         self.btn_browse_export_dir.clicked.connect(self._browse_export_dir)
         dir_row.addWidget(self.btn_browse_export_dir)
 
         self.btn_clear_export_dir = QPushButton("Clear")
+        self.btn_clear_export_dir.setAccessibleName("Clear default export folder")
         self.btn_clear_export_dir.clicked.connect(self.edit_export_dir.clear)
         dir_row.addWidget(self.btn_clear_export_dir)
 
         dir_form.addRow("Default export folder:", dir_row)
         layout.addLayout(dir_form)
 
-        hint = QLabel("All exports remain guarded so original measurement files can never be overwritten.")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #64748b; font-size: 11px;")
-        layout.addWidget(hint)
+        self._lbl_export_hint = QLabel(
+            "All exports remain guarded so original measurement files can never be overwritten."
+        )
+        self._lbl_export_hint.setWordWrap(True)
+        layout.addWidget(self._lbl_export_hint)
         layout.addStretch(1)
         return page
+
+    def _apply_theme_styles(self) -> None:
+        is_dark = bool(getattr(self._window, "is_dark_mode", False))
+        set_semantic_role(self.lbl_restart_hint, "warning", is_dark=is_dark)
+        for lbl in (self._lbl_appearance_hint, self._lbl_import_hint, self._lbl_export_hint):
+            set_semantic_role(lbl, "muted", is_dark=is_dark)
+        refresh_combo_popups(self)
 
     def _on_auto_refresh_toggled(self, checked: bool) -> None:
         self.combo_refresh_interval.setEnabled(checked)
@@ -347,6 +360,7 @@ class PreferencesDialog(QDialog):
         if win.act_dark_mode.isChecked() != want_dark:
             win.act_dark_mode.setChecked(want_dark)
         win._apply_user_preferences(save=True)
+        self._apply_theme_styles()
         self._update_restart_hint()
 
     def _on_ok_clicked(self) -> None:
@@ -366,3 +380,4 @@ class PreferencesDialog(QDialog):
             return
         reset_preferences(self._window)
         self._load_from_window()
+        self._apply_theme_styles()

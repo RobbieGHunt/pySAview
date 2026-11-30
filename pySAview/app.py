@@ -183,14 +183,37 @@ def _run_smoke_test(report_path: str) -> int:
     return int(app.exec())
 
 
+def _get_app_version() -> str:
+    """Return installed pysaview version without importing heavy GUI/HDF5 modules."""
+    from importlib import metadata as importlib_metadata
+
+    try:
+        return importlib_metadata.version("pysaview")
+    except importlib_metadata.PackageNotFoundError:
+        return "0.1.0"
+    except Exception:
+        return "0.1.0"
+
+
 def main() -> int:
     """Main function parsing arguments and starting event loop."""
-    parser = argparse.ArgumentParser(description="SuperADAM NeXus & pySAred Reduced Data Explorer")
+    parser = argparse.ArgumentParser(
+        prog="pySAview",
+        description="SuperADAM NeXus & pySAred Reduced Data Explorer",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"pySAview {_get_app_version()}",
+    )
     parser.add_argument(
         "files",
         nargs="*",
         default=[],
-        help="Optional path(s) to .nxs NeXus scans or pySAred reduced (.dat / summary .txt) files to open upon launch.",
+        help=(
+            "Optional path(s) to .nxs NeXus scans, pySAred reduced (.dat / summary .txt) files, "
+            "a .pysaview.h5 session file, or an import folder to open upon launch."
+        ),
     )
     parser.add_argument(
         "--smoke-test",
@@ -203,20 +226,35 @@ def main() -> int:
     if args.smoke_test:
         return _run_smoke_test(args.smoke_test)
 
+    target_paths: list[Path] = []
+    for raw_arg in args.files:
+        candidate = Path(raw_arg)
+        if not candidate.exists():
+            print(f"Warning: path does not exist: {raw_arg}", file=sys.stderr)
+            continue
+        target_paths.append(candidate.resolve())
+
     app = create_app()
     window_cls = MainWindow
     if window_cls is None:
         from pySAview.ui.main_window import MainWindow as window_cls
     window = window_cls()
 
-    # Determine file(s) or import directory to open
-    target_paths = [Path(f).resolve() for f in args.files if Path(f).exists()]
+    # Determine session file, scan file(s), or import directory to open
     if len(target_paths) == 1 and target_paths[0].is_dir():
         window.set_import_directory(target_paths[0])
     elif target_paths:
-        target_files = [p for p in target_paths if p.is_file()]
-        if target_files:
-            window.start_load_files(target_files)
+        from pySAview.core.session_file import is_session_path
+
+        file_paths = [p for p in target_paths if p.is_file()]
+        session_files = [p for p in file_paths if is_session_path(p)]
+        other_files = [p for p in file_paths if not is_session_path(p)]
+        if session_files:
+            window.open_session(session_files[0])
+            if other_files:
+                window.start_load_files(other_files, clear_existing=False)
+        elif other_files:
+            window.start_load_files(other_files)
 
     window.show()
     return app.exec()

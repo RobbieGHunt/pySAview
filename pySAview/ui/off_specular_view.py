@@ -972,6 +972,7 @@ class OffSpecularView(QWidget):
     """Heatmap of Y-integrated detector intensity versus X pixel and scan point."""
 
     curvature_changed = pyqtSignal(str)  # emits active scan file_path when curvature changes
+    calibration_changed = pyqtSignal(str)  # emits active scan file_path when user edits angle calibration
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -3488,6 +3489,7 @@ class OffSpecularView(QWidget):
         self._cal_message = ""
         self._ensure_calibration()
         self._sync_cal_controls()
+        self.calibration_changed.emit(self.scan_data.file_path)
         self._redraw()
 
     def _sync_cal_controls(self) -> None:
@@ -3574,6 +3576,7 @@ class OffSpecularView(QWidget):
             return
         scan.angle_calibration = cal
         self._sync_cal_controls()
+        self.calibration_changed.emit(scan.file_path)
         self._redraw()
 
     def _on_calibration_edited(
@@ -3632,6 +3635,7 @@ class OffSpecularView(QWidget):
             return
         scan.angle_calibration = cal
         self._sync_cal_controls()
+        self.calibration_changed.emit(scan.file_path)
         self._redraw()
 
     def _clear_alpha_items(self) -> None:

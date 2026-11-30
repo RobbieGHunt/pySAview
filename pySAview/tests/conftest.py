@@ -14,6 +14,11 @@ def isolate_preferences(tmp_path, monkeypatch):
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_teardown(item):
+    app = QApplication.instance()
+    if app is not None:
+        for widget in app.topLevelWidgets():
+            if hasattr(widget, "_session_dirty"):
+                widget._session_dirty = False
     result = yield
     app = QApplication.instance()
     if app is not None:

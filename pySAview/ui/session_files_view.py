@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 from pySAview.core.models import ScanData
 from pySAview.ui import icons
 from pySAview.ui.flow_layout import FlowLayout
+from pySAview.ui.theme import semantic_colors, set_semantic_role
 
 
 class SessionFilesView(QWidget):
@@ -85,12 +86,13 @@ class SessionFilesView(QWidget):
         self.lbl_header = QLabel("Loaded Scans (0)")
         self.lbl_header.setMinimumWidth(0)
         self.lbl_header.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_header.setStyleSheet("font-weight: 700; font-size: 13px; color: #0284c7;")
+        set_semantic_role(self.lbl_header, "section-title", is_dark=self.is_dark_mode)
         header_row.addWidget(self.lbl_header, 1)
 
         self.btn_minimize = QPushButton()
         self.btn_minimize.setIcon(icons.get_icon("panel_left_close", is_dark=self.is_dark_mode))
         self.btn_minimize.setToolTip("Minimize Sidebar to left (Ctrl+B)")
+        self.btn_minimize.setAccessibleName("Minimize loaded scans sidebar")
         self.btn_minimize.setFixedSize(28, 26)
         self.btn_minimize.clicked.connect(self.toggle_minimized)
         header_row.addWidget(self.btn_minimize)
@@ -125,19 +127,23 @@ class SessionFilesView(QWidget):
         folder_hdr.setContentsMargins(0, 0, 0, 0)
         folder_hdr.setSpacing(4)
         self.lbl_import_folder_title = QLabel("Import Folder:")
-        self.lbl_import_folder_title.setStyleSheet("font-weight: 700; font-size: 11px; color: #0369a1;")
+        set_semantic_role(self.lbl_import_folder_title, "info", is_dark=self.is_dark_mode)
+        self.lbl_import_folder_title.setStyleSheet(
+            f"color: {semantic_colors(self.is_dark_mode)['info']}; font-weight: 700;"
+        )
         folder_hdr.addWidget(self.lbl_import_folder_title, 0)
 
         self.lbl_import_folder = QLabel("Not set")
         self.lbl_import_folder.setMinimumWidth(0)
         self.lbl_import_folder.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_import_folder.setToolTip("No import folder set. Click 'Set Folder…' to import and track a directory.")
-        self.lbl_import_folder.setStyleSheet("color: #64748b; font-size: 11px;")
+        set_semantic_role(self.lbl_import_folder, "muted", is_dark=self.is_dark_mode)
         folder_hdr.addWidget(self.lbl_import_folder, 1)
 
         self.btn_clear_import_folder = QPushButton()
         self.btn_clear_import_folder.setFixedSize(22, 20)
         self.btn_clear_import_folder.setToolTip("Clear import folder link (keeps currently loaded scans)")
+        self.btn_clear_import_folder.setAccessibleName("Clear import folder")
         self.btn_clear_import_folder.setEnabled(False)
         self.btn_clear_import_folder.clicked.connect(self.clear_import_folder_requested.emit)
         folder_hdr.addWidget(self.btn_clear_import_folder, 0)
@@ -166,9 +172,11 @@ class SessionFilesView(QWidget):
         # 3. List of loaded scans with checkboxes for chart overlay
         self.list_files = QListWidget()
         self.list_files.setMinimumSize(0, 60)
+        self.list_files.setAccessibleName("Loaded scans list")
         self.list_files.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
         self.list_files.currentItemChanged.connect(self._on_current_item_changed)
         self.list_files.itemChanged.connect(self._on_item_check_changed)
+        self.lbl_header.setBuddy(self.list_files)
         self._shortcut_unload = QShortcut(QKeySequence.StandardKey.Delete, self.list_files)
         self._shortcut_unload.setContext(Qt.ShortcutContext.WidgetShortcut)
         self._shortcut_unload.activated.connect(self.close_requested.emit)
@@ -180,12 +188,12 @@ class SessionFilesView(QWidget):
         grp_layout.setContentsMargins(6, 10, 6, 6)
         grp_layout.setSpacing(6)
 
-        lbl_hint = QLabel("☑ Tick box to include in Scan Chart overlay")
-        lbl_hint.setStyleSheet("color: #64748b; font-size: 11px;")
-        lbl_hint.setWordWrap(True)
-        lbl_hint.setMinimumWidth(0)
-        lbl_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        grp_layout.addWidget(lbl_hint)
+        self.lbl_overlay_hint = QLabel("☑ Tick box to include in Scan Chart overlay")
+        set_semantic_role(self.lbl_overlay_hint, "muted", is_dark=self.is_dark_mode)
+        self.lbl_overlay_hint.setWordWrap(True)
+        self.lbl_overlay_hint.setMinimumWidth(0)
+        self.lbl_overlay_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        grp_layout.addWidget(self.lbl_overlay_hint)
 
         btn_row = FlowLayout(margin=0, h_spacing=6, v_spacing=4)
         self.btn_select_all = QPushButton("Select All")
@@ -216,11 +224,15 @@ class SessionFilesView(QWidget):
         self.lbl_info_title = QLabel("Active Sample:")
         self.lbl_info_title.setWordWrap(True)
         self.lbl_info_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_info_title.setStyleSheet("font-weight: 700; font-size: 11px; color: #0369a1;")
+        set_semantic_role(self.lbl_info_title, "info", is_dark=self.is_dark_mode)
+        self.lbl_info_title.setStyleSheet(
+            f"color: {semantic_colors(self.is_dark_mode)['info']}; font-weight: 700;"
+        )
         info_layout.addWidget(self.lbl_info_title)
 
         self.lbl_info_desc = QLabel("No file active")
-        self.lbl_info_desc.setStyleSheet("color: #334155; font-size: 11px;")
+        set_semantic_role(self.lbl_info_desc, "muted", is_dark=self.is_dark_mode)
+        self.lbl_info_desc.setStyleSheet("color: #334155;")
         self.lbl_info_desc.setWordWrap(True)
         self.lbl_info_desc.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         info_layout.addWidget(self.lbl_info_desc)
@@ -245,6 +257,7 @@ class SessionFilesView(QWidget):
         self.btn_expand = QPushButton()
         self.btn_expand.setIcon(icons.get_icon("panel_left_open", is_dark=self.is_dark_mode))
         self.btn_expand.setToolTip("Expand Sidebar (Ctrl+B)")
+        self.btn_expand.setAccessibleName("Expand loaded scans sidebar")
         self.btn_expand.setFixedSize(28, 26)
         self.btn_expand.clicked.connect(self.toggle_minimized)
         mini_layout.addWidget(self.btn_expand)
@@ -252,9 +265,10 @@ class SessionFilesView(QWidget):
         self.lbl_mini_count = QLabel("0")
         self.lbl_mini_count.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_mini_count.setToolTip("Loaded Scans Count — Click to Expand")
+        set_semantic_role(self.lbl_mini_count, "muted", is_dark=self.is_dark_mode)
         self.lbl_mini_count.setStyleSheet(
-            "background-color: #0284c7; color: #ffffff; border-radius: 9px; "
-            "font-size: 10px; font-weight: 700; min-width: 18px; min-height: 18px; padding: 0 4px;"
+            "background-color: #0369a1; color: #ffffff; border-radius: 9px; "
+            "font-weight: 700; min-width: 18px; min-height: 18px; padding: 0 4px;"
         )
         mini_layout.addWidget(self.lbl_mini_count, 0, Qt.AlignmentFlag.AlignHCenter)
 
@@ -344,10 +358,10 @@ class SessionFilesView(QWidget):
     def _apply_import_folder_label_style(self) -> None:
         if self._import_folder is not None:
             color = "#e2e8f0" if self.is_dark_mode else "#1e293b"
-            self.lbl_import_folder.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 600;")
+            self.lbl_import_folder.setProperty("role", "muted")
+            self.lbl_import_folder.setStyleSheet(f"color: {color}; font-weight: 600;")
         else:
-            color = "#94a3b8" if self.is_dark_mode else "#64748b"
-            self.lbl_import_folder.setStyleSheet(f"color: {color}; font-size: 11px;")
+            set_semantic_role(self.lbl_import_folder, "muted", is_dark=self.is_dark_mode)
 
     def get_check_state(self, key: str) -> bool | None:
         """Return True/False for ``key``'s overlay checkbox, or None if not in the list."""
@@ -506,6 +520,16 @@ class SessionFilesView(QWidget):
         if emit_signal:
             self.active_file_changed.emit(key)
 
+    def ordered_keys(self) -> list[str]:
+        """Return all loaded file path keys in their current sidebar display order."""
+        keys: list[str] = []
+        for i in range(self.list_files.count()):
+            it = self.list_files.item(i)
+            k = it.data(Qt.ItemDataRole.UserRole)
+            if k:
+                keys.append(str(k))
+        return keys
+
     def get_checked_keys(self) -> list[str]:
         """Return list of file path keys currently checked for chart overlay."""
         checked = []
@@ -577,6 +601,7 @@ class SessionFilesView(QWidget):
     def set_theme(self, is_dark: bool) -> None:
         """Update vector icons and theme colors."""
         self.is_dark_mode = is_dark
+        colors = semantic_colors(is_dark)
         self.btn_open.setIcon(icons.get_icon("file_plus", is_dark=is_dark))
         self.btn_close.setIcon(icons.get_icon("x_circle", is_dark=is_dark))
         self.btn_set_import_folder.setIcon(icons.get_icon("folder", is_dark=is_dark))
@@ -585,12 +610,20 @@ class SessionFilesView(QWidget):
         self.btn_minimize.setIcon(icons.get_icon("panel_left_close", is_dark=is_dark))
         self.btn_expand.setIcon(icons.get_icon("panel_left_open", is_dark=is_dark))
 
+        set_semantic_role(self.lbl_header, "section-title", is_dark=is_dark)
+        set_semantic_role(self.lbl_overlay_hint, "muted", is_dark=is_dark)
+        set_semantic_role(self.lbl_import_folder_title, "info", is_dark=is_dark)
+        self.lbl_import_folder_title.setStyleSheet(f"color: {colors['info']}; font-weight: 700;")
+        set_semantic_role(self.lbl_info_title, "info", is_dark=is_dark)
+        self.lbl_info_title.setStyleSheet(f"color: {colors['info']}; font-weight: 700;")
+        set_semantic_role(self.lbl_info_desc, "muted", is_dark=is_dark)
+        set_semantic_role(self.lbl_mini_count, "muted", is_dark=is_dark)
+
         if is_dark:
-            self.lbl_header.setStyleSheet("font-weight: 700; font-size: 13px; color: #38bdf8;")
             self.minimized_container.setStyleSheet("background-color: #0f172a; border-right: 1px solid #334155;")
             self.lbl_mini_count.setStyleSheet(
-                "background-color: #38bdf8; color: #0f172a; border-radius: 9px; "
-                "font-size: 10px; font-weight: 700; min-width: 18px; min-height: 18px; padding: 0 4px;"
+                f"background-color: {colors['accent']}; color: #0f172a; border-radius: 9px; "
+                "font-weight: 700; min-width: 18px; min-height: 18px; padding: 0 4px;"
             )
             self.import_folder_frame.setStyleSheet("""
                 QFrame#importFolderFrame {
@@ -599,7 +632,6 @@ class SessionFilesView(QWidget):
                     border-radius: 6px;
                 }
             """)
-            self.lbl_import_folder_title.setStyleSheet("font-weight: 700; font-size: 11px; color: #38bdf8;")
             self.info_frame.setStyleSheet("""
                 QFrame {
                     background-color: #0f172a;
@@ -608,14 +640,12 @@ class SessionFilesView(QWidget):
                     padding: 6px;
                 }
             """)
-            self.lbl_info_title.setStyleSheet("font-weight: 700; font-size: 11px; color: #38bdf8;")
-            self.lbl_info_desc.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+            self.lbl_info_desc.setStyleSheet("color: #cbd5e1;")
         else:
-            self.lbl_header.setStyleSheet("font-weight: 700; font-size: 13px; color: #0284c7;")
             self.minimized_container.setStyleSheet("background-color: #f1f5f9; border-right: 1px solid #cbd5e1;")
             self.lbl_mini_count.setStyleSheet(
-                "background-color: #0284c7; color: #ffffff; border-radius: 9px; "
-                "font-size: 10px; font-weight: 700; min-width: 18px; min-height: 18px; padding: 0 4px;"
+                f"background-color: {colors['accent']}; color: #ffffff; border-radius: 9px; "
+                "font-weight: 700; min-width: 18px; min-height: 18px; padding: 0 4px;"
             )
             self.import_folder_frame.setStyleSheet("""
                 QFrame#importFolderFrame {
@@ -624,7 +654,6 @@ class SessionFilesView(QWidget):
                     border-radius: 6px;
                 }
             """)
-            self.lbl_import_folder_title.setStyleSheet("font-weight: 700; font-size: 11px; color: #0369a1;")
             self.info_frame.setStyleSheet("""
                 QFrame {
                     background-color: #f1f5f9;
@@ -633,6 +662,5 @@ class SessionFilesView(QWidget):
                     padding: 6px;
                 }
             """)
-            self.lbl_info_title.setStyleSheet("font-weight: 700; font-size: 11px; color: #0369a1;")
-            self.lbl_info_desc.setStyleSheet("color: #334155; font-size: 11px;")
+            self.lbl_info_desc.setStyleSheet("color: #334155;")
         self._apply_import_folder_label_style()

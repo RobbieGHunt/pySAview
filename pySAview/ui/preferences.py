@@ -26,6 +26,29 @@ DEFAULT_WINDOW_SIZE: tuple[int, int] = (1300, 860)
 DEFAULT_AUTO_REFRESH_INTERVAL_S: int = 30
 MIN_WINDOW_WIDTH: int = 640
 MIN_WINDOW_HEIGHT: int = 480
+MAX_RECENT_PATHS: int = 10
+
+
+def _sanitize_recent_paths(value: Any) -> list[str]:
+    """Return up to ``MAX_RECENT_PATHS`` unique non-empty file path strings."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if not text:
+            continue
+        norm = os.path.normcase(os.path.normpath(text))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(text)
+        if len(cleaned) >= MAX_RECENT_PATHS:
+            break
+    return cleaned
 
 
 def _read_raw_preferences(settings: QSettings | None = None) -> dict[str, Any]:
@@ -194,6 +217,7 @@ def save_preferences(window) -> None:
         window_maximized=bool(window.isMaximized()),
         auto_refresh_enabled=bool(getattr(window, "auto_refresh_enabled", False)),
         auto_refresh_interval_s=int(getattr(window, "auto_refresh_interval_s", DEFAULT_AUTO_REFRESH_INTERVAL_S)),
+        recent_paths=_sanitize_recent_paths(getattr(window, "recent_paths", [])),
         export=dict(
             light_background=bool(export_prefs.light_background),
             png_scale=int(export_prefs.png_scale),
@@ -209,6 +233,10 @@ def save_preferences(window) -> None:
 def restore_preferences(window) -> None:
     data = _read_raw_preferences(window.settings)
     if not data:
+        if hasattr(window, "recent_paths"):
+            window.recent_paths = _sanitize_recent_paths(window.recent_paths)
+        if hasattr(window, "_rebuild_recent_menu"):
+            window._rebuild_recent_menu()
         if hasattr(window, "_apply_user_preferences"):
             window._apply_user_preferences(save=False)
         return
@@ -216,6 +244,10 @@ def restore_preferences(window) -> None:
     directory = data.get("directory")
     if isinstance(directory, str):
         window.last_load_directory = directory
+
+    window.recent_paths = _sanitize_recent_paths(data.get("recent_paths", []))
+    if hasattr(window, "_rebuild_recent_menu"):
+        window._rebuild_recent_menu()
 
     saved = data.get("controls", {})
     if isinstance(saved, dict):
@@ -321,6 +353,9 @@ def reset_preferences(window) -> None:
     window.auto_refresh_interval_s = DEFAULT_AUTO_REFRESH_INTERVAL_S
     window.export_prefs = ExportPreferences()
     window.last_load_directory = str(Path.home())
+    window.recent_paths = []
+    if hasattr(window, "_rebuild_recent_menu"):
+        window._rebuild_recent_menu()
 
     with QSignalBlocker(window.view_charts.combo_dat_angle):
         idx = window.view_charts.combo_dat_angle.findData("Qz")

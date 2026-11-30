@@ -103,6 +103,7 @@ class ScanPlotView(QWidget):
 
     curvature_changed = pyqtSignal(str)
     background_toggled = pyqtSignal(str)
+    reduction_params_changed = pyqtSignal(str)
     jump_to_detector_requested = pyqtSignal()
     jump_to_offspec_requested = pyqtSignal()
 
@@ -1190,6 +1191,7 @@ class ScanPlotView(QWidget):
         if self._syncing_reduction_ui or self.scan_data is None:
             return
         self._write_reduction_controls_to_scan()
+        self.reduction_params_changed.emit(self.scan_data.file_path)
         self._update_plot()
 
     def _on_reduction_bkg_toggled(self, checked: bool) -> None:
@@ -1331,6 +1333,7 @@ class ScanPlotView(QWidget):
             note += " (overillumination is off)"
         role = "warning" if (est.is_sloped or not p.overillumination) else "info"
         self._set_plateau_feedback(note, role)
+        self.reduction_params_changed.emit(scan.file_path)
         self._update_plot()
 
     def _on_reduction_curvature_changed(self, value: float) -> None:
@@ -1403,6 +1406,7 @@ class ScanPlotView(QWidget):
         n = len(targets)
         skip_note = f" ({skipped_reduced} pre-reduced skipped)" if skipped_reduced else ""
         self._set_reduction_feedback(f"Copied reduction settings to {n} checked scan(s){skip_note}.", "success")
+        self.reduction_params_changed.emit(src.file_path)
         self._update_plot()
 
     def _effective_roi_and_bkg_counts(
@@ -1785,6 +1789,7 @@ class ScanPlotView(QWidget):
         button.setProperty("role", "log-toggle")
         button.setMinimumHeight(30)
         button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        button.resize(max(44, button.sizeHint().width()), 30)
         return button
 
     def _apply_log_button_styles(self) -> None:

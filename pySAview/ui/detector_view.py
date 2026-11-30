@@ -972,11 +972,11 @@ class DetectorView(QWidget):
         f2_data = np.asarray(flipper2.data, dtype=float)[:self._total_frames] if flipper2 is not None else None
         is_4ch = has_four_channel_flippers(f1_data, f2_data)
         written = getattr(self.scan_data, "written_frames", None)
-        if written is None and (
-            self.reader is not None and self.scan_data.detector_path
-            and self.scan_data.detector_path in self.reader.file
-        ):
-            written = _written_frames(self.reader.file[self.scan_data.detector_path])
+        if written is None and self.reader is not None and self.scan_data.detector_path:
+            det_root = self.reader.root
+            det_rel = self.scan_data.detector_path.lstrip("/")
+            if det_rel in det_root:
+                written = _written_frames(det_root[det_rel])
         if written is not None and len(written) == self._total_frames and np.any(written):
             written_ok = np.asarray(written, dtype=bool)
         else:
