@@ -58,7 +58,11 @@ from pySAview.ui.file_loading import FileLoadThread, warm_scipy_special_async
 from pySAview.ui import icons
 from pySAview.ui.flow_layout import refresh_combo_popups
 from pySAview.ui.help_dialogs import QuickGuideDialog, ShortcutsDialog, show_about_dialog
-from pySAview.ui.plot_tools import ExportPreferences, set_export_preferences
+from pySAview.ui.plot_tools import (
+    ExportPreferences,
+    _existing_directory,
+    set_export_preferences,
+)
 from pySAview.ui.preferences import (
     DEFAULT_AUTO_REFRESH_INTERVAL_S,
     MAX_RECENT_PATHS,
@@ -152,6 +156,8 @@ class MainWindow(QMainWindow):
 
         self.settings = settings if settings is not None else QSettings("ILL SuperADAM", "pySAview")
         self.last_load_directory = str(Path.home())
+        self.last_export_directory: str = ""
+        self.last_session_directory: str = ""
         self._init_ui()
         self._connect_session_view_dirty_signals()
         install_wheel_focus_guard(self)
@@ -959,6 +965,14 @@ class MainWindow(QMainWindow):
             return self._save_session_to_path(self.current_session_path)
         return self.save_session_as()
 
+    def _pick_existing_dir(self, *candidates: Path | str | None) -> Path:
+        """Return the first existing directory (or nearest existing ancestor), falling back to home."""
+        for raw in candidates:
+            found = _existing_directory(raw)
+            if found is not None:
+                return found
+        return Path.home()
+
     def save_session_as(self) -> bool:
         """Prompt for a ``.pysaview.h5`` destination and save the current workspace."""
         if not self.loaded_scans:
@@ -971,10 +985,10 @@ class MainWindow(QMainWindow):
         if self.current_session_path is not None:
             suggested = str(self.current_session_path)
         else:
-            base_dir = (
-                Path(self.last_load_directory)
-                if Path(self.last_load_directory).is_dir()
-                else Path.home()
+            base_dir = self._pick_existing_dir(
+                self.last_session_directory,
+                self.last_export_directory,
+                self.last_load_directory,
             )
             stem = "session"
             if self.active_file_path is not None and self.active_file_path.stem:
@@ -1058,7 +1072,7 @@ class MainWindow(QMainWindow):
             return False
 
         self.current_session_path = saved_path
-        self.last_load_directory = str(saved_path.parent)
+        self.last_session_directory = str(saved_path.parent)
         self._session_dirty = False
         self._update_window_title()
         self._add_recent_path(saved_path)
@@ -1081,12 +1095,13 @@ class MainWindow(QMainWindow):
 
     def open_session_dialog(self) -> bool:
         """Prompt for a ``.pysaview.h5`` file and load it as the active session."""
-        if self.current_session_path is not None and self.current_session_path.parent.is_dir():
-            start_dir = str(self.current_session_path.parent)
-        elif Path(self.last_load_directory).is_dir():
-            start_dir = self.last_load_directory
-        else:
-            start_dir = str(Path.home())
+        start_dir = str(
+            self._pick_existing_dir(
+                self.current_session_path.parent if self.current_session_path is not None else None,
+                self.last_session_directory,
+                self.last_load_directory,
+            )
+        )
 
         chosen, _ = QFileDialog.getOpenFileName(
             self,
@@ -1191,7 +1206,7 @@ class MainWindow(QMainWindow):
                 self.tabs.setCurrentIndex(1)
 
             self.current_session_path = target
-            self.last_load_directory = str(target.parent)
+            self.last_session_directory = str(target.parent)
             self._session_dirty = False
             self._update_window_title()
         finally:
@@ -1207,7 +1222,7 @@ class MainWindow(QMainWindow):
 
     def _on_action_open(self) -> None:
         warm_scipy_special_async()
-        start_dir = self.last_load_directory if Path(self.last_load_directory).is_dir() else str(Path.home())
+        start_dir = str(self._pick_existing_dir(self.last_load_directory))
         file_paths, _ = QFileDialog.getOpenFileNames(
             self,
             "Open / Add Scan or Reduced Reflectivity File(s)",
@@ -1288,12 +1303,7 @@ class MainWindow(QMainWindow):
 
     def _on_action_set_import_folder(self) -> None:
         warm_scipy_special_async()
-        if self.import_directory is not None and self.import_directory.is_dir():
-            start_dir = str(self.import_directory)
-        elif Path(self.last_load_directory).is_dir():
-            start_dir = self.last_load_directory
-        else:
-            start_dir = str(Path.home())
+        start_dir = str(self._pick_existing_dir(self.import_directory, self.last_load_directory))
         folder = QFileDialog.getExistingDirectory(
             self,
             "Select Import Directory",
@@ -2420,6 +2430,7 @@ class MainWindow(QMainWindow):
             return
         valid_paths = [p for p in local_paths if p.is_file() and is_supported_scan_path(p)]
         if valid_paths:
+            self.last_load_directory = str(valid_paths[0].resolve().parent)
             self.start_load_files(valid_paths, clear_existing=False)
         elif local_paths:
             self.status_bar.showMessage(

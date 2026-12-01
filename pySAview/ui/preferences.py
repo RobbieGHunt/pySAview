@@ -12,7 +12,7 @@ from PyQt6.QtCore import QSettings, QSignalBlocker, Qt
 from PyQt6.QtWidgets import QAbstractButton, QApplication, QComboBox, QDoubleSpinBox, QSpinBox
 
 from pySAview.core.curve_colors import DEFAULT_SHADE_RANGE
-from pySAview.ui.plot_tools import ExportPreferences
+from pySAview.ui.plot_tools import ExportPreferences, set_last_export_directory
 from pySAview.ui.theme import (
     DEFAULT_PLOT_FONT_SIZE,
     DEFAULT_UI_FONT_SIZE,
@@ -225,6 +225,8 @@ def save_preferences(window) -> None:
         controls=values,
         dark=bool(window.is_dark_mode),
         directory=str(window.last_load_directory),
+        last_export_directory=str(getattr(window, "last_export_directory", "") or ""),
+        last_session_directory=str(getattr(window, "last_session_directory", "") or ""),
         shades=list(window.view_charts.shade_range),
         ui_font_size=int(getattr(window, "ui_font_size", DEFAULT_UI_FONT_SIZE)),
         ui_scale_factor=_sanitize_scale_factor(getattr(window, "ui_scale_factor", "auto")),
@@ -250,6 +252,11 @@ def save_preferences(window) -> None:
 def restore_preferences(window) -> None:
     data = _read_raw_preferences(window.settings)
     if not data:
+        if hasattr(window, "last_export_directory"):
+            window.last_export_directory = ""
+        if hasattr(window, "last_session_directory"):
+            window.last_session_directory = ""
+        set_last_export_directory("")
         if hasattr(window, "recent_paths"):
             window.recent_paths = _sanitize_recent_paths(window.recent_paths)
         if hasattr(window, "_rebuild_recent_menu"):
@@ -261,6 +268,18 @@ def restore_preferences(window) -> None:
     directory = data.get("directory")
     if isinstance(directory, str):
         window.last_load_directory = directory
+
+    last_export_dir = data.get("last_export_directory")
+    if isinstance(last_export_dir, str):
+        window.last_export_directory = last_export_dir.strip()
+    elif hasattr(window, "last_export_directory"):
+        window.last_export_directory = ""
+
+    last_session_dir = data.get("last_session_directory")
+    if isinstance(last_session_dir, str):
+        window.last_session_directory = last_session_dir.strip()
+    elif hasattr(window, "last_session_directory"):
+        window.last_session_directory = ""
 
     window.recent_paths = _sanitize_recent_paths(data.get("recent_paths", []))
     if hasattr(window, "_rebuild_recent_menu"):
@@ -351,6 +370,7 @@ def restore_preferences(window) -> None:
         window.act_dark_mode.setChecked(data["dark"])
     if hasattr(window, "_apply_user_preferences"):
         window._apply_user_preferences(save=False)
+    set_last_export_directory(getattr(window, "last_export_directory", ""))
 
 
 def reset_preferences(window) -> None:
@@ -370,6 +390,9 @@ def reset_preferences(window) -> None:
     window.auto_refresh_interval_s = DEFAULT_AUTO_REFRESH_INTERVAL_S
     window.export_prefs = ExportPreferences()
     window.last_load_directory = str(Path.home())
+    window.last_export_directory = ""
+    window.last_session_directory = ""
+    set_last_export_directory("")
     window.recent_paths = []
     if hasattr(window, "_rebuild_recent_menu"):
         window._rebuild_recent_menu()

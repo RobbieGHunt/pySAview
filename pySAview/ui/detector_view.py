@@ -68,6 +68,8 @@ from pySAview.ui.plot_tools import (
     ask_output_path,
     export_plot_image,
     install_context_export,
+    record_export_directory,
+    resolve_dialog_directory,
     tool_button,
 )
 from pySAview.ui.theme import apply_plot_font_size, apply_plot_theme, get_safe_colormap
@@ -1692,9 +1694,16 @@ class DetectorView(QWidget):
     def _load_roi_definition(self):
         if self.scan_data is None or not self.scan_data.has_detector_2d:
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Load ROI into this scan", "", "ROI definitions (*.json)")
+        start_dir = resolve_dialog_directory(self, prefer_export=True)
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load ROI into this scan",
+            str(start_dir) if start_dir is not None else "",
+            "ROI definitions (*.json)",
+        )
         if not path:
             return
+        record_export_directory(self, Path(path).parent)
         try:
             record = load_roi(path)
             record.validate_scan(self.scan_data.detector_shape, self.scan_data.file_path)

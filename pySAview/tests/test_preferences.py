@@ -383,3 +383,149 @@ def test_spin_filter_not_sticky_across_launches_in_global_preferences(qtbot, tmp
         assert second.view_charts.combo_spin.currentData() == "split"
     finally:
         second.close()
+
+
+def test_dialogs_remember_open_export_roi_and_session_directories(qtbot, tmp_path, monkeypatch):
+    """Opening, saving, exporting, and loading ROIs/sessions remember their last-used directories across dialogs and restarts."""
+    from pathlib import Path
+    import pytest
+    from pySAview.ui.plot_tools import ask_output_path, set_last_export_directory
+    from pySAview.ui.preferences import reset_preferences
+    from pySAview.ui.preferences_dialog import PreferencesDialog
+
+    data_dir = tmp_path / "raw_data"
+    export_dir = tmp_path / "exports"
+    roi_dir = tmp_path / "rois"
+    session_dir = tmp_path / "sessions"
+    pref_dir = tmp_path / "pinned_exports"
+    deleted_sub = export_dir / "ephemeral_sub"
+    for d in (data_dir, export_dir, roi_dir, session_dir, pref_dir, deleted_sub):
+        d.mkdir(parents=True)
+
+    settings = QSettings(str(tmp_path / "dir_memory.ini"), QSettings.Format.IniFormat)
+    first = MainWindow(settings=settings)
+    qtbot.addWidget(first)
+    try:
+        first.last_load_directory = str(data_dir)
+
+        # 1. First export with no remembered export dir falls back to last_load_directory.
+        seen_save: list[str] = []
+        chosen_out = export_dir / "curve.tsv"
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            lambda _p, _t, suggested, _f: (seen_save.append(suggested) or str(chosen_out), "TSV (*.tsv)"),
+        )
+        target = ask_output_path(first, "Export", "curve.tsv", "TSV (*.tsv)", ())
+        assert target == chosen_out
+        assert seen_save[-1] == str(data_dir / "curve.tsv")
+        assert first.last_export_directory == str(export_dir.resolve())
+
+        # 2. Next export starts directly in the remembered export directory.
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            lambda _p, _t, suggested, _f: (seen_save.append(suggested) or "", "PNG (*.png)"),
+        )
+        assert ask_output_path(first, "Export", "plot.png", "PNG (*.png)", ()) is None
+        assert seen_save[-1] == str(export_dir.resolve() / "plot.png")
+        assert first.last_export_directory == str(export_dir.resolve())  # cancel keeps previous dir
+
+        # 3. Source-safety violation must NOT overwrite the remembered export directory.
+        source_file = data_dir / "005572.nxs"
+        source_file.write_bytes(b"raw")
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            lambda _p, _t, suggested, _f: (str(source_file), "PNG (*.png)"),
+        )
+        with pytest.raises(ValueError):
+            ask_output_path(first, "Export", "bad.png", "PNG (*.png)", [str(source_file)])
+        assert first.last_export_directory == str(export_dir.resolve())
+
+        # 4. DetectorView Load ROI starts in the remembered export dir and remembers the loaded ROI dir.
+        example = Path(__file__).resolve().parent.parent / "example_data" / "005572.nxs"
+        assert first.load_file(example)
+        first.last_load_directory = str(data_dir)  # keep data_dir as our raw data folder
+        roi_file = roi_dir / "custom.roi.json"
+        seen_open_roi: list[str] = []
+        monkeypatch.setattr(
+            QFileDialog,
+            "getOpenFileName",
+            lambda _p, _t, start_dir, _f: (seen_open_roi.append(start_dir) or str(roi_file), "JSON (*.json)"),
+        )
+        monkeypatch.setattr("pySAview.ui.detector_view.QMessageBox.warning", lambda *a, **k: None)
+        first.view_detector._load_roi_definition()
+        assert seen_open_roi == [str(export_dir.resolve())]
+        assert first.last_export_directory == str(roi_dir.resolve())
+
+        # 5. Session save/open dialogs track last_session_directory without clobbering last_load_directory.
+        session_file = session_dir / "work.pysaview.h5"
+        seen_session_save: list[str] = []
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            lambda _p, _t, suggested, _f: (seen_session_save.append(suggested) or str(session_file), ""),
+        )
+        assert first.save_session_as() is True
+        assert seen_session_save == [str(roi_dir.resolve() / f"{example.stem}.pysaview.h5")]
+        assert first.last_session_directory == str(session_dir.resolve())
+        assert first.last_load_directory == str(data_dir)  # raw data open dir preserved
+
+        seen_session_open: list[str] = []
+        first.current_session_path = None
+        monkeypatch.setattr(
+            QFileDialog,
+            "getOpenFileName",
+            lambda _p, _t, start_dir, _f: (seen_session_open.append(start_dir) or "", ""),
+        )
+        assert first.open_session_dialog() is False
+        assert seen_session_open == [str(session_dir.resolve())]
+
+        # 6. Persistence across restart restores all three remembered directories.
+        save_preferences(first)
+    finally:
+        first._session_dirty = False
+        first.close()
+
+    set_last_export_directory("")
+    second = MainWindow(settings=settings)
+    qtbot.addWidget(second)
+    try:
+        assert second.last_load_directory == str(data_dir)
+        assert second.last_export_directory == str(roi_dir.resolve())
+        assert second.last_session_directory == str(session_dir.resolve())
+
+        # 7. Deleted remembered subfolder falls back to its nearest existing ancestor directory.
+        second.last_export_directory = str(deleted_sub)
+        deleted_sub.rmdir()
+        seen_fallback: list[str] = []
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            lambda _p, _t, suggested, _f: (seen_fallback.append(suggested) or "", "PNG (*.png)"),
+        )
+        ask_output_path(second, "Export", "fallback.png", "PNG (*.png)", ())
+        assert seen_fallback == [str(export_dir / "fallback.png")]
+
+        # 8. Setting a new Default export folder in Preferences takes effect immediately.
+        dlg = PreferencesDialog(second)
+        qtbot.addWidget(dlg)
+        dlg.edit_export_dir.setText(str(pref_dir))
+        dlg.apply_to_window()
+        seen_pref: list[str] = []
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            lambda _p, _t, suggested, _f: (seen_pref.append(suggested) or "", "PNG (*.png)"),
+        )
+        ask_output_path(second, "Export", "pinned.png", "PNG (*.png)", ())
+        assert seen_pref == [str(pref_dir / "pinned.png")]
+
+        # 9. Resetting preferences clears remembered export and session directories cleanly.
+        reset_preferences(second)
+        assert second.last_export_directory == ""
+        assert second.last_session_directory == ""
+    finally:
+        second._session_dirty = False
+        second.close()

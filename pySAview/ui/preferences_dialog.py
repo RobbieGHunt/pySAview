@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import (
 )
 
 from pySAview.ui.flow_layout import refresh_combo_popups
-from pySAview.ui.plot_tools import ExportPreferences
+from pySAview.ui.plot_tools import ExportPreferences, _existing_directory, set_last_export_directory
 from pySAview.ui.preferences import (
     DEFAULT_AUTO_REFRESH_INTERVAL_S,
     VALID_AUTO_REFRESH_INTERVALS,
@@ -289,9 +289,16 @@ class PreferencesDialog(QDialog):
         self.lbl_restart_hint.setVisible(changed)
 
     def _browse_export_dir(self) -> None:
-        start = self.edit_export_dir.text().strip()
-        if not start or not Path(start).is_dir():
-            start = getattr(self._window, "last_load_directory", str(Path.home()))
+        start_path = None
+        for raw in (
+            self.edit_export_dir.text().strip(),
+            getattr(self._window, "last_export_directory", ""),
+            getattr(self._window, "last_load_directory", ""),
+        ):
+            start_path = _existing_directory(raw)
+            if start_path is not None:
+                break
+        start = str(start_path) if start_path is not None else str(Path.home())
         chosen = QFileDialog.getExistingDirectory(
             self,
             "Select Default Export Folder",
@@ -349,13 +356,18 @@ class PreferencesDialog(QDialog):
         win.remember_window_size = bool(self.chk_remember_window.isChecked())
         win.auto_refresh_enabled = bool(self.chk_auto_refresh.isChecked())
         win.auto_refresh_interval_s = int(self.combo_refresh_interval.currentData() or DEFAULT_AUTO_REFRESH_INTERVAL_S)
+        prev_export_dir = str(getattr(win.export_prefs, "export_directory", "") or "").strip()
+        new_export_dir = self.edit_export_dir.text().strip()
         win.export_prefs = ExportPreferences(
             light_background=bool(self.chk_export_light_bg.isChecked()),
             png_scale=int(self.combo_png_scale.currentData() or 1),
             dat_angle_unit=str(self.combo_dat_angle.currentData() or "Qz"),
             include_resolution=bool(self.chk_include_resolution.isChecked()),
-            export_directory=self.edit_export_dir.text().strip(),
+            export_directory=new_export_dir,
         )
+        if new_export_dir != prev_export_dir:
+            win.last_export_directory = ""
+            set_last_export_directory("")
 
         if win.act_dark_mode.isChecked() != want_dark:
             win.act_dark_mode.setChecked(want_dark)

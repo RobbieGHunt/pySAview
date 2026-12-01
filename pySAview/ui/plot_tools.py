@@ -111,6 +111,87 @@ class ExportPreferences:
 
 
 _EXPORT_PREFS = ExportPreferences()
+_LAST_EXPORT_DIRECTORY: str = ""
+
+
+def _existing_directory(raw: Path | str | None) -> Path | None:
+    """Return ``raw`` (or its nearest existing ancestor directory) when valid."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        path = Path(text)
+    except (TypeError, ValueError):
+        return None
+    if path.is_dir():
+        return path
+    for parent in path.parents:
+        if parent.is_dir():
+            return parent
+    return None
+
+
+def get_last_export_directory() -> str:
+    """Return the most recently used save/export directory (empty if unset)."""
+    return _LAST_EXPORT_DIRECTORY
+
+
+def set_last_export_directory(directory: Path | str | None) -> None:
+    """Set or clear the remembered save/export directory."""
+    global _LAST_EXPORT_DIRECTORY
+    _LAST_EXPORT_DIRECTORY = str(directory or "").strip()
+
+
+def resolve_dialog_directory(parent: QWidget | None, *, prefer_export: bool = True) -> Path | None:
+    """Pick the best starting folder for a save/export/ROI file dialog.
+
+    Order when ``prefer_export=True``:
+    1. Most recently used save/export directory (on the parent window, or module fallback).
+    2. Explicit default export folder configured in Preferences.
+    3. Most recently used open/import directory on the parent window.
+    """
+    win = parent.window() if isinstance(parent, QWidget) else None
+    candidates: list[str] = []
+    if prefer_export:
+        if win is not None and hasattr(win, "last_export_directory"):
+            win_exp = str(getattr(win, "last_export_directory", "") or "").strip()
+            if win_exp:
+                candidates.append(win_exp)
+        elif _LAST_EXPORT_DIRECTORY:
+            candidates.append(_LAST_EXPORT_DIRECTORY)
+        if _EXPORT_PREFS.export_directory:
+            candidates.append(_EXPORT_PREFS.export_directory)
+    if win is not None and hasattr(win, "last_load_directory"):
+        win_load = str(getattr(win, "last_load_directory", "") or "").strip()
+        if win_load:
+            candidates.append(win_load)
+    if not prefer_export and _EXPORT_PREFS.export_directory:
+        candidates.append(_EXPORT_PREFS.export_directory)
+    for raw in candidates:
+        found = _existing_directory(raw)
+        if found is not None:
+            return found
+    return None
+
+
+def record_export_directory(parent: QWidget | None, path: Path | str) -> None:
+    """Remember the directory of a confirmed save/export/ROI destination."""
+    if not path:
+        return
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        resolved = Path(path)
+    folder = resolved if resolved.is_dir() else resolved.parent
+    folder_str = str(folder)
+    if not folder_str:
+        return
+    set_last_export_directory(folder_str)
+    win = parent.window() if isinstance(parent, QWidget) else None
+    if win is not None and hasattr(win, "last_export_directory"):
+        win.last_export_directory = folder_str
 
 
 def get_export_preferences() -> ExportPreferences:
@@ -126,13 +207,17 @@ def get_export_preferences() -> ExportPreferences:
 
 def set_export_preferences(prefs: ExportPreferences) -> None:
     """Update active global export preferences (validated and clamped)."""
+    prev_dir = _EXPORT_PREFS.export_directory
     _EXPORT_PREFS.light_background = bool(prefs.light_background)
     scale = int(prefs.png_scale) if isinstance(prefs.png_scale, (int, float)) else 1
     _EXPORT_PREFS.png_scale = scale if scale in (1, 2, 3) else 1
     unit = str(prefs.dat_angle_unit)
     _EXPORT_PREFS.dat_angle_unit = unit if unit in ("Qz", "Degrees", "Radians") else "Qz"
     _EXPORT_PREFS.include_resolution = bool(prefs.include_resolution)
-    _EXPORT_PREFS.export_directory = str(prefs.export_directory or "").strip()
+    new_dir = str(prefs.export_directory or "").strip()
+    _EXPORT_PREFS.export_directory = new_dir
+    if new_dir != prev_dir:
+        set_last_export_directory("")
 
 
 def tool_button(tooltip: str, *, checkable: bool = False) -> QPushButton:
@@ -153,11 +238,10 @@ def ask_output_path(parent: QWidget | None, title: str, default_name: str, filte
     Returns None when cancelled. Raises ValueError for a forbidden destination.
     """
     suggested = default_name
-    exp_dir = _EXPORT_PREFS.export_directory
-    if exp_dir and not Path(default_name).is_absolute():
-        exp_path = Path(exp_dir)
-        if exp_path.is_dir():
-            suggested = str(exp_path / Path(default_name).name)
+    if not Path(default_name).is_absolute():
+        start_dir = resolve_dialog_directory(parent, prefer_export=True)
+        if start_dir is not None:
+            suggested = str(start_dir / Path(default_name).name)
     path, selected = QFileDialog.getSaveFileName(parent, title, suggested, filters)
     if not path:
         return None
@@ -167,6 +251,7 @@ def ask_output_path(parent: QWidget | None, title: str, default_name: str, filte
         suffix = selected[start + 1:].split(")")[0].split()[0] if start >= 0 else Path(default_name).suffix
         target = target.with_suffix(suffix or Path(default_name).suffix)
     validate_output_path(target, [p for p in source_paths if p])
+    record_export_directory(parent, target.parent)
     return target
 
 
