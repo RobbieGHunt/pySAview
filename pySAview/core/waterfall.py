@@ -12,7 +12,7 @@ def waterfall_order(paths):
         match = (
             re.fullmatch(r"([0-9]+)\.nxs", name, re.IGNORECASE)
             or re.match(
-                r"^([0-9]+)(?:_(?:uu|dd|ud|du|psd|u|d|SFM_Data_reduction_summary|Data_reduction_summary)\b|\.dat$)",
+                r"^([0-9]+)(?:_(?:uu|dd|ud|du|psd|u|d|SFM_Data_reduction_summary|Data_reduction_summary)\b|\s*\([^)]*\)\s*SFM\.dat$|\.dat$)",
                 name,
                 re.IGNORECASE,
             )

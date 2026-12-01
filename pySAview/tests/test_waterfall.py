@@ -8,6 +8,15 @@ from pySAview.ui.scan_plot_view import ScanPlotView
 
 def test_scan_number_order_and_unnumbered_load_order():
     assert waterfall_order(["z.nxs", "0010.nxs", "2.nxs", "a.nxs", "3.NXS"]) == ["2.nxs", "3.NXS", "0010.nxs", "z.nxs", "a.nxs"]
+    assert waterfall_order([
+        "003530 () SFM.dat",
+        "003526 () SFM.dat",
+        "003528_uu () SFM.dat",
+    ]) == [
+        "003526 () SFM.dat",
+        "003528_uu () SFM.dat",
+        "003530 () SFM.dat",
+    ]
 
 
 def test_display_transform_preserves_inputs_and_bounds():

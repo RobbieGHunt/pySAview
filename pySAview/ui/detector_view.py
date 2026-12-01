@@ -46,6 +46,7 @@ from pySAview.core.reduction.background import (
     rois_overlap_2d,
 )
 from pySAview.core.reduction.polarization import (
+    detect_scan_polarization_mode,
     has_four_channel_flippers,
     pair_spin_frames,
     select_frames,
@@ -808,7 +809,11 @@ class DetectorView(QWidget):
         f2 = self.scan_data.variables.get("Flipper2")
         if f1 is None or f2 is None:
             return False
-        return has_four_channel_flippers(f1.data, f2.data)
+        return has_four_channel_flippers(
+            f1.data,
+            f2.data,
+            written=getattr(self.scan_data, "written_frames", None),
+        )
 
     def _populate_spin_filter_items(self, *, four_channel: bool) -> None:
         prev = self.combo_spin_filter.currentData() if self.combo_spin_filter.count() > 0 else "all"
@@ -1017,15 +1022,21 @@ class DetectorView(QWidget):
         self._update_filtered_indices(reset_pos=True, defer_if_hidden=True)
 
     def _update_spin_filter_options(self) -> None:
-        has_flipper = (
-            self.scan_data is not None
-            and "Flipper1" in self.scan_data.variables
-            and len(self.scan_data.variables["Flipper1"].data) > 0
-        )
-        is_4ch = self._is_four_channel()
+        pol_mode = detect_scan_polarization_mode(self.scan_data)
+        is_4ch = pol_mode == "4ch"
+        is_polarized = pol_mode in ("2ch", "4ch")
         if self._spin_filter_4ch != is_4ch:
             self._populate_spin_filter_items(four_channel=is_4ch)
-        self.combo_spin_filter.setEnabled(has_flipper)
+        if not is_polarized:
+            self.combo_spin_filter.blockSignals(True)
+            self.combo_spin_filter.setCurrentIndex(0)
+            self.combo_spin_filter.blockSignals(False)
+        self.combo_spin_filter.setEnabled(is_polarized)
+        self.combo_spin_filter.setToolTip(
+            "Filter detector frames by neutron spin state."
+            if is_polarized
+            else "Unpolarized / NR scan — no active flipper switching detected."
+        )
 
     def _on_spin_filter_changed(self) -> None:
         self._update_filtered_indices(reset_pos=False)
@@ -2164,7 +2175,8 @@ class DetectorView(QWidget):
         th_val = self.scan_data.variables["th"].data[frame_idx] if "th" in self.scan_data.variables else 0.0
         tth_val = self.scan_data.variables["tth"].data[frame_idx] if "tth" in self.scan_data.variables else 0.0
         flip_val = self.scan_data.variables["Flipper1"].data[frame_idx] if "Flipper1" in self.scan_data.variables else np.nan
-        is_4ch = self._is_four_channel()
+        pol_mode = detect_scan_polarization_mode(self.scan_data)
+        is_4ch = pol_mode == "4ch"
 
         if partner_idx is not None:
             sum_lbl = "uu+dd (NSF sum)" if is_4ch else "u+d (sum)"
@@ -2173,7 +2185,9 @@ class DetectorView(QWidget):
                 tone="muted",
             )
         else:
-            if is_4ch:
+            if pol_mode == "nr":
+                spin_str = "NR (unpolarized)"
+            elif is_4ch:
                 f2_val = self.scan_data.variables["Flipper2"].data[frame_idx]
                 key_4ch = (
                     (int(round(float(flip_val))), int(round(float(f2_val))))

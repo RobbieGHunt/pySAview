@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 )
 
 from pySAview.core.models import MotorInfo, ScanData
+from pySAview.core.reduction.polarization import describe_scan_polarization
 
 
 class MetadataView(QWidget):
@@ -242,6 +243,7 @@ class MetadataView(QWidget):
             f"<b>End Time:</b> {esc(meta.end_time or 'N/A')}",
             f"<b>Duration:</b> {meta.duration:.1f} s" if meta.duration is not None else "<b>Duration:</b> N/A",
             f"<b>Mode:</b> {mode_str}{preset_str}",
+            f"<b>Polarization:</b> {esc(describe_scan_polarization(scan_data))}",
             f"<b>Reactor Power:</b> {meta.reactor_power:.2f} kW" if meta.reactor_power is not None else "<b>Reactor Power:</b> N/A",
         ])
         self.lbl_exp_details.setText("<br>".join(exp_lines))

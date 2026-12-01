@@ -83,9 +83,15 @@ def canonical_pol_tag(spin: str | None, label: str = "") -> str | None:
 
 
 def spin_style_family(spin: str | None) -> str | None:
-    """Map any 2- or 4-channel spin key to its Chart Display style control key (``u``, ``d``, ``ud``, ``du``)."""
+    """Map any 2-channel, 4-channel, or unpolarized spin key to its Chart Display style key.
+
+    Returns ``'u'``, ``'d'``, ``'ud'``, ``'du'``, or ``'nr'`` (for ``None`` / unpolarized / combined).
+    """
     if spin is None:
-        return None
+        return "nr"
+    low = str(spin).strip().lower()
+    if low in ("nr", "unpolarized", "all", ""):
+        return "nr"
     tag = canonical_pol_tag(spin)
     if tag == "uu":
         return "u"
@@ -93,12 +99,39 @@ def spin_style_family(spin: str | None) -> str | None:
         return "d"
     if tag in ("ud", "du"):
         return tag
-    return None
+    return "nr"
+
+
+def _written_mask(n: int, written: np.ndarray | None) -> np.ndarray | None:
+    if written is None:
+        return None
+    w = np.asarray(written, dtype=bool)
+    if w.ndim != 1 or w.size < n:
+        return None
+    w_n = w[:n]
+    return w_n if np.any(w_n) else None
+
+
+def has_two_channel_flipper(
+    flipper1: np.ndarray | None,
+    written: np.ndarray | None = None,
+) -> bool:
+    """True when ``Flipper1`` is present and switches between both ``0`` and ``1`` on usable frames."""
+    if flipper1 is None:
+        return False
+    f1 = np.asarray(flipper1, dtype=float)
+    if f1.ndim != 1 or f1.size == 0:
+        return False
+    w = _written_mask(f1.size, written)
+    if w is not None:
+        f1 = f1[w]
+    return bool(np.any(f1 == 0) and np.any(f1 == 1))
 
 
 def has_four_channel_flippers(
     flipper1: np.ndarray | None,
     flipper2: np.ndarray | None,
+    written: np.ndarray | None = None,
 ) -> bool:
     """True when both Flipper1 and Flipper2 are present with matching lengths and both take 0 and 1."""
     if flipper1 is None or flipper2 is None:
@@ -107,7 +140,66 @@ def has_four_channel_flippers(
     f2 = np.asarray(flipper2, dtype=float)
     if f1.ndim != 1 or f2.ndim != 1 or f1.size != f2.size or f1.size == 0:
         return False
+    w = _written_mask(f1.size, written)
+    if w is not None:
+        f1 = f1[w]
+        f2 = f2[w]
     return bool(np.any(f1 == 0) and np.any(f1 == 1) and np.any(f2 == 0) and np.any(f2 == 1))
+
+
+def detect_scan_polarization_mode(scan) -> str:
+    """Classify a ``ScanData`` as ``'4ch'``, ``'2ch'``, or ``'nr'`` (unpolarized / single-channel).
+
+    On SuperADAM NeXus files, Nomad logs constant ``Flipper1 = 0`` / ``Flipper2 = 0``
+    even during pure unpolarized NR scans (when ``count_repeater`` is off and the
+    polarizer is translated out of the beam). Checking whether ``Flipper1`` /
+    ``Flipper2`` actually switch over ``{0, 1}`` across written frames cleanly
+    distinguishes pure NR from 2-channel and 4-channel PNR.
+    """
+    if scan is None:
+        return "nr"
+    if getattr(scan, "is_reduced", False) and getattr(scan, "reduced_info", None) is not None:
+        tags = {
+            canonical_pol_tag(ch.channel)
+            for ch in scan.reduced_info.channels.values()
+            if ch.channel is not None
+        }
+        if tags & {"ud", "du"}:
+            return "4ch"
+        if tags & {"uu", "dd"}:
+            return "2ch"
+        return "nr"
+
+    variables = getattr(scan, "variables", None) or {}
+    f1_var = variables.get("Flipper1")
+    f2_var = variables.get("Flipper2")
+    written = getattr(scan, "written_frames", None)
+    f1 = None if f1_var is None else np.asarray(f1_var.data, dtype=float)
+    f2 = None if f2_var is None else np.asarray(f2_var.data, dtype=float)
+    if has_four_channel_flippers(f1, f2, written=written):
+        return "4ch"
+    if has_two_channel_flipper(f1, written=written):
+        return "2ch"
+    return "nr"
+
+
+def describe_scan_polarization(scan) -> str:
+    """Return a concise human-readable polarization summary including polarizer/analyzer motor hints."""
+    mode = detect_scan_polarization_mode(scan)
+    motors = getattr(scan, "motors", None) or {}
+    hints: list[str] = []
+    pol_tr = motors.get("pol_tr")
+    if pol_tr is not None and pol_tr.value is not None and np.isfinite(pol_tr.value):
+        hints.append(f"pol_tr={float(pol_tr.value):.4g} mm")
+    ana_tr = motors.get("ana_tr")
+    if ana_tr is not None and ana_tr.value is not None and np.isfinite(ana_tr.value):
+        hints.append(f"ana_tr={float(ana_tr.value):.4g} mm")
+    hint_str = f" ({', '.join(hints)})" if hints else ""
+    if mode == "4ch":
+        return f"4-channel PNR (uu, ud, dd, du){hint_str}"
+    if mode == "2ch":
+        return f"2-channel PNR (u, d){hint_str}"
+    return f"Unpolarized / NR — no flipper switching{hint_str}"
 
 
 def select_reduced_channels(
@@ -270,6 +362,15 @@ def split_indices_by_flipper(
 
     mask0 = f1 == 0
     mask1 = f1 == 1
+
+    # When Flipper1 never switches (e.g. pure unpolarized NR where Nomad logs constant 0 or 1),
+    # default 'split' mode treats the scan as unpolarized NR rather than a fake d (ON) / u (OFF) spin channel.
+    # Explicit polarized filters ('flipper0', 'flipper1', 'dd', 'uu', 'nsf') still honour the raw state.
+    if spin_mode == "split" and not (np.any(mask0) and np.any(mask1)):
+        if np.any(mask0 | mask1):
+            valid_idx = indices[mask0 | mask1]
+            return [(None, "NR (unpolarized)", valid_idx[np.argsort(x[valid_idx])])]
+        return [(None, "Scan", indices)]
 
     groups = []
     if spin_mode in ("split", "flipper0", "dd", "nsf") and np.any(mask0):
@@ -495,7 +596,10 @@ __all__ = [
     "POLARIZATION_ALIASES",
     "SummedSpinMap",
     "canonical_pol_tag",
+    "describe_scan_polarization",
+    "detect_scan_polarization_mode",
     "has_four_channel_flippers",
+    "has_two_channel_flipper",
     "pair_spin_frames",
     "select_frames",
     "select_reduced_channels",

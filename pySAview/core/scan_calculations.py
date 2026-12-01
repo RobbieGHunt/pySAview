@@ -110,6 +110,7 @@ def split_by_flipper(
     up_colormap: str = "Reds",
     ud_colormap: str = "Greens",
     du_colormap: str = "Purples",
+    nr_colormap: str = "viridis",
     shade_range: tuple[float, float] | None = None,
     dark: bool = False,
     flipper2_data: np.ndarray | None = None,
@@ -120,7 +121,7 @@ def split_by_flipper(
 
     spin_mode:
       - 'all': Single curve with all points
-      - 'split': Separate curves for each present polarization channel
+      - 'split': Separate curves for each present polarization channel (or NR if unpolarized)
       - 'flipper0' / 'dd': Only d / dd
       - 'flipper1' / 'uu': Only u / uu
       - 'ud' / 'du': Only the selected 4-channel spin-flip state
@@ -133,6 +134,7 @@ def split_by_flipper(
         up=up_colormap,
         ud=ud_colormap,
         du=du_colormap,
+        nr=nr_colormap,
         dark=dark,
         shade_range=shade_range,
     )
@@ -143,7 +145,7 @@ def split_by_flipper(
         "uu": pal["uu"],
         "ud": pal["ud"],
         "du": pal["du"],
-        None: pal["all"],
+        None: pal["nr"],
     }
     prefix = f"[{dataset_name}] " if dataset_name else ""
 
@@ -151,7 +153,6 @@ def split_by_flipper(
     for spin_key, label, idx in split_indices_by_flipper(
         x_data, flipper_data, spin_mode=spin_mode, flipper2_data=flipper2_data
     ):
-        is_all = spin_key is None
         symbol = resolve_curve_symbol(
             spin_key,
             palette_index,
@@ -162,10 +163,10 @@ def split_by_flipper(
             PlottedCurve(
                 label=f"{prefix}{label}",
                 spin=spin_key,
-                x=x_data if is_all else x_data[idx],
-                y=y_data if is_all else y_data[idx],
-                y_err=(y_err if is_all else y_err[idx]) if y_err is not None else None,
-                color=color_map.get(spin_key, pal["all"]),
+                x=x_data[idx],
+                y=y_data[idx],
+                y_err=y_err[idx] if y_err is not None else None,
+                color=color_map.get(spin_key, pal["nr"]),
                 indices=idx,
                 dataset_name=dataset_name,
                 symbol=symbol,

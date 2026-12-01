@@ -184,3 +184,98 @@ def test_overlay_palette_changes_preserve_data_and_visibility_identity(qtbot):
             assert to_rgb(c.color)[1] > to_rgb(c.color)[0]
     view.combo_down_colormap.setCurrentText("Purples_r")
     assert "Purples_r" == view.combo_down_colormap.currentText()
+
+
+def test_pure_nr_and_combined_curves_follow_nr_colormap_and_styles(qtbot):
+    """Unpolarized NR (constant Flipper1=0) and Combined mode must obey the NR style group."""
+    view = ScanPlotView()
+    qtbot.addWidget(view)
+
+    # Pure NR raw scan where Nomad logs constant Flipper1 = 0
+    nr_scan = scan("003526.nxs")
+    nr_scan.variables["Flipper1"] = ScanVariable(3, "Flipper1", "F1", "", "", 0, False, np.array([0, 0, 0]))
+    nr_scan.variables["Flipper2"] = ScanVariable(4, "Flipper2", "F2", "", "", 0, False, np.array([0, 0, 0]))
+    view.add_scan(nr_scan)
+    view.chk_log_y.setChecked(False)
+
+    assert not view.combo_spin.isEnabled()
+    assert len(view._current_curves) == 1
+    curve = view._current_curves[0]
+    assert curve.spin is None
+    assert curve.label == "NR (unpolarized)"
+    mid = DEFAULT_SHADE_RANGE[0] + (DEFAULT_SHADE_RANGE[1] - DEFAULT_SHADE_RANGE[0]) * 0.5
+    assert curve.color == to_hex(colormaps["viridis"](mid))
+
+    # Changing NR colormap, shade range, symbol, line style, line width, and marker size updates plot
+    nr_ctrl = view.spin_style_controls["nr"]
+    nr_ctrl["colormap"].setCurrentText("plasma")
+    assert view._current_curves[0].color == to_hex(colormaps["plasma"](mid))
+    nr_ctrl["symbol"].setCurrentIndex(nr_ctrl["symbol"].findData("star"))
+    nr_ctrl["line_style"].setCurrentIndex(nr_ctrl["line_style"].findData("dashed"))
+    nr_ctrl["line_width"].setValue(3.5)
+    nr_ctrl["marker_size"].setValue(9.0)
+    item = view.plot_widget.listDataItems()[0]
+    assert item.opts["symbol"] == "star"
+    assert item.opts["pen"].style() == Qt.PenStyle.DashLine
+    assert item.opts["pen"].widthF() == pytest.approx(3.5)
+    assert item.opts["symbolSize"] == pytest.approx(9.0)
+
+    # Polarized scan switched to Combined / Unpolarized (NR) mode also obeys NR colormap
+    pol_scan = scan("005572.nxs")
+    pol_scan.variables["Flipper1"] = ScanVariable(3, "Flipper1", "F1", "", "", 0, False, np.array([0, 1, 0]))
+    view.clear_scans()
+    view.add_scan(pol_scan)
+    assert view.combo_spin.isEnabled()
+    view.combo_spin.setCurrentIndex(view.combo_spin.findData("all"))
+    nr_ctrl["colormap"].setCurrentText("inferno")
+    assert len(view._current_curves) == 1
+    assert view._current_curves[0].color == to_hex(colormaps["inferno"](mid))
+
+
+def test_waterfall_colormap_spans_checked_scans_and_updates_on_cmap_change(qtbot):
+    """In waterfall mode, checking a subset of loaded scans must span the full colormap shade range."""
+    view = ScanPlotView()
+    qtbot.addWidget(view)
+
+    # Load 10 pure NR scans (all constant Flipper1 = 0), matching a folder session
+    paths = []
+    for run in range(3520, 3530):
+        path = f"{run:06d}.nxs"
+        paths.append(path)
+        sc = scan(path)
+        sc.variables["Flipper1"] = ScanVariable(3, "Flipper1", "F1", "", "", 0, False, np.array([0, 0, 0]))
+        view.add_scan(sc, make_checked=False)
+
+    # Check only 3 adjacent scans out of 10 and enable waterfall
+    view.chk_waterfall.setChecked(True)
+    view.set_overlay_keys(paths[:3])
+    view._on_shade_range_changed(0.20, 0.80)
+
+    # Even with a qualitative colormap like tab10, all 3 checked scans must have distinct colors
+    view.combo_nr_colormap.setCurrentText("tab10")
+    tab10_colors = [c.color for c in view._current_curves]
+    assert len(tab10_colors) == 3
+    assert len(set(tab10_colors)) == 3
+    assert tab10_colors == [
+        to_hex(colormaps["tab10"](0.20)),
+        to_hex(colormaps["tab10"](0.50)),
+        to_hex(colormaps["tab10"](0.80)),
+    ]
+
+    # Switching colormap immediately updates all 3 checked scans across [0.20, 0.80]
+    view.combo_nr_colormap.setCurrentText("plasma")
+    plasma_colors = [c.color for c in view._current_curves]
+    assert plasma_colors == [
+        to_hex(colormaps["plasma"](0.20)),
+        to_hex(colormaps["plasma"](0.50)),
+        to_hex(colormaps["plasma"](0.80)),
+    ]
+    assert plasma_colors != tab10_colors
+
+    # Turning waterfall off reverts to loaded-session palette indexing
+    view.chk_waterfall.setChecked(False)
+    off_colors = [c.color for c in view._current_curves]
+    assert off_colors == [
+        to_hex(colormaps["plasma"](0.20 + 0.60 * i / 9))
+        for i in range(3)
+    ]

@@ -24,6 +24,7 @@ SYMBOL_CHOICES: tuple[tuple[str, str], ...] = (
 )
 
 DEFAULT_SPIN_FAMILY_SYMBOLS: dict[str, str] = {
+    "nr": "o",
     "u": "o",
     "d": "s",
     "ud": "t1",
@@ -31,6 +32,7 @@ DEFAULT_SPIN_FAMILY_SYMBOLS: dict[str, str] = {
 }
 
 DEFAULT_SPIN_SYMBOLS: dict[str | None, str] = {
+    "nr": "o",
     "u": "o",
     "uu": "o",
     "up": "o",
@@ -88,8 +90,10 @@ def resolve_curve_symbol(
             mapping["d"] = spin_symbols["dd"]
 
     if spin is None:
-        if spin_symbols and None in spin_symbols and spin_symbols[None]:
-            return spin_symbols[None]
+        if spin_symbols:
+            for key_opt in ("nr", None):
+                if key_opt in spin_symbols and spin_symbols[key_opt]:
+                    return spin_symbols[key_opt]
         return DATASET_SYMBOLS[palette_index % len(DATASET_SYMBOLS)]
 
     key = str(spin).strip().lower()
@@ -108,14 +112,15 @@ def spin_palette(
     up: str = "Reds",
     ud: str = "Greens",
     du: str = "Purples",
+    nr: str = "viridis",
     dark: bool = False,
     shade_range: tuple[float, float] | None = None,
 ) -> dict[str, str]:
     """Sample evenly within the user-selected shade range.
 
-    Visibility does not change a scan's index. All spin channels (``d``/``dd``,
-    ``u``/``uu``, ``ud``, ``du``) use the same position in their independently
-    selected colormaps.
+    All spin families (``nr``/``all``, ``d``/``dd``, ``u``/``uu``, ``ud``,
+    ``du``) use the same normalized position within their independently
+    selected colormaps and the shared ``shade_range``.
     """
     count = max(1, count)
     fraction = index / max(1, count - 1) if count > 1 else 0.5
@@ -125,6 +130,7 @@ def spin_palette(
     up_hex = to_hex(colormaps[up](position))
     ud_hex = to_hex(colormaps[ud](position))
     du_hex = to_hex(colormaps[du](position))
+    nr_hex = to_hex(colormaps[nr](position))
     return {
         "down": down_hex,
         "up": up_hex,
@@ -132,5 +138,6 @@ def spin_palette(
         "uu": up_hex,
         "ud": ud_hex,
         "du": du_hex,
-        "all": to_hex(colormaps["viridis"](0.25 + 0.6 * fraction)),
+        "nr": nr_hex,
+        "all": nr_hex,
     }

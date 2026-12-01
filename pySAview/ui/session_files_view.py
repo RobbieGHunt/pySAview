@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
 )
 
 from pySAview.core.models import ScanData
+from pySAview.core.reduction.polarization import detect_scan_polarization_mode
 from pySAview.ui import icons
 from pySAview.ui.flow_layout import FlowLayout
 from pySAview.ui.theme import semantic_colors, set_semantic_role
@@ -597,10 +598,16 @@ class SessionFilesView(QWidget):
                 f"<b>Channels:</b> {', '.join(ch_list)} &bull; <b>Points:</b> {n_steps}"
             )
         else:
+            pol_mode = detect_scan_polarization_mode(scan)
+            pol_label = {
+                "4ch": "4-ch PNR",
+                "2ch": "2-ch PNR",
+                "nr": "NR (unpolarized)",
+            }[pol_mode]
             self.lbl_info_desc.setText(
                 f"<b>Title:</b> {safe_title}<br>"
                 f"{sub_html}"
-                f"<b>Scan steps:</b> {n_steps} &bull; <b>Motors:</b> {len(scan.motors)}"
+                f"<b>Polarization:</b> {pol_label} &bull; <b>Scan steps:</b> {n_steps} &bull; <b>Motors:</b> {len(scan.motors)}"
             )
 
     def set_theme(self, is_dark: bool) -> None:

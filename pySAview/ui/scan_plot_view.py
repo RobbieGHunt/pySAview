@@ -67,7 +67,9 @@ from pySAview.core.reduction.curvature import apply_curvature_by_spin
 from pySAview.core.reduction.overillumination import extract_slit_widths
 from pySAview.core.reduction.plateau import estimate_multi_curve_plateau_scale
 from pySAview.core.reduction.polarization import (
+    detect_scan_polarization_mode,
     has_four_channel_flippers,
+    has_two_channel_flipper,
     select_reduced_channels,
     spin_style_family,
     split_indices_by_flipper,
@@ -298,8 +300,8 @@ class ScanPlotView(QWidget):
         self.combo_spin.setToolTip(
             "Split curves by spin state (u/d or uu/ud/dd/du), combine all points, or show specific polarization channels."
         )
-        self.combo_spin.addItem("Split by Spin State (d/u or uu/ud/dd/du)", "split")
-        self.combo_spin.addItem("Combined (All points)", "all")
+        self.combo_spin.addItem("Split by Spin State (d/u, uu/ud/dd/du, or NR)", "split")
+        self.combo_spin.addItem("Combined / Unpolarized (NR)", "all")
         self.combo_spin.addItem("d / dd — Down only (Flipper ON / 0)", "flipper0")
         self.combo_spin.addItem("u / uu — Up only (Flipper OFF / 1)", "flipper1")
         self.combo_spin.addItem("ud — Spin-Flip (Up → Down)", "ud")
@@ -339,6 +341,7 @@ class ScanPlotView(QWidget):
         self.shade_range = DEFAULT_SHADE_RANGE
         self.spin_style_controls: dict[str, dict[str, Any]] = {}
         for spin, title, default_map, desc in (
+            ("nr", "NR — Unpolarized / Combined", "viridis", "Unpolarized (NR / Combined)"),
             ("d", "d / dd — Down (Flipper ON / 0)", "Blues", "Spin down (d/dd)"),
             ("u", "u / uu — Up (Flipper OFF / 1)", "Reds", "Spin up (u/uu)"),
             ("ud", "ud — Spin-Flip (↑↓)", "Greens", "Spin-flip ud"),
@@ -410,6 +413,7 @@ class ScanPlotView(QWidget):
                 "marker_size": marker_size,
             }
             disp_layout.addWidget(group)
+        self.combo_nr_colormap = self.spin_style_controls["nr"]["colormap"]
         self.combo_down_colormap = self.spin_style_controls["d"]["colormap"]
         self.combo_up_colormap = self.spin_style_controls["u"]["colormap"]
         self.combo_ud_colormap = self.spin_style_controls["ud"]["colormap"]
@@ -1301,15 +1305,22 @@ class ScanPlotView(QWidget):
         spin_mode = self.combo_spin.currentData() or "split"
         f_var = scan.variables.get("Flipper1")
         f2_var = scan.variables.get("Flipper2")
+        wf = getattr(scan, "written_frames", None)
         curves: list[tuple[np.ndarray, np.ndarray]] = []
-        if f_var is not None and len(f_var.data) == len(raw_y) and spin_mode != "all":
-            f_data = np.asarray(f_var.data, dtype=float)
-            f2_data = (
-                np.asarray(f2_var.data, dtype=float)
-                if (f2_var is not None and len(f2_var.data) == len(raw_y))
-                else None
-            )
-            if has_four_channel_flippers(f_data, f2_data):
+        f_data = (
+            np.asarray(f_var.data, dtype=float)
+            if (f_var is not None and len(f_var.data) == len(raw_y))
+            else None
+        )
+        f2_data = (
+            np.asarray(f2_var.data, dtype=float)
+            if (f2_var is not None and len(f2_var.data) == len(raw_y))
+            else None
+        )
+        is_4ch = has_four_channel_flippers(f_data, f2_data, written=wf)
+        is_2ch = has_two_channel_flipper(f_data, written=wf)
+        if f_data is not None and spin_mode != "all" and (is_4ch or is_2ch):
+            if is_4ch:
                 # Only NSF channels (uu, dd) exhibit the R = 1 total-reflection plateau
                 nsf_masks = []
                 if spin_mode in ("split", "nsf", "flipper1", "uu"):
@@ -1681,7 +1692,7 @@ class ScanPlotView(QWidget):
         all_vars: dict[str, Any] = {}
         has_th = False
         has_tth = False
-        has_flipper = False
+        has_polarized = False
         all_reduced = bool(self.loaded_scans) and all(s.is_reduced for s in self.loaded_scans.values())
 
         for scan in self.loaded_scans.values():
@@ -1689,11 +1700,8 @@ class ScanPlotView(QWidget):
                 has_th = True
             if "tth" in scan.variables:
                 has_tth = True
-            if "Flipper1" in scan.variables:
-                has_flipper = True
-            if scan.is_reduced and scan.reduced_info is not None:
-                if any(c.channel for c in scan.reduced_info.channels.values()):
-                    has_flipper = True
+            if detect_scan_polarization_mode(scan) != "nr":
+                has_polarized = True
             for k, v in scan.variables.items():
                 if k not in all_vars:
                     all_vars[k] = v
@@ -1748,7 +1756,15 @@ class ScanPlotView(QWidget):
         elif "Reflectivity" in all_vars:
             self.combo_y.setCurrentIndex(self.combo_y.findData("Reflectivity"))
 
-        self.combo_spin.setEnabled(has_flipper)
+        if not has_polarized and self.combo_spin.currentData() not in ("split", "all"):
+            with QSignalBlocker(self.combo_spin):
+                self.combo_spin.setCurrentIndex(0)
+        self.combo_spin.setEnabled(has_polarized)
+        self.combo_spin.setToolTip(
+            "Split curves by spin state (u/d or uu/ud/dd/du), combine all points, or show specific polarization channels."
+            if has_polarized
+            else "Unpolarized / NR scan(s) — no active flipper switching detected."
+        )
 
         fit_combo_popup(self.combo_x)
         fit_combo_popup(self.combo_y)
@@ -2168,8 +2184,14 @@ class ScanPlotView(QWidget):
                     "count": "counts", "cts": "counts", "sec": "s",
                     "seconds": "s", "second": "s"}.get(key.lower(), key)
 
-        all_scan_paths = [s.file_path for s in self.loaded_scans.values()]
-        palette_order = waterfall_order(all_scan_paths)
+        waterfall = self.chk_waterfall.isChecked()
+        if waterfall:
+            # In waterfall mode, spread the colormap evenly across the checked scans
+            # so a checked subset of a larger folder never collapses into one shade.
+            palette_order = waterfall_order([s.file_path for _, s in checked_scans])
+        else:
+            palette_order = waterfall_order([s.file_path for s in self.loaded_scans.values()])
+        palette_count = max(1, len(palette_order))
 
         for idx, (k, scan) in enumerate(checked_scans):
             name = scan.display_name or Path(scan.file_path).name
@@ -2182,6 +2204,7 @@ class ScanPlotView(QWidget):
                         spin_mode=spin_mode,
                         is_multi=is_multi,
                         palette_index=palette_order.index(scan.file_path),
+                        palette_count=palette_count,
                         warnings=warnings,
                     )
                     if scan.reduced_info and spin_mode not in ("split", "all"):
@@ -2332,11 +2355,12 @@ class ScanPlotView(QWidget):
                     result.sigma[valid] if result.sigma is not None else None,
                     f_data[valid], spin_mode=effective_spin,
                     palette_index=palette_order.index(scan.file_path),
-                    dataset_count=len(self.loaded_scans),
+                    dataset_count=palette_count,
                     down_colormap=self.combo_down_colormap.currentText(),
                     up_colormap=self.combo_up_colormap.currentText(),
                     ud_colormap=self.combo_ud_colormap.currentText(),
                     du_colormap=self.combo_du_colormap.currentText(),
+                    nr_colormap=self.combo_nr_colormap.currentText(),
                     shade_range=self.shade_range,
                     dark=self.is_dark_mode,
                     dataset_name=f"#{scan.metadata.run_number}" if is_multi and scan.metadata.run_number else (name if is_multi else ""),
@@ -2441,7 +2465,6 @@ class ScanPlotView(QWidget):
             notes.append(" | ".join(warnings))
         if notes:
             status += " " + " ".join(notes)
-        waterfall = self.chk_waterfall.isChecked()
         offset_mode = self.combo_waterfall_mode.currentData()
         spacing = self.spin_waterfall_spacing.value()
         visible_paths = {c.source_path for c in all_curves}
@@ -2711,6 +2734,7 @@ class ScanPlotView(QWidget):
         spin_mode: str,
         is_multi: bool,
         palette_index: int,
+        palette_count: int | None = None,
         warnings: list[str],
     ) -> tuple[list[PlottedCurve], str, str, str, str, str]:
         """Build PlottedCurve list for a pre-reduced pySAred scan without double-reducing it."""
@@ -2735,11 +2759,12 @@ class ScanPlotView(QWidget):
         eff_lam = float(info.wavelength) if (info.wavelength is not None and info.wavelength > 0) else float(self.spin_wavelength.value())
         pal = spin_palette(
             palette_index,
-            len(self.loaded_scans),
+            palette_count if palette_count is not None else len(self.loaded_scans),
             down=self.combo_down_colormap.currentText(),
             up=self.combo_up_colormap.currentText(),
             ud=self.combo_ud_colormap.currentText(),
             du=self.combo_du_colormap.currentText(),
+            nr=self.combo_nr_colormap.currentText(),
             dark=self.is_dark_mode,
             shade_range=self.shade_range,
         )
@@ -2750,7 +2775,7 @@ class ScanPlotView(QWidget):
             "dd": pal["dd"],
             "ud": pal["ud"],
             "du": pal["du"],
-            None: pal["all"],
+            None: pal["nr"],
         }
         dataset_name = (
             f"#{scan.metadata.run_number}"

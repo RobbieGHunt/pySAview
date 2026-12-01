@@ -806,3 +806,102 @@ def test_detector_and_offspec_session_state_roundtrip(qtbot):
         off.apply_session_state({"axes": "nope", "wavelength": -5, "smooth_sigma": float("nan")})
     finally:
         win.view_offspec.shutdown()
+
+
+def test_pure_unpolarized_nr_detected_across_views_and_export(qtbot, tmp_path):
+    """Pure unpolarized NR (constant Flipper1=0, Flipper2=0) is identified consistently across views."""
+    from pySAview.core.export_tables import write_pysared_dat
+    from pySAview.core.models import MotorInfo
+    from pySAview.core.reduction.polarization import (
+        describe_scan_polarization,
+        detect_scan_polarization_mode,
+    )
+    from pySAview.ui.metadata_view import MetadataView
+    from pySAview.ui.scan_plot_view import ScanPlotView
+    from pySAview.ui.session_files_view import SessionFilesView
+
+    nxs_nr = _write_synthetic_4ch_nxs(
+        tmp_path / "003526.nxs",
+        n_angles=6,
+        include_flipper2=False,
+        constant_f1=0,
+    )
+    det = DetectorView()
+    off = OffSpecularView()
+    charts = ScanPlotView()
+    meta = MetadataView()
+    sidebar = SessionFilesView()
+    for w in (det, off, charts, meta, sidebar):
+        qtbot.addWidget(w)
+
+    try:
+        with NexusReader(nxs_nr) as reader:
+            scan = reader.parse_scan()
+            scan.motors["pol_tr"] = MotorInfo("pol_tr", 162.75, 162.75, 0.0, "mm")
+            scan.motors["ana_tr"] = MotorInfo("ana_tr", 90.9, 90.9, 0.0, "mm")
+
+            assert detect_scan_polarization_mode(scan) == "nr"
+            desc = describe_scan_polarization(scan)
+            assert "Unpolarized / NR" in desc
+            assert "pol_tr=162.8 mm" in desc
+            assert "ana_tr=90.9 mm" in desc
+
+            # Scan Charts
+            charts.add_scan(scan)
+            assert not charts.combo_spin.isEnabled()
+            assert len(charts._current_curves) == 1
+            assert charts._current_curves[0].spin is None
+            assert charts._current_curves[0].label == "NR (unpolarized)"
+
+            # pySAred .dat export writes single unpolarized file (no _dd/_uu suffix)
+            out_dat = tmp_path / "003526 () SFM.dat"
+            written = write_pysared_dat(out_dat, charts._current_curves, source_paths=[str(nxs_nr)])
+            assert len(written) == 1
+            assert "_dd" not in written[0][0].name and "_uu" not in written[0][0].name
+
+            # Detector Image
+            det.set_data(reader, scan)
+            det.show()
+            qtbot.wait(20)
+            assert not det.combo_spin_filter.isEnabled()
+            assert det.combo_spin_filter.currentData() == "all"
+            assert "NR (unpolarized)" in det.lbl_frame_info.text()
+
+            # 2D Map
+            off.set_data(scan)
+            off._request_compute()
+            _wait_offspec(qtbot, off)
+            assert not off.combo_spin.isEnabled()
+            assert off.combo_spin.currentData() == "all"
+            assert off._th_geom is not None
+            assert "NR" in off._describe_frame(0)
+
+            # Metadata & Sidebar
+            meta.set_data(scan)
+            assert "Unpolarized / NR" in meta.lbl_exp_details.text()
+            sidebar._update_info_card(scan)
+            assert "NR (unpolarized)" in sidebar.lbl_info_desc.text()
+    finally:
+        off.shutdown()
+
+
+def test_real_003526_unpolarized_nr_scan_if_present():
+    """Verify real SuperADAM unpolarized NR scan 003526.nxs when present locally."""
+    from pySAview.core.reduction.polarization import (
+        describe_scan_polarization,
+        detect_scan_polarization_mode,
+    )
+
+    candidates = [
+        Path(__file__).resolve().parents[1] / "example_data" / "003526.nxs",
+        Path(r"C:\Users\robhu413\Documents\Python Scripts\PNR_2026\pySAview\pySAview\example_data\003526.nxs"),
+    ]
+    nxs_path = next((p for p in candidates if p.is_file()), None)
+    if nxs_path is None:
+        pytest.skip("Optional real unpolarized scan 003526.nxs not present")
+    with NexusReader(nxs_path) as reader:
+        scan = reader.parse_scan()
+        assert detect_scan_polarization_mode(scan) == "nr"
+        desc = describe_scan_polarization(scan)
+        assert "Unpolarized / NR" in desc
+        assert "pol_tr=162.8 mm" in desc

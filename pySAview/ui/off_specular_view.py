@@ -69,7 +69,11 @@ from pySAview.core.reduction.kinematics import (
     constant_qz_alpha_f,
     qz_step_per_pixel,
 )
-from pySAview.core.reduction.polarization import has_four_channel_flippers
+from pySAview.core.reduction.polarization import (
+    detect_scan_polarization_mode,
+    has_four_channel_flippers,
+    has_two_channel_flipper,
+)
 from pySAview.core.reduction.roi_extraction import pixel_bounds
 from pySAview.core.models import ScanData
 from pySAview.core.nexus_reader import NexusReader
@@ -1997,7 +2001,16 @@ class OffSpecularView(QWidget):
         return None if var is None else np.asarray(var.data, dtype=float)
 
     def _is_four_channel(self) -> bool:
-        return has_four_channel_flippers(self._variable("Flipper1"), self._variable("Flipper2"))
+        written = (
+            self._map.written
+            if self._map is not None
+            else getattr(self.scan_data, "written_frames", None)
+        )
+        return has_four_channel_flippers(
+            self._variable("Flipper1"),
+            self._variable("Flipper2"),
+            written=written,
+        )
 
     def _populate_spin_combo(self, *, four_channel: bool) -> None:
         prev = self.combo_spin.currentData() if self.combo_spin.count() > 0 else "all"
@@ -2041,14 +2054,23 @@ class OffSpecularView(QWidget):
 
     def _update_spin_options(self) -> None:
         flipper = self._variable("Flipper1")
+        written = (
+            self._map.written
+            if self._map is not None
+            else getattr(self.scan_data, "written_frames", None)
+        )
         is_4ch = self._is_four_channel()
         if self._spin_combo_4ch != is_4ch:
             self._populate_spin_combo(four_channel=is_4ch)
-        has_up = flipper is not None and bool(np.any(flipper == 1))
-        has_down = flipper is not None and bool(np.any(flipper == 0))
-        has_both = has_up and has_down
+        has_both = has_two_channel_flipper(flipper, written=written)
+        is_polarized = is_4ch or has_both
         self.combo_spin.blockSignals(True)
-        self.combo_spin.setEnabled(flipper is not None)
+        self.combo_spin.setEnabled(is_polarized)
+        self.combo_spin.setToolTip(
+            "Select a spin channel, channel sum, or spin asymmetry."
+            if is_polarized
+            else "Unpolarized / NR scan — no active flipper switching detected."
+        )
         cur = self.combo_spin.currentData()
         if is_4ch:
             if cur == "all" or cur not in ("uu", "ud", "dd", "du", "sum", "asym", "sum_sf", "asym_sf"):
@@ -2057,15 +2079,9 @@ class OffSpecularView(QWidget):
         elif has_both and cur == "all":
             # Interleaved spin states make stripes; show one polarisation by default.
             self.combo_spin.setCurrentIndex(self.combo_spin.findData("up"))
-        elif flipper is None:
+        elif not is_polarized:
+            # Pure unpolarized NR scan (absent or non-switching Flipper1): show all frames.
             self.combo_spin.setCurrentIndex(0)
-        elif not has_both:
-            # Single-spin scan: never leave selection stranded on missing spin or pair mode.
-            if cur in ("sum", "asym") or (cur == "up" and not has_up) or (cur == "down" and not has_down):
-                fallback = "up" if has_up else ("down" if has_down else "all")
-                idx = self.combo_spin.findData(fallback)
-                if idx >= 0:
-                    self.combo_spin.setCurrentIndex(idx)
         self.combo_spin.blockSignals(False)
         self._update_min_counts_prefix()
         asym = self._asym_mode()
@@ -3071,8 +3087,11 @@ class OffSpecularView(QWidget):
         elif isinstance(self._norm, AsymmetryMap):
             parts.append(f"{lbl_a}/{lbl_b}")
         else:
+            pol_mode = detect_scan_polarization_mode(self.scan_data)
             flipper = self._variable("Flipper1")
-            if self._is_four_channel():
+            if pol_mode == "nr":
+                parts.append("NR")
+            elif pol_mode == "4ch":
                 f2 = self._variable("Flipper2")
                 if flipper is not None and f2 is not None and frame < len(flipper) and frame < len(f2):
                     key = (int(round(float(flipper[frame]))), int(round(float(f2[frame]))))
@@ -3712,8 +3731,8 @@ class OffSpecularView(QWidget):
     def _draw_theta(self, display: np.ndarray) -> str | None:
         """Draw each frame at its measured θ as an exact PColorMesh strip (no uniform-row kink)."""
         flipper = self._variable("Flipper1")
-        if (self.combo_spin.currentData() == "all" and flipper is not None
-                and np.any(flipper == 0) and np.any(flipper == 1)):
+        if (self.combo_spin.currentData() == "all"
+                and has_two_channel_flipper(flipper, written=self._map.written)):
             if self._is_four_channel():
                 self._show_unavailable(
                     "X pixel vs θ: choose one spin state (uu, ud, dd, du), a sum (uu + dd / ud + du), "
@@ -3804,8 +3823,8 @@ class OffSpecularView(QWidget):
                                    + (self._cal_message or "enter °/pixel in the calibration panel."))
             return None
         flipper = self._variable("Flipper1")
-        if (self.combo_spin.currentData() == "all" and flipper is not None
-                and np.any(flipper == 0) and np.any(flipper == 1)):
+        if (self.combo_spin.currentData() == "all"
+                and has_two_channel_flipper(flipper, written=self._map.written)):
             if self._is_four_channel():
                 self._show_unavailable(
                     f"{name}: choose one spin state (uu, ud, dd, du), a sum (uu + dd / ud + du), "
