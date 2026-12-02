@@ -1752,7 +1752,7 @@ class DetectorView(QWidget):
         except (ValueError, OSError, TypeError) as error:
             QMessageBox.warning(self, "ROI not saved", str(error))
             return
-        self._set_roi_status("ROI definition saved separately; measurement file unchanged.", tone="success")
+        self._set_roi_status("ROI definition saved.", tone="success")
 
     def _load_roi_definition(self):
         if self.scan_data is None or not self.scan_data.has_detector_2d:

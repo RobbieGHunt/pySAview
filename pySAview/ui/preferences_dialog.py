@@ -263,19 +263,13 @@ class PreferencesDialog(QDialog):
 
         dir_form.addRow("Default export folder:", dir_row)
         layout.addLayout(dir_form)
-
-        self._lbl_export_hint = QLabel(
-            "All exports remain guarded so original measurement files can never be overwritten."
-        )
-        self._lbl_export_hint.setWordWrap(True)
-        layout.addWidget(self._lbl_export_hint)
         layout.addStretch(1)
         return page
 
     def _apply_theme_styles(self) -> None:
         is_dark = bool(getattr(self._window, "is_dark_mode", False))
         set_semantic_role(self.lbl_restart_hint, "warning", is_dark=is_dark)
-        for lbl in (self._lbl_appearance_hint, self._lbl_import_hint, self._lbl_export_hint):
+        for lbl in (self._lbl_appearance_hint, self._lbl_import_hint):
             set_semantic_role(lbl, "muted", is_dark=is_dark)
         refresh_combo_popups(self)
 

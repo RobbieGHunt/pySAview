@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (
 
 from pySAview.core.source_safety import is_session_extension
 from pySAview.ui import icons
-from pySAview.ui.theme import semantic_colors, set_semantic_role
+from pySAview.ui.theme import set_semantic_role
 
 
 class WelcomeView(QWidget):
@@ -88,14 +88,6 @@ class WelcomeView(QWidget):
         self.lbl_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_subtitle.setWordWrap(True)
         card_layout.addWidget(self.lbl_subtitle)
-
-        self.lbl_safety = QLabel(
-            "Read-only safety: original .nxs and .dat measurement files are never modified."
-        )
-        self.lbl_safety.setObjectName("welcomeSafetyBadge")
-        self.lbl_safety.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_safety.setWordWrap(True)
-        card_layout.addWidget(self.lbl_safety)
 
         # 2x2 Primary Action Cards
         grid = QGridLayout()
@@ -281,11 +273,9 @@ class WelcomeView(QWidget):
     def set_theme(self, is_dark: bool) -> None:
         """Apply theme-aware card styling, semantic text roles, and Lucide icons."""
         self.is_dark_mode = bool(is_dark)
-        colors = semantic_colors(self.is_dark_mode)
 
         set_semantic_role(self.lbl_title, "title", is_dark=self.is_dark_mode)
         set_semantic_role(self.lbl_subtitle, "muted", is_dark=self.is_dark_mode)
-        set_semantic_role(self.lbl_safety, "info", is_dark=self.is_dark_mode)
         set_semantic_role(self.lbl_recent_hdr, "section-title", is_dark=self.is_dark_mode)
         set_semantic_role(self.lbl_drop_hint, "muted", is_dark=self.is_dark_mode)
 
@@ -302,13 +292,6 @@ class WelcomeView(QWidget):
                 " background-color: #0f172a;"
                 " border: 1px solid #334155;"
                 " border-radius: 10px;"
-                "}"
-                "QLabel#welcomeSafetyBadge {"
-                f" color: {colors['info']};"
-                " background-color: #1e293b;"
-                " border: 1px solid #334155;"
-                " border-radius: 6px;"
-                " padding: 6px 10px;"
                 "}"
                 "QFrame#welcomeRecentFrame {"
                 " background-color: #0b1120;"
@@ -338,13 +321,6 @@ class WelcomeView(QWidget):
                 " background-color: #ffffff;"
                 " border: 1px solid #cbd5e1;"
                 " border-radius: 10px;"
-                "}"
-                "QLabel#welcomeSafetyBadge {"
-                f" color: {colors['info']};"
-                " background-color: #f0f9ff;"
-                " border: 1px solid #bae6fd;"
-                " border-radius: 6px;"
-                " padding: 6px 10px;"
                 "}"
                 "QFrame#welcomeRecentFrame {"
                 " background-color: #f8fafc;"

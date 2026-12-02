@@ -82,7 +82,7 @@ def _quick_guide_html(is_dark: bool) -> str:
     </head>
     <body>
       <h2>pySAview Quick Guide — How to Get Each Plot</h2>
-      <p class="muted">Original measurement files (<code>.nxs</code>, <code>.dat</code>, <code>.txt</code>) are strictly read-only. ROIs, reduction settings, and angle calibrations stay per scan in memory.</p>
+      <p class="muted">ROIs, reduction settings, and angle calibrations are kept per scan in memory.</p>
 
       <div class="card">
         <h3>1. 1D Reflectivity Curve (θ or Q)</h3>
@@ -284,8 +284,8 @@ def build_about_html(is_dark: bool = False) -> str:
         "(<code>uu</code>/<code>ud</code>/<code>dd</code>/<code>du</code>) across Scan Charts, Detector Image, and 2D Map</li>"
         "<li><b>Reduction &amp; Maps:</b> Per-scan Signal &amp; Background ROIs, overillumination, sample curvature, "
         "auto-plateau scaling, pySAred <code>.dat</code> export, and calibrated <code>α_i vs α_f</code> / <code>Qx vs Qz</code> maps</li>"
-        "<li><b>Sessions &amp; Safety:</b> Portable self-contained <code>.pysaview.h5</code> sessions; original "
-        "measurement files are strictly read-only and never overwritten</li>"
+        "<li><b>Sessions:</b> Save and reopen portable self-contained <code>.pysaview.h5</code> workspaces "
+        "with embedded scans, ROIs, reduction settings, and view state</li>"
         "</ul>"
         f'<p><b>Documentation:</b> '
         f'<a href="{REPO_URL}" {link_style}>GitHub Repository</a> &bull; '

@@ -954,8 +954,7 @@ class BatchExportDialog(QDialog):
             self.lbl_preview.setText(f"Ready to export ~{len(planned)} file(s). Choose an output folder.")
         else:
             self.lbl_preview.setText(
-                f"Preview: ~{len(planned)} file(s) will be written to {cfg.output_dir} "
-                "(source measurement files are protected)."
+                f"Preview: ~{len(planned)} file(s) will be written to {cfg.output_dir}."
             )
 
     def _on_cancel(self) -> None:

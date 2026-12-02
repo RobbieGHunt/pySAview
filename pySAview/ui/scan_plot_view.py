@@ -837,7 +837,7 @@ class ScanPlotView(QWidget):
         self.btn_reset_reduction = QPushButton("Reset Reduction Settings")
         self.btn_reset_reduction.setAccessibleName("Reset reduction settings for active scan")
         self.btn_reset_reduction.setToolTip(
-            "Reset the active scan's reduction parameters back to defaults (preserves Signal ROI and source files)."
+            "Reset the active scan's reduction parameters back to defaults (preserves Signal ROI)."
         )
         self.btn_reset_reduction.clicked.connect(self._reset_active_reduction)
         scope_layout.addWidget(self.btn_reset_reduction)

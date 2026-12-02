@@ -595,7 +595,6 @@ def test_help_dialogs_about_a11y_and_live_font_combo_refresh(qtbot, tmp_path, mo
     assert get_app_version() in about_html
     assert ".pysaview.h5" in about_html
     assert "pySAred 1.5.3" in about_html
-    assert "read-only" in about_html.lower()
     assert "docs/user_guide.md" in about_html
 
     # Accessible names, buddies, and tooltips
