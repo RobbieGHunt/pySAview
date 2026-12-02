@@ -537,3 +537,100 @@ def test_refresh_reduction_defers_while_hidden_and_flushes_on_show_event(qtbot, 
     view.refresh_reduction(defer_if_hidden=False)
     assert len(plot_calls) == 1
     assert view._plot_dirty is False
+
+
+def test_channel_style_filter_auto_and_manual_toggle(qtbot):
+    """Chart Display Options shows only relevant channel style boxes in Auto mode and supports NR/2/4/All overrides."""
+    view = ScanPlotView()
+    qtbot.addWidget(view)
+
+    def visible_groups() -> set[str]:
+        return {k for k, g in view.spin_style_groups.items() if not g.isHidden()}
+
+    # Default filter is 'auto'; with no scans loaded, all 5 groups are visible
+    assert view.spin_style_filter_buttons["auto"].isChecked()
+    assert visible_groups() == {"nr", "d", "u", "ud", "du"}
+
+    # 1. Pure NR scan (constant Flipper1=0) -> only NR style group shown
+    nr_scan = scan("003526.nxs")
+    nr_scan.variables["Flipper1"] = ScanVariable(3, "Flipper1", "F1", "", "", 0, False, np.array([0, 0, 0]))
+    view.add_scan(nr_scan)
+    assert visible_groups() == {"nr"}
+
+    # 2. 2-channel PNR scan -> only d and u shown (NR, ud, du hidden)
+    pnr_2ch = scan("005572.nxs")
+    pnr_2ch.variables["Flipper1"] = ScanVariable(3, "Flipper1", "F1", "", "", 0, False, np.array([0, 1, 0]))
+    view.clear_scans()
+    view.add_scan(pnr_2ch)
+    assert visible_groups() == {"d", "u"}
+
+    # Switching spin filter to Combined / Unpolarized (NR) shows only NR; Down-only shows only d
+    view.combo_spin.setCurrentIndex(view.combo_spin.findData("all"))
+    assert visible_groups() == {"nr"}
+    view.combo_spin.setCurrentIndex(view.combo_spin.findData("flipper0"))
+    assert visible_groups() == {"d"}
+    view.combo_spin.setCurrentIndex(view.combo_spin.findData("split"))
+    assert visible_groups() == {"d", "u"}
+
+    # 3. Mixed overlay (NR + 2-channel PNR) -> shows union {'nr', 'd', 'u'}
+    view.add_scan(nr_scan)
+    assert visible_groups() == {"nr", "d", "u"}
+
+    # 4. 4-channel PNR scan -> shows d, u, ud, du (NR hidden)
+    pnr_4ch = scan("005790.nxs")
+    n = 8
+    pnr_4ch.variables["th"].data = np.linspace(0.2, 1.6, n)
+    pnr_4ch.variables["Detector1"].data = np.linspace(100.0, 20.0, n)
+    pnr_4ch.variables["Monitor1"].data = np.full(n, 1000.0)
+    pnr_4ch.variables["Flipper1"] = ScanVariable(3, "Flipper1", "F1", "", "", 0, False, np.array([1, 1, 0, 0, 1, 1, 0, 0]))
+    pnr_4ch.variables["Flipper2"] = ScanVariable(4, "Flipper2", "F2", "", "", 0, False, np.array([1, 0, 0, 1, 1, 0, 0, 1]))
+    view.clear_scans()
+    view.add_scan(pnr_4ch)
+    assert visible_groups() == {"d", "u", "ud", "du"}
+
+    # NSF-only and SF-only filters automatically narrow style boxes
+    view.combo_spin.setCurrentIndex(view.combo_spin.findData("nsf"))
+    assert visible_groups() == {"d", "u"}
+    view.combo_spin.setCurrentIndex(view.combo_spin.findData("sf"))
+    assert visible_groups() == {"ud", "du"}
+    view.combo_spin.setCurrentIndex(view.combo_spin.findData("split"))
+    assert visible_groups() == {"d", "u", "ud", "du"}
+
+    # 5. Manual overrides (NR | 2 | 4 | All | Auto) do not alter plotted curves or lose saved settings
+    curves_before = [(c.spin, c.color, c.y.copy()) for c in view._current_curves]
+    view.spin_style_controls["ud"]["colormap"].setCurrentText("Oranges")
+
+    view.spin_style_filter_buttons["nr"].click()
+    assert visible_groups() == {"nr"}
+    view.spin_style_filter_buttons["2ch"].click()
+    assert visible_groups() == {"d", "u"}
+    view.spin_style_filter_buttons["4ch"].click()
+    assert visible_groups() == {"d", "u", "ud", "du"}
+    view.spin_style_filter_buttons["all"].click()
+    assert visible_groups() == {"nr", "d", "u", "ud", "du"}
+    assert view.spin_style_controls["ud"]["colormap"].currentText() == "Oranges"
+
+    # Session state round-trip preserves channel_style_filter
+    state = view.get_session_state()
+    assert state["channel_style_filter"] == "all"
+    view2 = ScanPlotView()
+    qtbot.addWidget(view2)
+    view2.add_scan(nr_scan)
+    view2.apply_session_state(state)
+    assert view2.spin_style_filter_buttons["all"].isChecked()
+    assert {k for k, g in view2.spin_style_groups.items() if not g.isHidden()} == {"nr", "d", "u", "ud", "du"}
+
+    # Returning to Auto restores active-channel filtering without mutating plotted curves
+    view.spin_style_filter_buttons["auto"].click()
+    assert visible_groups() == {"d", "u", "ud", "du"}
+    assert len(view._current_curves) == len(curves_before)
+    for c, (spin, _col, y_orig) in zip(view._current_curves, curves_before):
+        assert c.spin == spin
+        np.testing.assert_array_equal(c.y, y_orig)
+
+    # Light & dark theme updates keep zero inline font-size on filter buttons
+    for dark in (False, True):
+        view.set_theme(dark)
+        for btn in view.spin_style_filter_buttons.values():
+            assert btn.accessibleName()
+            assert not re.search(r"font-size\s*:", btn.styleSheet())

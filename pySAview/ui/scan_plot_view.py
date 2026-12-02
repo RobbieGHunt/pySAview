@@ -338,8 +338,52 @@ class ScanPlotView(QWidget):
         self._form_row(symbol_mode_form, "Vary symbols by:", self.combo_symbol_mode)
         disp_layout.addLayout(symbol_mode_form)
 
+        # Compact channel-style visibility filter: Auto (matches plotted curves) | NR | 2 | 4 | All
+        channel_filter_row = QHBoxLayout()
+        channel_filter_row.setContentsMargins(0, 0, 0, 0)
+        channel_filter_row.setSpacing(4)
+        lbl_style_channels = QLabel("Channels:")
+        lbl_style_channels.setToolTip(
+            "Filter which channel colormap/style boxes are shown (display-only; does not filter plotted data)."
+        )
+        channel_filter_row.addWidget(lbl_style_channels)
+        self._spin_style_filter_mode: str = "auto"
+        self.spin_style_filter_group = QButtonGroup(self)
+        self.spin_style_filter_group.setExclusive(True)
+        self.spin_style_filter_buttons: dict[str, QPushButton] = {}
+        btn_strip = QHBoxLayout()
+        btn_strip.setContentsMargins(0, 0, 0, 0)
+        btn_strip.setSpacing(3)
+        for mode_key, text, a11y_name, tip in (
+            ("auto", "Auto", "Auto-show active channel styles",
+             "Show only the colormap and style controls used by the currently plotted curves."),
+            ("nr", "NR", "Show NR unpolarized style",
+             "Show only the Unpolarized / Combined (NR) style controls."),
+            ("2ch", "2", "Show 2-channel PNR styles",
+             "Show 2-channel PNR (d and u) style controls."),
+            ("4ch", "4", "Show 4-channel PNR styles",
+             "Show 4-channel PNR (d/dd, u/uu, ud, and du) style controls."),
+            ("all", "All", "Show all channel styles",
+             "Show all five channel style groups (NR, d, u, ud, and du)."),
+        ):
+            btn = QPushButton(text)
+            btn.setCheckable(True)
+            btn.setChecked(mode_key == "auto")
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.setAccessibleName(a11y_name)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _checked=False, mk=mode_key: self.set_spin_style_filter(mk))
+            self.spin_style_filter_group.addButton(btn)
+            self.spin_style_filter_buttons[mode_key] = btn
+            btn_strip.addWidget(btn)
+        channel_filter_row.addLayout(btn_strip, 1)
+        disp_layout.addLayout(channel_filter_row)
+        self._apply_channel_filter_styles()
+
         self.shade_range = DEFAULT_SHADE_RANGE
         self.spin_style_controls: dict[str, dict[str, Any]] = {}
+        self.spin_style_groups: dict[str, QGroupBox] = {}
         for spin, title, default_map, desc in (
             ("nr", "NR — Unpolarized / Combined", "viridis", "Unpolarized (NR / Combined)"),
             ("d", "d / dd — Down (Flipper ON / 0)", "Blues", "Spin down (d/dd)"),
@@ -412,6 +456,7 @@ class ScanPlotView(QWidget):
                 "line_width": line_width,
                 "marker_size": marker_size,
             }
+            self.spin_style_groups[spin] = group
             disp_layout.addWidget(group)
         self.combo_nr_colormap = self.spin_style_controls["nr"]["colormap"]
         self.combo_down_colormap = self.spin_style_controls["d"]["colormap"]
@@ -1919,6 +1964,129 @@ class ScanPlotView(QWidget):
         for btn in (self.btn_tool_log_y, self.btn_tool_log_x):
             btn.setStyleSheet(style)
 
+    def _apply_channel_filter_styles(self) -> None:
+        """Apply theme-aware styling to the compact Auto | NR | 2 | 4 | All channel style toggle bar."""
+        if self.is_dark_mode:
+            style = (
+                "QPushButton {"
+                " background-color: #1e293b;"
+                " color: #cbd5e1;"
+                " border: 1px solid #475569;"
+                " border-radius: 5px;"
+                " padding: 2px 6px;"
+                " font-weight: 600;"
+                "}"
+                "QPushButton:hover {"
+                " background-color: #334155;"
+                " color: #f8fafc;"
+                " border-color: #64748b;"
+                "}"
+                "QPushButton:focus {"
+                " border: 2px solid #38bdf8;"
+                "}"
+                "QPushButton:checked {"
+                " background-color: #0369a1;"
+                " color: #ffffff;"
+                " border: 1px solid #38bdf8;"
+                "}"
+                "QPushButton:checked:hover {"
+                " background-color: #0284c7;"
+                " color: #ffffff;"
+                " border-color: #7dd3fc;"
+                "}"
+                "QPushButton:checked:focus {"
+                " border: 2px solid #f8fafc;"
+                "}"
+            )
+        else:
+            style = (
+                "QPushButton {"
+                " background-color: #ffffff;"
+                " color: #334155;"
+                " border: 1px solid #cbd5e1;"
+                " border-radius: 5px;"
+                " padding: 2px 6px;"
+                " font-weight: 600;"
+                "}"
+                "QPushButton:hover {"
+                " background-color: #f1f5f9;"
+                " color: #0f172a;"
+                " border-color: #94a3b8;"
+                "}"
+                "QPushButton:focus {"
+                " border: 2px solid #0284c7;"
+                "}"
+                "QPushButton:checked {"
+                " background-color: #0369a1;"
+                " color: #ffffff;"
+                " border: 1px solid #075985;"
+                "}"
+                "QPushButton:checked:hover {"
+                " background-color: #075985;"
+                " color: #ffffff;"
+                " border-color: #0c4a6e;"
+                "}"
+                "QPushButton:checked:focus {"
+                " border: 2px solid #0f172a;"
+                "}"
+            )
+        for btn in self.spin_style_filter_buttons.values():
+            btn.setStyleSheet(style)
+
+    def set_spin_style_filter(self, mode: str) -> None:
+        """Select which channel style groups are visible in Chart Display Options ('auto', 'nr', '2ch', '4ch', 'all')."""
+        if mode not in self.spin_style_filter_buttons:
+            return
+        self._spin_style_filter_mode = mode
+        btn = self.spin_style_filter_buttons[mode]
+        if not btn.isChecked():
+            with QSignalBlocker(btn):
+                btn.setChecked(True)
+        self._update_spin_style_visibility()
+
+    def _visible_spin_style_families(self) -> set[str]:
+        """Return the set of style group keys ('nr', 'd', 'u', 'ud', 'du') to display."""
+        mode = self._spin_style_filter_mode
+        if mode == "nr":
+            return {"nr"}
+        if mode == "2ch":
+            return {"d", "u"}
+        if mode == "4ch":
+            return {"d", "u", "ud", "du"}
+        if mode == "all":
+            return set(self.spin_style_groups.keys())
+
+        # 'auto': follow currently plotted curve families first
+        active = {
+            fam
+            for fam in (spin_style_family(c.spin) for c in self._current_curves)
+            if fam in self.spin_style_groups
+        }
+        if active:
+            return active
+
+        # Fallback when no curves are currently drawn (e.g. all unchecked or empty filter)
+        if not self.loaded_scans:
+            return set(self.spin_style_groups.keys())
+        if self.combo_spin.currentData() == "all":
+            return {"nr"}
+        inferred: set[str] = set()
+        for scan in self.loaded_scans.values():
+            pol = detect_scan_polarization_mode(scan)
+            if pol == "4ch":
+                inferred.update(("d", "u", "ud", "du"))
+            elif pol == "2ch":
+                inferred.update(("d", "u"))
+            else:
+                inferred.add("nr")
+        return inferred or set(self.spin_style_groups.keys())
+
+    def _update_spin_style_visibility(self) -> None:
+        """Show only relevant channel style QGroupBoxes without resetting hidden style preferences."""
+        visible = self._visible_spin_style_families()
+        for spin, group in self.spin_style_groups.items():
+            group.setVisible(spin in visible)
+
     def _refresh_semantic_labels(self) -> None:
         """Refresh all semantic label colors for the current Light/Dark theme."""
         set_semantic_role(self.lbl_title, "title", is_dark=self.is_dark_mode)
@@ -1944,6 +2112,7 @@ class ScanPlotView(QWidget):
         self.btn_zoom_out.setIcon(icons.get_icon("zoom_out", is_dark=is_dark))
         self.btn_reset_view.setIcon(icons.get_icon("maximize", is_dark=is_dark))
         self._apply_log_button_styles()
+        self._apply_channel_filter_styles()
         self.btn_export_plot.setIcon(icons.get_icon("download", is_dark=is_dark))
         self._set_x_symbol(getattr(self, "_x_symbol", "θ"))
         refresh_combo_popups(self)
@@ -2135,6 +2304,7 @@ class ScanPlotView(QWidget):
             self._data_table_dirty = False
             self._pending_table_state = None
             self._curve_data_table.setRowCount(0)
+            self._update_spin_style_visibility()
             return
 
         # Title header
@@ -2590,6 +2760,7 @@ class ScanPlotView(QWidget):
                 ))
 
         self._apply_chart_display()
+        self._update_spin_style_visibility()
 
         # Update spreadsheet (skipped when display-only controls changed; deferred while panel is collapsed)
         self._axis_labels = (x_label, y_label)
@@ -3108,6 +3279,7 @@ class ScanPlotView(QWidget):
             "waterfall_spacing": float(self.spin_waterfall_spacing.value()),
             "shade_range": [float(self.shade_range[0]), float(self.shade_range[1])],
             "symbol_mode": str(self.combo_symbol_mode.currentData() or "spin"),
+            "channel_style_filter": self._spin_style_filter_mode,
             "spin_styles": spin_styles,
         }
 
@@ -3206,6 +3378,13 @@ class ScanPlotView(QWidget):
                     controls["preview"].setRange(*self.shade_range)
 
             _set_combo_data(self.combo_symbol_mode, state.get("symbol_mode"))
+
+            ch_filter = state.get("channel_style_filter")
+            if isinstance(ch_filter, str) and ch_filter in self.spin_style_filter_buttons:
+                self._spin_style_filter_mode = ch_filter
+                btn = self.spin_style_filter_buttons[ch_filter]
+                with QSignalBlocker(btn):
+                    btn.setChecked(True)
 
             spin_styles = state.get("spin_styles")
             if isinstance(spin_styles, dict):
