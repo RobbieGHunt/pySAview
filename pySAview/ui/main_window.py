@@ -202,6 +202,7 @@ class MainWindow(QMainWindow):
         self.welcome_view.open_examples_requested.connect(self._on_action_open_example)
         self.welcome_view.open_recent_requested.connect(self._open_recent_path)
         self.welcome_view.quick_guide_requested.connect(self.show_quick_guide)
+        self.welcome_view.shortcuts_requested.connect(self.show_shortcuts_dialog)
 
         self.tabs = QTabWidget()
         self.tabs.setMinimumSize(0, 0)
@@ -466,7 +467,8 @@ class MainWindow(QMainWindow):
         menu_help.addAction(self.act_quick_guide)
 
         self.act_shortcuts = QAction("&Keyboard Shortcuts…", self)
-        self.act_shortcuts.setToolTip("View global and per-tab keyboard shortcuts")
+        self.act_shortcuts.setShortcut(QKeySequence("F2"))
+        self.act_shortcuts.setToolTip("View global, per-tab, and PyQtGraph plot shortcuts (F2)")
         self.act_shortcuts.triggered.connect(lambda _checked=False: self.show_shortcuts_dialog())
         menu_help.addAction(self.act_shortcuts)
 
@@ -799,6 +801,8 @@ class MainWindow(QMainWindow):
             charts.chk_log_y,
             charts.chk_errors,
             charts.chk_show_legend,
+            charts.spin_legend_font_size,
+            charts.combo_legend_param,
             charts.chk_show_data_panel,
             charts.spin_axis_font_size,
             charts.chk_waterfall,

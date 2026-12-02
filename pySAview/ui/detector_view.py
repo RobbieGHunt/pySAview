@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QCursor, QFont
+from PyQt6.QtGui import QCursor, QFont, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -644,6 +644,28 @@ class DetectorView(QWidget):
         main_layout.addWidget(splitter, 1)
         self._apply_semantic_styles()
         install_wheel_focus_guard(self)
+        self._install_view_shortcuts()
+
+    def _install_view_shortcuts(self) -> None:
+        """Install view-scoped plot shortcuts (L = Log intensity, F = Fit detector view)."""
+        for w in self.findChildren(QWidget):
+            if isinstance(w, (QLineEdit, QAbstractSpinBox, QComboBox, QTextEdit, QPlainTextEdit)):
+                w.installEventFilter(self)
+        self._shortcut_log = QShortcut(QKeySequence("L"), self)
+        self._shortcut_log.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_log.activated.connect(self._toggle_log_shortcut)
+
+        self._shortcut_fit = QShortcut(QKeySequence("F"), self)
+        self._shortcut_fit.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_fit.activated.connect(self._fit_view_shortcut)
+
+    def _toggle_log_shortcut(self) -> None:
+        if not self._is_text_or_input_focused() and self.chk_log_img.isEnabled():
+            self.chk_log_img.toggle()
+
+    def _fit_view_shortcut(self) -> None:
+        if not self._is_text_or_input_focused():
+            self.plot_2d.autoRange()
 
     @property
     def _current_frame_data(self) -> np.ndarray | None:
@@ -688,6 +710,12 @@ class DetectorView(QWidget):
     def eventFilter(self, obj, event) -> bool:
         if obj is getattr(self, "plot_2d", None) and event.type() == QEvent.Type.KeyPress:
             if self._handle_step_key(event):
+                return True
+        if event.type() == QEvent.Type.ShortcutOverride and isinstance(
+            obj, (QLineEdit, QAbstractSpinBox, QComboBox, QTextEdit, QPlainTextEdit)
+        ):
+            if event.key() in (Qt.Key.Key_L, Qt.Key.Key_F) and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+                event.accept()
                 return True
         return super().eventFilter(obj, event)
 

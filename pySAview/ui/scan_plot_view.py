@@ -510,6 +510,26 @@ class ScanPlotView(QWidget):
         self.chk_show_legend.toggled.connect(self._apply_chart_display)
         disp_layout.addWidget(self.chk_show_legend)
         font_row = QFormLayout()
+        self.combo_legend_param = configure_compact_combo(QComboBox(), min_chars=12)
+        self.combo_legend_param.setAccessibleName("Legend scan parameter")
+        self.combo_legend_param.setToolTip(
+            "Choose which scan parameter (run number, subtitle, environment sensor, or motor) "
+            "labels each curve alongside its spin state in the legend."
+        )
+        self._populate_default_legend_params()
+        self.combo_legend_param.currentIndexChanged.connect(self._on_axis_or_setting_changed)
+        self._form_row(font_row, "Legend label:", self.combo_legend_param)
+
+        self.spin_legend_font_size = QDoubleSpinBox()
+        self.spin_legend_font_size.setRange(6, 32)
+        self.spin_legend_font_size.setDecimals(0)
+        self.spin_legend_font_size.setValue(10)
+        self.spin_legend_font_size.setSuffix(" pt")
+        self.spin_legend_font_size.setAccessibleName("Chart legend font size")
+        self.spin_legend_font_size.setToolTip("Font size for curve labels inside the chart legend.")
+        self.spin_legend_font_size.valueChanged.connect(self._apply_chart_display)
+        self._form_row(font_row, "Legend font size:", self.spin_legend_font_size)
+
         self.spin_axis_font_size = QDoubleSpinBox()
         self.spin_axis_font_size.setRange(6, 32)
         self.spin_axis_font_size.setDecimals(0)
@@ -1732,6 +1752,7 @@ class ScanPlotView(QWidget):
         if not self.loaded_scans:
             self.combo_x.blockSignals(False)
             self.combo_y.blockSignals(False)
+            self._refresh_legend_param_combo()
             return
 
         all_vars: dict[str, Any] = {}
@@ -1815,6 +1836,7 @@ class ScanPlotView(QWidget):
         fit_combo_popup(self.combo_y)
         self.combo_x.blockSignals(False)
         self.combo_y.blockSignals(False)
+        self._refresh_legend_param_combo()
 
         # Keep toolbar Q/θ symbol and wavelength widget synced after programmatic selection
         is_q = self.combo_x.currentData() == "Q"
@@ -2248,11 +2270,169 @@ class ScanPlotView(QWidget):
         if expanded and self._data_table_dirty:
             self._flush_data_table()
 
+    def _populate_default_legend_params(self) -> None:
+        self.combo_legend_param.clear()
+        for label, key in (
+            ("Run number (default)", "run"),
+            ("Subtitle", "subtitle"),
+            ("Run # + Subtitle", "run_subtitle"),
+            ("Title", "title"),
+            ("Sample ID", "sample_id"),
+            ("File name", "filename"),
+        ):
+            self.combo_legend_param.addItem(label, key)
+        fit_combo_popup(self.combo_legend_param)
+
+    def _refresh_legend_param_combo(self) -> None:
+        """Populate built-in, environment-sensor, and motor legend parameter choices from loaded scans."""
+        prev = self.combo_legend_param.currentData() or "run"
+        self.combo_legend_param.blockSignals(True)
+        try:
+            self._populate_default_legend_params()
+            env_keys: list[str] = sorted({
+                k
+                for s in self.loaded_scans.values()
+                for k in (s.metadata.environment_variables or {}).keys()
+            })
+            # Surface temperature / field sensors near the top of the environment list
+            def _env_rank(key: str) -> tuple[int, str]:
+                low = key.lower()
+                if "temp" in low or "lakeshore" in low:
+                    return (0, low)
+                if "field" in low or "mag" in low:
+                    return (1, low)
+                if "press" in low or "vac" in low:
+                    return (2, low)
+                return (3, low)
+
+            env_keys.sort(key=_env_rank)
+            leaf_counts: dict[str, int] = {}
+            for k in env_keys:
+                leaf = k.split("/")[-1]
+                leaf_counts[leaf] = leaf_counts.get(leaf, 0) + 1
+            for env_key in env_keys:
+                leaf = env_key.split("/")[-1]
+                short = leaf if leaf_counts[leaf] == 1 else env_key
+                self.combo_legend_param.addItem(f"Env: {short}", f"env:{env_key}")
+
+            motor_names: list[str] = sorted({
+                m_name
+                for s in self.loaded_scans.values()
+                for m_name, m in (s.motors or {}).items()
+                if m is not None and m.value is not None
+            })
+            for m_name in motor_names:
+                unit = next(
+                    (
+                        s.motors[m_name].units
+                        for s in self.loaded_scans.values()
+                        if m_name in s.motors and s.motors[m_name].units
+                    ),
+                    "",
+                )
+                suffix = f" ({unit})" if unit else ""
+                self.combo_legend_param.addItem(f"Motor: {m_name}{suffix}", f"motor:{m_name}")
+
+            idx = self.combo_legend_param.findData(prev)
+            if idx >= 0:
+                self.combo_legend_param.setCurrentIndex(idx)
+            else:
+                self.combo_legend_param.setCurrentIndex(0)
+            fit_combo_popup(self.combo_legend_param)
+        finally:
+            self.combo_legend_param.blockSignals(False)
+
+    @staticmethod
+    def _strip_dataset_prefix(label: str) -> str:
+        text = str(label or "").strip()
+        if text.startswith("[") and "]" in text:
+            return text.split("]", 1)[1].strip()
+        return text
+
+    @staticmethod
+    def _format_legend_scan_tag(scan: ScanData | None, param_key: str) -> str | None:
+        """Format the chosen scan parameter tag for the chart legend (returns None for default 'run')."""
+        if scan is None or not param_key or param_key == "run":
+            return None
+        meta = scan.metadata
+        fallback = (
+            f"#{meta.run_number}"
+            if meta.run_number is not None
+            else (scan.display_name or (Path(scan.file_path).name if scan.file_path else "Scan"))
+        )
+        if param_key == "filename":
+            return scan.display_name or (Path(scan.file_path).name if scan.file_path else fallback)
+        if param_key == "subtitle":
+            sub = (meta.subtitle or "").strip()
+            if sub:
+                return sub if len(sub) <= 48 else sub[:45].rstrip() + "…"
+            title = (meta.title or "").strip()
+            if title:
+                return title if len(title) <= 48 else title[:45].rstrip() + "…"
+            return fallback
+        if param_key == "run_subtitle":
+            sub = (meta.subtitle or "").strip()
+            if sub:
+                short_sub = sub if len(sub) <= 40 else sub[:37].rstrip() + "…"
+                return f"{fallback} · {short_sub}"
+            return fallback
+        if param_key == "title":
+            title = (meta.title or "").strip()
+            if title:
+                return title if len(title) <= 48 else title[:45].rstrip() + "…"
+            return fallback
+        if param_key == "sample_id":
+            sid = (meta.sample_id or "").strip()
+            return sid or fallback
+        if param_key.startswith("env:"):
+            env_key = param_key[4:]
+            val = (meta.environment_variables or {}).get(env_key)
+            if val is not None and np.isfinite(val):
+                leaf = env_key.split("/")[-1]
+                return f"{leaf}={float(val):.4g}"
+            return fallback
+        if param_key.startswith("motor:"):
+            m_name = param_key[6:]
+            motor = (scan.motors or {}).get(m_name)
+            if motor is not None and motor.value is not None:
+                val = motor.value
+                val_str = f"{float(val):.4g}" if isinstance(val, (int, float, np.number)) and np.isfinite(val) else str(val)
+                unit = f" {motor.units}" if motor.units else ""
+                return f"{m_name}={val_str}{unit}"
+            return fallback
+        return None
+
+    def _format_curve_legend_name(
+        self,
+        curve: PlottedCurve,
+        *,
+        rank: int,
+        spacing: float,
+        offset_mode: str,
+        waterfall: bool,
+    ) -> str:
+        """Build the display legend text for ``curve`` (always preserving the spin state)."""
+        param_key = str(self.combo_legend_param.currentData() or "run")
+        if param_key == "run":
+            base = curve.label
+        else:
+            scan = self.loaded_scans.get(curve.source_path)
+            tag = self._format_legend_scan_tag(scan, param_key)
+            spin_text = self._strip_dataset_prefix(curve.label)
+            base = f"[{tag}] {spin_text}" if tag else curve.label
+        if waterfall:
+            return base + f" [offset {rank * spacing:g} {'dec' if offset_mode == 'log' else 'Y'}]"
+        return base
+
     def _apply_chart_display(self, *_args, force: bool = False) -> None:
         self._update_data_panel_toggle()
-        self.legend.setVisible(self.chk_show_legend.isChecked())
+        show_legend = self.chk_show_legend.isChecked()
+        self.legend.setVisible(show_legend)
+        self.spin_legend_font_size.setEnabled(show_legend)
+        self.combo_legend_param.setEnabled(show_legend)
         size = self.spin_axis_font_size.value()
-        font_key = (float(size), bool(self.is_dark_mode))
+        legend_size = self.spin_legend_font_size.value()
+        font_key = (float(size), float(legend_size), bool(self.is_dark_mode))
         if not force and font_key == self._last_axis_font_key:
             return
         self._last_axis_font_key = font_key
@@ -2264,6 +2444,9 @@ class ScanPlotView(QWidget):
             axis.setLabel(axis.labelText, units=axis.labelUnits or "",
                           color="#f1f5f9" if self.is_dark_mode else "#1e293b",
                           **{"font-size": f"{size:g}pt"})
+        if self.legend is not None:
+            self.legend.setLabelTextSize(f"{legend_size:g}pt")
+            self.legend.updateSize()
 
     def _update_plot(self) -> None:
         if getattr(self, "_defer_plot", False):
@@ -2650,6 +2833,7 @@ class ScanPlotView(QWidget):
         self.plot_widget.clear()
         if self.plot_widget.plotItem.legend is not None:
             self.plot_widget.plotItem.legend.clear()
+            self.plot_widget.plotItem.legend.setLabelTextSize(f"{self.spin_legend_font_size.value():g}pt")
             self.plot_widget.plotItem.legend.anchor(itemPos=(1, 0), parentPos=(1, 0), offset=(-15, 15))
 
         # Labels (apply current axis font size in one pass instead of twice per redraw)
@@ -2723,7 +2907,9 @@ class ScanPlotView(QWidget):
                 symbolSize=marker_size,
                 symbolPen=pg.mkPen(curve.color, width=1),
                 symbolBrush=brush,
-                name=curve.label + (f" [offset {rank * spacing:g} {'dec' if offset_mode == 'log' else 'Y'}]" if waterfall else ""),
+                name=self._format_curve_legend_name(
+                    curve, rank=rank, spacing=spacing, offset_mode=offset_mode, waterfall=waterfall
+                ),
             )
 
             # Optional footprint factor c0 overlay (once per scan, matching pySAred "Show Overillumination")
@@ -3283,6 +3469,8 @@ class ScanPlotView(QWidget):
             "log_y": bool(self.chk_log_y.isChecked()),
             "show_errors": bool(self.chk_errors.isChecked()),
             "show_legend": bool(self.chk_show_legend.isChecked()),
+            "legend_font_size": float(self.spin_legend_font_size.value()),
+            "legend_param": str(self.combo_legend_param.currentData() or "run"),
             "show_data_panel": bool(self.chk_show_data_panel.isChecked()),
             "axis_font_size": float(self.spin_axis_font_size.value()),
             "waterfall_enabled": bool(self.chk_waterfall.isChecked()),
@@ -3313,6 +3501,8 @@ class ScanPlotView(QWidget):
             self.chk_log_y,
             self.chk_errors,
             self.chk_show_legend,
+            self.spin_legend_font_size,
+            self.combo_legend_param,
             self.chk_show_data_panel,
             self.spin_axis_font_size,
             self.chk_waterfall,
@@ -3367,6 +3557,9 @@ class ScanPlotView(QWidget):
                 self.chk_errors.setChecked(state["show_errors"])
             if type(state.get("show_legend")) is bool:
                 self.chk_show_legend.setChecked(state["show_legend"])
+            _set_spin(self.spin_legend_font_size, state.get("legend_font_size"))
+            self._refresh_legend_param_combo()
+            _set_combo_data(self.combo_legend_param, state.get("legend_param"))
             if type(state.get("show_data_panel")) is bool:
                 self.chk_show_data_panel.setChecked(state["show_data_panel"])
 

@@ -32,6 +32,7 @@ class WelcomeView(QWidget):
     open_examples_requested = pyqtSignal()
     open_recent_requested = pyqtSignal(str)
     quick_guide_requested = pyqtSignal()
+    shortcuts_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -165,6 +166,12 @@ class WelcomeView(QWidget):
         self.btn_quick_guide.setToolTip("Open the 1-page pySAview Quick Guide (F1)")
         self.btn_quick_guide.clicked.connect(self.quick_guide_requested.emit)
         footer_row.addWidget(self.btn_quick_guide)
+
+        self.btn_shortcuts = QPushButton("Shortcuts (F2)")
+        self.btn_shortcuts.setAccessibleName("Open Keyboard Shortcuts")
+        self.btn_shortcuts.setToolTip("View keyboard and PyQtGraph plot shortcuts (F2)")
+        self.btn_shortcuts.clicked.connect(self.shortcuts_requested.emit)
+        footer_row.addWidget(self.btn_shortcuts)
         card_layout.addLayout(footer_row)
 
         center_row.addWidget(self.card, 1)
@@ -287,6 +294,7 @@ class WelcomeView(QWidget):
         self.btn_session.setIcon(icons.get_icon("layers", is_dark=self.is_dark_mode, size=22))
         self.btn_examples.setIcon(icons.get_icon("sparkles", is_dark=self.is_dark_mode, size=22))
         self.btn_quick_guide.setIcon(icons.get_icon("info", is_dark=self.is_dark_mode, size=16))
+        self.btn_shortcuts.setIcon(icons.get_icon("sliders", is_dark=self.is_dark_mode, size=16))
 
         if self.is_dark_mode:
             self.card.setStyleSheet(

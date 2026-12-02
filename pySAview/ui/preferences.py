@@ -120,6 +120,7 @@ def controls(window) -> dict[str, Any]:
             "chk_log_y",
             "chk_errors",
             "chk_show_legend",
+            "spin_legend_font_size",
             "spin_axis_font_size",
             "chk_show_data_panel",
             "chk_waterfall",

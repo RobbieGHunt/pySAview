@@ -173,14 +173,24 @@ SHORTCUT_ENTRIES: tuple[tuple[str, str], ...] = (
     ("Ctrl+1 … Ctrl+5", "Switch tab (Hierarchy, Charts, Detector, 2D Map, Metadata)"),
     ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous top-level tab"),
     ("F1", "Open Quick Guide"),
+    ("F2", "Open Keyboard & Plot Shortcuts"),
     # Per-tab shortcuts
-    ("L / Shift+L", "Scan Charts: Toggle Log Y / Log X axis"),
+    ("L", "Scan Charts / Detector Image / 2D Map: Toggle Log Y or Log intensity scale"),
+    ("Shift+L", "Scan Charts: Toggle Log X axis"),
     ("Q", "Scan Charts: Toggle X axis between θ and Q"),
-    ("F", "Scan Charts: Fit / reset plot view"),
+    ("F", "Scan Charts / Detector Image / 2D Map: Fit / auto-range plot view"),
     ("Space / ← → / Home", "Scan Charts (Shade slider): Switch handle, nudge 5% (Shift 1%), reset"),
     ("← / →", "Detector Image: Previous / next detector frame"),
     ("↑ ↓ ← → (Shift 10×)", "2D Map: Nudge active 1D cut crosshair"),
     ("Ctrl+F", "File Hierarchy & Metadata: Focus search / filter input"),
+    # PyQtGraph built-in plot controls (all plots)
+    ("Left-drag (plot area)", "PyQtGraph: Pan plot (or draw zoom rectangle in Box Zoom mode)"),
+    ("Right-drag (plot area)", "PyQtGraph: Zoom X and Y axes independently (horizontal = X, vertical = Y)"),
+    ("Mouse wheel (plot area)", "PyQtGraph: Zoom in / out around cursor"),
+    ("Wheel / drag on axis", "PyQtGraph: Zoom or pan only that single axis (X or Y)"),
+    ("Right-click (plot area)", "PyQtGraph: Context menu (Export Image…, View All, mouse & axis options)"),
+    ("Click \"A\" (bottom-left)", "PyQtGraph: Auto-range / fit all data in plot"),
+    ("+ / − / Backspace (Box Zoom)", "PyQtGraph: Step forward / back / reset box-zoom history"),
 )
 
 
@@ -194,15 +204,17 @@ class ShortcutsDialog(QDialog):
             if is_dark is not None
             else bool(getattr(parent, "is_dark_mode", False))
         )
-        self.setWindowTitle("pySAview — Keyboard Shortcuts")
-        self.resize(640, 560)
-        self.setMinimumSize(440, 340)
+        self.setWindowTitle("pySAview — Keyboard & Plot Shortcuts")
+        self.resize(700, 620)
+        self.setMinimumSize(460, 360)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
-        self.lbl_intro = QLabel("Global and per-tab keyboard shortcuts (single-key plot shortcuts pause while editing text/spinboxes).")
+        self.lbl_intro = QLabel(
+            "Global, per-tab, and PyQtGraph plot shortcuts (single-key shortcuts pause while editing text or spinboxes)."
+        )
         self.lbl_intro.setWordWrap(True)
         set_semantic_role(self.lbl_intro, "muted", is_dark=self._is_dark)
         self.lbl_intro.setStyleSheet(

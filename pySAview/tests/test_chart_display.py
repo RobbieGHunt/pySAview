@@ -634,3 +634,98 @@ def test_channel_style_filter_auto_and_manual_toggle(qtbot):
         for btn in view.spin_style_filter_buttons.values():
             assert btn.accessibleName()
             assert not re.search(r"font-size\s*:", btn.styleSheet())
+
+
+def test_legend_font_size_and_parameter_selection_always_keep_spin_state(qtbot):
+    """Legend font size and parameter choice (subtitle, env sensor, motor) always preserve spin state."""
+    from pySAview.core.models import MotorInfo, ScanMetadata
+
+    view = ScanPlotView()
+    qtbot.addWidget(view)
+
+    s1 = scan("005572.nxs")
+    s1.metadata = ScanMetadata(
+        run_number=5572,
+        title="Cryo Sweep",
+        subtitle="10 K 0.5 T",
+        environment_variables={"LakeshoreMain/LS_temperature": 10.2},
+    )
+    s1.variables["Flipper1"] = ScanVariable(3, "Flipper1", "F1", "", "", 0, False, np.array([0, 1, 0]))
+    s1.motors = {"pol_tr": MotorInfo("pol_tr", 128.0, 128.0, 0.0, "mm")}
+
+    s2 = scan("003526.nxs")
+    s2.metadata = ScanMetadata(
+        run_number=3526,
+        title="Room Temp NR",
+        subtitle="ID_290826-1 on glass",
+        environment_variables={"LakeshoreMain/LS_temperature": 295.4},
+    )
+    s2.variables["Flipper1"] = ScanVariable(3, "Flipper1", "F1", "", "", 0, False, np.array([0, 0, 0]))
+    s2.motors = {"pol_tr": MotorInfo("pol_tr", 162.75, 162.75, 0.0, "mm")}
+
+    view.add_scan(s1)
+    view.add_scan(s2)
+    y_before = [c.y.copy() for c in view._current_curves]
+
+    # Legend font size updates LegendItem immediately
+    view.spin_legend_font_size.setValue(16)
+    assert view.legend.opts["labelTextSize"] == "16pt"
+
+    def legend_names() -> list[str]:
+        return [lbl.text for _sample, lbl in view.legend.items]
+
+    # Default 'run' keeps run numbers + spin state
+    default_names = legend_names()
+    assert any("#5572" in n and "u (OFF)" in n for n in default_names)
+    assert any("#5572" in n and "d (ON)" in n for n in default_names)
+    assert any("#3526" in n and "NR (unpolarized)" in n for n in default_names)
+
+    # Subtitle parameter always retains spin state
+    view.combo_legend_param.setCurrentIndex(view.combo_legend_param.findData("subtitle"))
+    sub_names = legend_names()
+    assert "[10 K 0.5 T] u (OFF)" in sub_names
+    assert "[10 K 0.5 T] d (ON)" in sub_names
+    assert "[ID_290826-1 on glass] NR (unpolarized)" in sub_names
+
+    # Environment sensor (temperature) always retains spin state
+    env_idx = view.combo_legend_param.findData("env:LakeshoreMain/LS_temperature")
+    assert env_idx >= 0
+    view.combo_legend_param.setCurrentIndex(env_idx)
+    env_names = legend_names()
+    assert "[LS_temperature=10.2] u (OFF)" in env_names
+    assert "[LS_temperature=10.2] d (ON)" in env_names
+    assert "[LS_temperature=295.4] NR (unpolarized)" in env_names
+
+    # Motor value (with units) always retains spin state
+    mot_idx = view.combo_legend_param.findData("motor:pol_tr")
+    assert mot_idx >= 0
+    view.combo_legend_param.setCurrentIndex(mot_idx)
+    mot_names = legend_names()
+    assert "[pol_tr=128 mm] u (OFF)" in mot_names
+    assert "[pol_tr=128 mm] d (ON)" in mot_names
+    assert "[pol_tr=162.8 mm] NR (unpolarized)" in mot_names
+
+    # Data values are completely unchanged by legend display customization
+    for c, orig_y in zip(view._current_curves, y_before):
+        np.testing.assert_array_equal(c.y, orig_y)
+
+    # Hiding legend disables legend font size and parameter selector
+    view.chk_show_legend.setChecked(False)
+    assert not view.spin_legend_font_size.isEnabled()
+    assert not view.combo_legend_param.isEnabled()
+    view.chk_show_legend.setChecked(True)
+    assert view.spin_legend_font_size.isEnabled()
+    assert view.combo_legend_param.isEnabled()
+
+    # Session state round-trip preserves legend font size and motor parameter
+    state = view.get_session_state()
+    assert state["legend_font_size"] == pytest.approx(16.0)
+    assert state["legend_param"] == "motor:pol_tr"
+    view2 = ScanPlotView()
+    qtbot.addWidget(view2)
+    view2.add_scan(s1)
+    view2.add_scan(s2)
+    view2.apply_session_state(state)
+    assert view2.spin_legend_font_size.value() == pytest.approx(16.0)
+    assert view2.combo_legend_param.currentData() == "motor:pol_tr"
+    assert view2.legend.opts["labelTextSize"] == "16pt"

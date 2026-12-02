@@ -95,13 +95,14 @@ All outputs live under **File ▸ Export** (or plot context menus / cut toolbars
 | `Ctrl+E` | Open Example Scans (`5572` & `5594`) |
 | `Ctrl+Shift+I` / `Shift+F5` | Set Import Folder… / Refresh Import Folder |
 | `F5` / `Ctrl+W` | Reload Active File / Unload Active File |
-| `Ctrl+Shift+E` | Export Reflectivity Data (TSV) |
-| `Ctrl+,` / `Ctrl+B` / `Ctrl+D` / `F1` | Preferences / Toggle Sidebar / Dark Mode / Quick Guide |
+| `Ctrl+Shift+E` / `Ctrl+Alt+E` | Export Reflectivity Data (TSV) / Batch Export Checked Scans (`Export All…`) |
+| `Ctrl+,` / `Ctrl+B` / `Ctrl+D` / `F1` / `F2` | Preferences / Toggle Sidebar / Dark Mode / Quick Guide / Keyboard & Plot Shortcuts |
 | `Ctrl+1` – `Ctrl+5` | Switch tabs (Hierarchy, Charts, Detector, 2D Map, Metadata) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous top-level tab |
-| `L` / `Shift+L` / `Q` / `F` | **Scan Charts:** Log Y / Log X / toggle `θ`↔`Q` / Fit view |
+| `L` / `Shift+L` / `Q` / `F` | **Plots:** Log Y or Log intensity (`L`, all plot tabs), Log X (`Shift+L`), toggle `θ`↔`Q` (`Q`), Fit view (`F`, all plot tabs) |
 | `Left` / `Right` | **Detector Image:** Step previous / next frame |
 | `Ctrl+F` | **File Hierarchy & Metadata:** Focus search box |
+| `Left-drag` / `Right-drag` / `Wheel` | **PyQtGraph plots:** Pan (or box-zoom), zoom X & Y independently, zoom around cursor (drag/wheel on an axis zooms only that axis; click `A` or right-click for menu) |
 
 ## Documentation
 

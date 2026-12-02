@@ -412,3 +412,50 @@ def test_batch_export_dialog_ui_and_main_window_action(qtbot, tmp_path):
         assert not dlg.btn_export.isEnabled()
     finally:
         win.view_offspec.shutdown()
+
+
+def test_f2_shortcuts_dialog_and_pyqtgraph_plot_shortcuts(qtbot, tmp_path):
+    """F2 opens Keyboard & Plot Shortcuts, PyQtGraph controls are documented, and L/F work across plot tabs."""
+    from PyQt6.QtGui import QKeySequence
+    from pySAview.ui.help_dialogs import SHORTCUT_ENTRIES, ShortcutsDialog
+
+    settings = QSettings(str(tmp_path / "shortcuts.ini"), QSettings.Format.IniFormat)
+    win = MainWindow(settings=settings)
+    qtbot.addWidget(win)
+    try:
+        assert win.act_shortcuts.shortcut() == QKeySequence("F2")
+
+        keys = [k for k, _ in SHORTCUT_ENTRIES]
+        actions = [a for _, a in SHORTCUT_ENTRIES]
+        assert "F2" in keys
+        assert "L" in keys and "F" in keys
+        assert any("PyQtGraph" in a and "Right-drag" in k for k, a in SHORTCUT_ENTRIES)
+        assert any("PyQtGraph" in a and "Mouse wheel" in k for k, a in SHORTCUT_ENTRIES)
+        assert any("PyQtGraph" in a and "axis" in k.lower() for k, a in SHORTCUT_ENTRIES)
+        assert any("PyQtGraph" in a and "Right-click" in k for k, a in SHORTCUT_ENTRIES)
+
+        dlg = ShortcutsDialog(win, is_dark=False)
+        qtbot.addWidget(dlg)
+        assert dlg.table.rowCount() == len(SHORTCUT_ENTRIES)
+
+        # WelcomeView Shortcuts (F2) button emits shortcuts_requested
+        fired: list[bool] = []
+        win.welcome_view.shortcuts_requested.connect(lambda: fired.append(True))
+        win.welcome_view.btn_shortcuts.click()
+        assert fired == [True]
+
+        # Detector Image & 2D Map L/F shortcuts toggle log scale and respect input focus
+        assert win.load_file(EXAMPLE_5572)
+        det = win.view_detector
+        log_before = det.chk_log_img.isChecked()
+        det._toggle_log_shortcut()
+        assert det.chk_log_img.isChecked() != log_before
+        det._fit_view_shortcut()
+
+        off = win.view_offspec
+        off_log_before = off.chk_log.isChecked()
+        off._toggle_log_shortcut()
+        assert off.chk_log.isChecked() != off_log_before
+        off._fit_view_shortcut()
+    finally:
+        win.view_offspec.shutdown()

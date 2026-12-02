@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QCursor, QFont, QImage, QPainter, QPainterPath, QPicture, QTransform, qRgba
+from PyQt6.QtGui import QColor, QCursor, QFont, QImage, QKeySequence, QPainter, QPainterPath, QPicture, QShortcut, QTransform, qRgba
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -1367,6 +1367,28 @@ class OffSpecularView(QWidget):
         main.addWidget(splitter, 1)
         self._apply_semantic_styles()
         install_wheel_focus_guard(self)
+        self._install_view_shortcuts()
+
+    def _install_view_shortcuts(self) -> None:
+        """Install view-scoped plot shortcuts (L = Log intensity, F = Fit 2D map)."""
+        for w in self.findChildren(QWidget):
+            if isinstance(w, (QLineEdit, QAbstractSpinBox, QComboBox, QTextEdit, QPlainTextEdit)):
+                w.installEventFilter(self)
+        self._shortcut_log = QShortcut(QKeySequence("L"), self)
+        self._shortcut_log.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_log.activated.connect(self._toggle_log_shortcut)
+
+        self._shortcut_fit = QShortcut(QKeySequence("F"), self)
+        self._shortcut_fit.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_fit.activated.connect(self._fit_view_shortcut)
+
+    def _toggle_log_shortcut(self) -> None:
+        if not self._is_input_focused() and self.chk_log.isEnabled():
+            self.chk_log.toggle()
+
+    def _fit_view_shortcut(self) -> None:
+        if not self._is_input_focused():
+            self.plot.autoRange()
 
     def _build_calibration_panel(self) -> QGroupBox:
         group = self.cal_group = QGroupBox("Angle calibration (α_i, α_f) — this scan")
@@ -1827,6 +1849,12 @@ class OffSpecularView(QWidget):
     def eventFilter(self, obj, event) -> bool:
         if obj is getattr(self, "plot", None) and event.type() == QEvent.Type.KeyPress:
             if self._handle_cut_nudge_key(event):
+                return True
+        if event.type() == QEvent.Type.ShortcutOverride and isinstance(
+            obj, (QLineEdit, QAbstractSpinBox, QComboBox, QTextEdit, QPlainTextEdit)
+        ):
+            if event.key() in (Qt.Key.Key_L, Qt.Key.Key_F) and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+                event.accept()
                 return True
         return super().eventFilter(obj, event)
 
