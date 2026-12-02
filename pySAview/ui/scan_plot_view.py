@@ -3142,6 +3142,59 @@ class ScanPlotView(QWidget):
         QMessageBox.information(self, "Export Succeeded", f"Exported {count} data points to {target.name}.")
         return target
 
+    def prepare_pysared_curves(
+        self,
+        curves: list[PlottedCurve],
+        *,
+        angle_mode: str = "Qz",
+        include_resolution: bool | None = None,
+    ) -> list[PlottedCurve]:
+        """Clone ``curves`` and recompute per-scan resolution in ``angle_mode`` for pySAred ``.dat`` export."""
+        from copy import copy as shallow_copy
+        from pySAview.core.reduction.overillumination import compute_overillumination_series
+        from pySAview.core.reduction.resolution import compute_resolution_pysared
+
+        export_curves: list[PlottedCurve] = []
+        lam = self.spin_wavelength.value()
+        for curve in curves:
+            c = shallow_copy(curve)
+            scan = self.loaded_scans.get(curve.source_path)
+            if scan is not None and not scan.is_reduced:
+                p = scan.reduction_params
+                want_res = bool(p.include_resolution) if include_resolution is None else bool(include_resolution)
+                if want_res and c.theta_deg is not None:
+                    th_var = scan.variables.get("th")
+                    n_full = len(th_var.data) if th_var is not None else len(next(iter(scan.variables.values())).data)
+                    s1_full, s2_full, _ = extract_slit_widths(scan, n_full)
+                    if s1_full is not None and s2_full is not None:
+                        s1_c = s1_full[c.indices]
+                        s2_c = s2_full[c.indices]
+                        if p.overillumination:
+                            _, fp_c, _ = compute_overillumination_series(
+                                s1_c, s2_c, c.theta_deg,
+                                sample_length_mm=p.sample_length_mm,
+                                distance_s1_mm=p.distance_s1_mm,
+                                distance_s2_mm=p.distance_s2_mm,
+                            )
+                        else:
+                            fp_c = s2_c
+                        c.resolution = compute_resolution_pysared(
+                            c.theta_deg, s1_c, s2_c, fp_c,
+                            wavelength_angstrom=lam,
+                            wavelength_resolution=p.wavelength_resolution,
+                            distance_s1_mm=p.distance_s1_mm,
+                            distance_s2_mm=p.distance_s2_mm,
+                            mode=p.resolution_mode,
+                            angle_unit=angle_mode,
+                        )
+                elif not want_res:
+                    c.resolution = None
+            elif scan is not None and scan.is_reduced and scan.reduced_info is not None:
+                if include_resolution is False or scan.reduced_info.angle_mode != angle_mode:
+                    c.resolution = None
+            export_curves.append(c)
+        return export_curves
+
     def export_pysared_dat(self) -> list[tuple[Path, int]] | None:
         """Save plotted curves as pySAred / pySAred_EH ``.dat`` file(s) and companion summary ``.txt``."""
         if not self._current_curves:
@@ -3159,50 +3212,8 @@ class ScanPlotView(QWidget):
             )
             if target is None:
                 return None
-            # Recompute per-scan resolution in the requested .dat angle unit when enabled for that scan
-            from copy import copy as shallow_copy
-            from pySAview.core.reduction.overillumination import compute_overillumination_series
-            from pySAview.core.reduction.resolution import compute_resolution_pysared
-
-            export_curves = []
             lam = self.spin_wavelength.value()
-            for curve in self._current_curves:
-                c = shallow_copy(curve)
-                scan = self.loaded_scans.get(curve.source_path)
-                if scan is not None and not scan.is_reduced:
-                    p = scan.reduction_params
-                    if p.include_resolution and c.theta_deg is not None:
-                        th_var = scan.variables.get("th")
-                        n_full = len(th_var.data) if th_var is not None else len(next(iter(scan.variables.values())).data)
-                        s1_full, s2_full, _ = extract_slit_widths(scan, n_full)
-                        if s1_full is not None and s2_full is not None:
-                            s1_c = s1_full[c.indices]
-                            s2_c = s2_full[c.indices]
-                            if p.overillumination:
-                                _, fp_c, _ = compute_overillumination_series(
-                                    s1_c, s2_c, c.theta_deg,
-                                    sample_length_mm=p.sample_length_mm,
-                                    distance_s1_mm=p.distance_s1_mm,
-                                    distance_s2_mm=p.distance_s2_mm,
-                                )
-                            else:
-                                fp_c = s2_c
-                            c.resolution = compute_resolution_pysared(
-                                c.theta_deg, s1_c, s2_c, fp_c,
-                                wavelength_angstrom=lam,
-                                wavelength_resolution=p.wavelength_resolution,
-                                distance_s1_mm=p.distance_s1_mm,
-                                distance_s2_mm=p.distance_s2_mm,
-                                mode=p.resolution_mode,
-                                angle_unit=angle_mode,
-                            )
-                    elif not p.include_resolution:
-                        c.resolution = None
-                elif scan is not None and scan.is_reduced and scan.reduced_info is not None:
-                    # Keep pre-reduced resolution only when exporting in its native angle unit
-                    if scan.reduced_info.angle_mode != angle_mode:
-                        c.resolution = None
-                export_curves.append(c)
+            export_curves = self.prepare_pysared_curves(self._current_curves, angle_mode=angle_mode)
 
             scan_records: list[dict] = []
             written = write_pysared_dat(

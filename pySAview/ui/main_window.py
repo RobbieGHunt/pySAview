@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QStatusBar,
     QTabWidget,
     QToolBar,
@@ -71,12 +72,14 @@ from pySAview.ui.preferences import (
     restore_preferences,
     save_preferences,
 )
+from pySAview.ui.batch_export_dialog import BatchExportDialog
 from pySAview.ui.detector_view import DetectorView
 from pySAview.ui.file_structure_view import FileStructureView
 from pySAview.ui.metadata_view import MetadataView
 from pySAview.ui.off_specular_view import OffSpecularView
 from pySAview.ui.scan_plot_view import ScanPlotView
 from pySAview.ui.session_files_view import SessionFilesView
+from pySAview.ui.welcome_view import WelcomeView
 from pySAview.ui.theme import (
     DEFAULT_PLOT_FONT_SIZE,
     DEFAULT_UI_FONT_SIZE,
@@ -188,6 +191,18 @@ class MainWindow(QMainWindow):
         self.session_files_view = SessionFilesView()
         self.session_splitter.addWidget(self.session_files_view)
 
+        self.workspace_stack = QStackedWidget()
+        self.workspace_stack.setMinimumSize(0, 0)
+        self.workspace_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+
+        self.welcome_view = WelcomeView()
+        self.welcome_view.open_files_requested.connect(self._on_action_open)
+        self.welcome_view.set_import_folder_requested.connect(self._on_action_set_import_folder)
+        self.welcome_view.open_session_requested.connect(lambda: self.open_session_dialog())
+        self.welcome_view.open_examples_requested.connect(self._on_action_open_example)
+        self.welcome_view.open_recent_requested.connect(self._open_recent_path)
+        self.welcome_view.quick_guide_requested.connect(self.show_quick_guide)
+
         self.tabs = QTabWidget()
         self.tabs.setMinimumSize(0, 0)
         self.tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
@@ -195,7 +210,11 @@ class MainWindow(QMainWindow):
         self.tabs.tabBar().setExpanding(False)
         self.tabs.tabBar().setUsesScrollButtons(True)
         self.tabs.tabBar().setMinimumWidth(0)
-        self.session_splitter.addWidget(self.tabs)
+
+        self.workspace_stack.addWidget(self.welcome_view)
+        self.workspace_stack.addWidget(self.tabs)
+        self.workspace_stack.setCurrentWidget(self.welcome_view)
+        self.session_splitter.addWidget(self.workspace_stack)
         self.session_splitter.setStretchFactor(0, 1)
         self.session_splitter.setStretchFactor(1, 4)
         self.session_splitter.setSizes([280, 1020])
@@ -206,7 +225,7 @@ class MainWindow(QMainWindow):
         self.view_offspec = OffSpecularView()
         self.view_metadata = MetadataView()
         # Image/data exports from any tab must refuse every loaded measurement file.
-        for view in (self.view_hierarchy, self.view_detector, self.view_offspec):
+        for view in (self.view_hierarchy, self.view_detector, self.view_offspec, self.view_metadata):
             view.session_source_paths = self._loaded_source_paths
         self.view_charts.reader_provider = self.loaded_readers.get
 
@@ -499,6 +518,13 @@ class MainWindow(QMainWindow):
         self.menu_export = menu_file.addMenu("&Export")
         self.menu_export.setIcon(icons.get_icon("download", is_dark=self.is_dark_mode))
 
+        self.act_batch_export = QAction("Export &All (Batch Export Checked Scans)…", self)
+        self.act_batch_export.setShortcut(QKeySequence("Ctrl+Alt+E"))
+        self.act_batch_export.setToolTip(
+            "Batch export checked scans to a folder (pySAred .dat, TSV tables, PNG/SVG charts, 2D maps, metadata, and ROIs)"
+        )
+        self.act_batch_export.triggered.connect(lambda _checked=False: self.open_batch_export_dialog())
+
         self.act_export_refl_data = QAction("&Reflectivity Data (tab-delimited)…", self)
         self.act_export_refl_data.setShortcut(QKeySequence("Ctrl+Shift+E"))
         self.act_export_refl_data.setToolTip("Plotted Scan Charts curves with each scan's ROI, normalization and intervals")
@@ -516,6 +542,8 @@ class MainWindow(QMainWindow):
         self.act_export_offspec_image.setToolTip("Save the current 2D off-specular map as a PNG or SVG image")
         self.act_export_offspec_image.triggered.connect(lambda: self._export_offspec(image=True))
 
+        self.menu_export.addAction(self.act_batch_export)
+        self.menu_export.addSeparator()
         self.menu_export.addAction(self.act_export_refl_data)
         self.menu_export.addAction(self.act_export_pysared_dat)
         self.menu_export.addAction(self.act_export_refl_image)
@@ -529,13 +557,38 @@ class MainWindow(QMainWindow):
         self.menu_export.aboutToHide.connect(lambda: [a.setEnabled(True) for a in self.menu_export.actions()])
 
     def _update_export_actions(self) -> None:
+        has_scans = bool(self.loaded_scans)
         has_curves = self.view_charts.has_export_data()
         scan = self.view_offspec.scan_data
         has_detector = bool(scan is not None and scan.has_detector_2d)
+        self.act_batch_export.setEnabled(has_scans)
         for action in (self.act_export_refl_data, self.act_export_pysared_dat, self.act_export_refl_image):
             action.setEnabled(has_curves)
         for action in (self.act_export_offspec_data, self.act_export_offspec_image):
             action.setEnabled(has_detector)
+
+    def open_batch_export_dialog(self):
+        """Open the 'Export All' batch export dialog for checked scans."""
+        if not self.loaded_scans:
+            QMessageBox.information(self, "No Scans Loaded", "Load at least one scan before batch exporting.")
+            return None
+        dlg = BatchExportDialog(
+            self,
+            loaded_scans=self.loaded_scans,
+            checked_keys=self.session_files_view.get_checked_keys(),
+            view_charts=self.view_charts,
+            view_offspec=self.view_offspec,
+            source_paths=self._loaded_source_paths(),
+            is_dark=self.is_dark_mode,
+        )
+        if dlg.exec() == BatchExportDialog.DialogCode.Accepted:
+            res = dlg.last_result
+            if res is not None and res.written_files:
+                self.status_bar.showMessage(
+                    f"Batch exported {len(res.written_files)} file(s) to {res.written_files[0].parent}."
+                )
+            return res
+        return None
 
     def _export_offspec(self, image: bool) -> None:
         view = self.view_offspec
@@ -619,10 +672,12 @@ class MainWindow(QMainWindow):
         self._rebuild_recent_menu()
 
         self.session_files_view.set_theme(is_d)
+        self.welcome_view.set_theme(is_d)
         self.view_hierarchy.set_theme(is_d)
         self.view_charts.set_theme(is_d)
         self.view_detector.set_theme(is_d)
         self.view_offspec.set_theme(is_d)
+        self.view_metadata.set_theme(is_d)
         refresh_combo_popups(self)
 
     def _on_chart_axis_font_changed(self, value: float) -> None:
@@ -803,7 +858,22 @@ class MainWindow(QMainWindow):
             elif isinstance(widget, (QDoubleSpinBox, QSpinBox)):
                 widget.valueChanged.connect(mark_view)
 
+    def _sync_workspace_visibility(self) -> None:
+        """Show the WelcomeView when no scans are loaded, otherwise show the tabbed workspace."""
+        if hasattr(self, "workspace_stack"):
+            target = self.tabs if self.loaded_scans else self.welcome_view
+            if self.workspace_stack.currentWidget() is not target:
+                self.workspace_stack.setCurrentWidget(target)
+        if hasattr(self, "view_metadata"):
+            checked = (
+                self.session_files_view.get_checked_keys()
+                if hasattr(self, "session_files_view")
+                else list(self.loaded_scans.keys())
+            )
+            self.view_metadata.set_loaded_scans(self.loaded_scans, checked_keys=checked)
+
     def _update_window_title(self) -> None:
+        self._sync_workspace_visibility()
         dirty_prefix = "*" if self._session_dirty else ""
         session_part = f" [{self.current_session_path.name}]" if self.current_session_path is not None else ""
         if not self.loaded_scans:
@@ -840,6 +910,7 @@ class MainWindow(QMainWindow):
 
     def _on_overlay_selection_changed(self, keys: list[str]) -> None:
         self.view_charts.set_overlay_keys(keys)
+        self.view_metadata.set_loaded_scans(self.loaded_scans, checked_keys=keys)
         self._mark_session_dirty(analysis_edit=False)
 
     def _on_sidebar_minimized_changed(self, _minimized: bool) -> None:
@@ -866,6 +937,8 @@ class MainWindow(QMainWindow):
         save_preferences(self)
 
     def _rebuild_recent_menu(self) -> None:
+        if hasattr(self, "welcome_view"):
+            self.welcome_view.set_recent_paths(self.recent_paths)
         if not hasattr(self, "menu_recent"):
             return
         self.menu_recent.clear()
@@ -1980,6 +2053,7 @@ class MainWindow(QMainWindow):
         self.view_offspec.set_data(None)
         self.view_hierarchy.clear_view()
         self.view_metadata.set_data(ScanData("", ScanMetadata(), {}))
+        self._sync_workspace_visibility()
 
     @pyqtSlot(int, object)
     def _on_scan_parsed(self, token, scan):

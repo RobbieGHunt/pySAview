@@ -2,60 +2,122 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import html
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtGui import QBrush, QColor, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
     QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
+    QPushButton,
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from pySAview.core.export_tables import write_table
+from pySAview.core.metadata_comparison import (
+    ComparisonRow,
+    ComparisonTable,
+    build_metadata_comparison,
+)
 from pySAview.core.models import MotorInfo, ScanData
 from pySAview.core.reduction.polarization import describe_scan_polarization
+from pySAview.ui import icons
+from pySAview.ui.plot_tools import ask_output_path
+from pySAview.ui.theme import set_semantic_role
 
 
 class MetadataView(QWidget):
-    """Scan experiment metadata and motor positioners inspection dashboard."""
+    """Scan experiment metadata, motor positioners, and multi-scan comparison dashboard."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.scan_data: ScanData | None = None
         self._all_motors: dict[str, MotorInfo] = {}
+        self._loaded_scans: dict[str, ScanData] = {}
+        self._checked_keys: list[str] = []
+        self._comparison: ComparisonTable = ComparisonTable((), (), ())
+        self.is_dark_mode: bool = False
+        self.session_source_paths: Callable[[], Iterable[str]] | None = None
         self._init_ui()
+        self.set_theme(False)
 
     def _init_ui(self) -> None:
         self.setMinimumSize(0, 0)
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(8, 8, 8, 8)
-        main_layout.setSpacing(10)
+        main_layout.setSpacing(8)
+
+        # ---------------- Mode Toggle Header ----------------
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(6)
+
+        self.btn_mode_active = QPushButton("Active Scan")
+        self.btn_mode_active.setCheckable(True)
+        self.btn_mode_active.setChecked(True)
+        self.btn_mode_active.setAccessibleName("Show active scan metadata and motors")
+        self.btn_mode_active.setToolTip("Inspect experiment details, sample metadata, and motors for the active scan.")
+
+        self.btn_mode_compare = QPushButton("Compare Scans")
+        self.btn_mode_compare.setCheckable(True)
+        self.btn_mode_compare.setAccessibleName("Compare metadata and motors across loaded scans")
+        self.btn_mode_compare.setToolTip("Compare polarization, environment sensors, slits, and motors across multiple scans.")
+
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        self.mode_group.addButton(self.btn_mode_active, 0)
+        self.mode_group.addButton(self.btn_mode_compare, 1)
+        self.btn_mode_active.clicked.connect(lambda: self.set_view_mode("active"))
+        self.btn_mode_compare.clicked.connect(lambda: self.set_view_mode("compare"))
+
+        mode_row.addWidget(self.btn_mode_active)
+        mode_row.addWidget(self.btn_mode_compare)
+        mode_row.addStretch(1)
+        main_layout.addLayout(mode_row)
+
+        self.mode_stack = QStackedWidget()
+        self.mode_stack.setMinimumSize(0, 0)
+        self.mode_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        main_layout.addWidget(self.mode_stack, 1)
+
+        # ================ Page 0: Active Scan View ================
+        active_page = QWidget()
+        active_page.setMinimumSize(0, 0)
+        active_layout = QVBoxLayout(active_page)
+        active_layout.setContentsMargins(0, 0, 0, 0)
+        active_layout.setSpacing(0)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.setChildrenCollapsible(True)
         splitter.setMinimumSize(0, 0)
         splitter.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
 
-        # ---------------- Top Cards: Experiment & Sample ----------------
+        # Top Cards: Experiment & Sample
         top_widget = QWidget()
         top_widget.setMinimumSize(0, 0)
         top_layout = QHBoxLayout(top_widget)
         top_layout.setContentsMargins(0, 0, 0, 0)
         top_layout.setSpacing(10)
 
-        # Card 1: Experiment Details
         grp_exp = QGroupBox("Experiment & Scan Details")
         grp_exp.setMinimumSize(0, 0)
         exp_layout = QVBoxLayout(grp_exp)
@@ -70,7 +132,6 @@ class MetadataView(QWidget):
         exp_layout.addWidget(self.lbl_exp_details)
         top_layout.addWidget(grp_exp, 1)
 
-        # Card 2: Sample & Environment
         self.grp_sample = QGroupBox("Sample & Environment")
         self.grp_sample.setMinimumSize(0, 0)
         sample_layout = QVBoxLayout(self.grp_sample)
@@ -93,7 +154,7 @@ class MetadataView(QWidget):
         top_scroll.setWidget(top_widget)
         splitter.addWidget(top_scroll)
 
-        # ---------------- Bottom: Motor Positions Table ----------------
+        # Bottom: Motor Positions Table
         bottom_widget = QWidget()
         bottom_widget.setMinimumSize(0, 0)
         bottom_widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
@@ -136,17 +197,328 @@ class MetadataView(QWidget):
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 2)
         splitter.setSizes([220, 500])
+        active_layout.addWidget(splitter, 1)
+        self.mode_stack.addWidget(active_page)
 
-        main_layout.addWidget(splitter, 1)
+        # ================ Page 1: Multi-Scan Comparison View ================
+        compare_page = QWidget()
+        compare_page.setMinimumSize(0, 0)
+        compare_layout = QVBoxLayout(compare_page)
+        compare_layout.setContentsMargins(0, 0, 0, 0)
+        compare_layout.setSpacing(6)
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setContentsMargins(0, 0, 0, 0)
+        ctrl_row.setSpacing(8)
+
+        lbl_scope = QLabel("Scope:")
+        self.combo_compare_scope = QComboBox()
+        self.combo_compare_scope.addItem("Checked scans", "checked")
+        self.combo_compare_scope.addItem("All loaded scans", "all")
+        self.combo_compare_scope.setAccessibleName("Comparison scan scope")
+        self.combo_compare_scope.setToolTip("Compare only scans checked in Loaded Scans, or every loaded scan.")
+        lbl_scope.setBuddy(self.combo_compare_scope)
+        self.combo_compare_scope.currentIndexChanged.connect(self._rebuild_comparison)
+        ctrl_row.addWidget(lbl_scope)
+        ctrl_row.addWidget(self.combo_compare_scope)
+
+        self.filter_compare = QLineEdit()
+        self.filter_compare.setAccessibleName("Filter comparison parameters or motors")
+        self.filter_compare.setMinimumWidth(0)
+        self.filter_compare.setPlaceholderText("Filter parameters or motors… (Ctrl+F)")
+        self.filter_compare.setClearButtonEnabled(True)
+        self.filter_compare.textChanged.connect(self._apply_compare_filters)
+        ctrl_row.addWidget(self.filter_compare, 1)
+
+        self.chk_diff_only = QCheckBox("Differences only")
+        self.chk_diff_only.setAccessibleName("Show only rows that differ across scans")
+        self.chk_diff_only.setToolTip("Hide parameters that have identical values across all compared scans.")
+        self.chk_diff_only.toggled.connect(self._apply_compare_filters)
+        ctrl_row.addWidget(self.chk_diff_only)
+
+        self.btn_copy_compare = QPushButton("Copy TSV")
+        self.btn_copy_compare.setAccessibleName("Copy comparison table as tab-separated text")
+        self.btn_copy_compare.setToolTip("Copy visible comparison rows to the clipboard as tab-separated text.")
+        self.btn_copy_compare.clicked.connect(self.copy_comparison_tsv)
+        ctrl_row.addWidget(self.btn_copy_compare)
+
+        self.btn_export_compare = QPushButton("Export TSV…")
+        self.btn_export_compare.setAccessibleName("Export comparison table to tab-delimited file")
+        self.btn_export_compare.setToolTip("Save visible comparison rows to a tab-delimited .txt file.")
+        self.btn_export_compare.clicked.connect(self.export_comparison_tsv)
+        ctrl_row.addWidget(self.btn_export_compare)
+
+        compare_layout.addLayout(ctrl_row)
+
+        self.lbl_compare_status = QLabel("Load scans to compare metadata and motors.")
+        self.lbl_compare_status.setWordWrap(True)
+        self.lbl_compare_status.setMinimumWidth(0)
+        compare_layout.addWidget(self.lbl_compare_status)
+
+        self.table_compare = QTableWidget(0, 2)
+        self.table_compare.setAccessibleName("Multi-scan metadata and motor comparison table")
+        self.table_compare.setMinimumSize(0, 0)
+        self.table_compare.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table_compare.setAlternatingRowColors(False)
+        self.table_compare.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.table_compare.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.table_compare.horizontalHeader().setStretchLastSection(False)
+        self.table_compare.setHorizontalHeaderLabels(["Category", "Parameter"])
+        compare_layout.addWidget(self.table_compare, 1)
+
+        self.mode_stack.addWidget(compare_page)
 
         self.shortcut_find = QShortcut(QKeySequence.StandardKey.Find, self)
         self.shortcut_find.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.shortcut_find.activated.connect(self.focus_search)
 
+    def _apply_mode_button_styles(self) -> None:
+        if self.is_dark_mode:
+            style = (
+                "QPushButton {"
+                " background-color: #1e293b;"
+                " color: #cbd5e1;"
+                " border: 1px solid #475569;"
+                " border-radius: 5px;"
+                " padding: 4px 12px;"
+                " font-weight: 600;"
+                "}"
+                "QPushButton:hover {"
+                " background-color: #334155;"
+                " color: #f8fafc;"
+                " border-color: #64748b;"
+                "}"
+                "QPushButton:focus {"
+                " border: 2px solid #38bdf8;"
+                "}"
+                "QPushButton:checked {"
+                " background-color: #0369a1;"
+                " color: #ffffff;"
+                " border: 1px solid #38bdf8;"
+                "}"
+                "QPushButton:checked:hover {"
+                " background-color: #0284c7;"
+                "}"
+                "QPushButton:disabled {"
+                " background-color: #0f172a;"
+                " color: #64748b;"
+                " border-color: #1e293b;"
+                "}"
+            )
+        else:
+            style = (
+                "QPushButton {"
+                " background-color: #ffffff;"
+                " color: #334155;"
+                " border: 1px solid #cbd5e1;"
+                " border-radius: 5px;"
+                " padding: 4px 12px;"
+                " font-weight: 600;"
+                "}"
+                "QPushButton:hover {"
+                " background-color: #f1f5f9;"
+                " color: #0f172a;"
+                " border-color: #94a3b8;"
+                "}"
+                "QPushButton:focus {"
+                " border: 2px solid #0284c7;"
+                "}"
+                "QPushButton:checked {"
+                " background-color: #0369a1;"
+                " color: #ffffff;"
+                " border: 1px solid #075985;"
+                "}"
+                "QPushButton:checked:hover {"
+                " background-color: #075985;"
+                "}"
+                "QPushButton:disabled {"
+                " background-color: #f1f5f9;"
+                " color: #64748b;"
+                " border-color: #e2e8f0;"
+                "}"
+            )
+        for btn in (self.btn_mode_active, self.btn_mode_compare):
+            btn.setStyleSheet(style)
+
+    def set_theme(self, is_dark: bool) -> None:
+        """Update icons, mode toggle buttons, and comparison diff highlight tint."""
+        self.is_dark_mode = bool(is_dark)
+        self._apply_mode_button_styles()
+        set_semantic_role(self.lbl_compare_status, "muted", is_dark=self.is_dark_mode)
+        self.btn_copy_compare.setIcon(icons.get_icon("copy", is_dark=self.is_dark_mode, size=16))
+        self.btn_export_compare.setIcon(icons.get_icon("download", is_dark=self.is_dark_mode, size=16))
+        self._restyle_compare_rows()
+
+    def set_view_mode(self, mode: str) -> None:
+        """Switch between ``'active'`` single-scan view and ``'compare'`` multi-scan table."""
+        is_compare = mode == "compare"
+        self.btn_mode_active.setChecked(not is_compare)
+        self.btn_mode_compare.setChecked(is_compare)
+        self.mode_stack.setCurrentIndex(1 if is_compare else 0)
+        if is_compare:
+            self._rebuild_comparison()
+
+    def set_loaded_scans(
+        self,
+        loaded_scans: Mapping[str, ScanData],
+        checked_keys: Sequence[str] | None = None,
+    ) -> None:
+        """Update the workspace scan catalog used by Compare Scans."""
+        self._loaded_scans = dict(loaded_scans)
+        self._checked_keys = list(checked_keys) if checked_keys is not None else list(self._loaded_scans.keys())
+        n_loaded = len(self._loaded_scans)
+        self.btn_mode_compare.setText(f"Compare Scans ({n_loaded})" if n_loaded else "Compare Scans")
+        self.btn_mode_compare.setEnabled(n_loaded >= 1)
+        if n_loaded == 0 and self.mode_stack.currentIndex() == 1:
+            self.set_view_mode("active")
+        if self.mode_stack.currentIndex() == 1 or n_loaded == 0:
+            self._rebuild_comparison()
+
+    def _selected_compare_scans(self) -> list[ScanData]:
+        scope = self.combo_compare_scope.currentData() or "checked"
+        if scope == "checked":
+            scans = [self._loaded_scans[k] for k in self._checked_keys if k in self._loaded_scans]
+            if scans:
+                return scans
+        return list(self._loaded_scans.values())
+
+    def _diff_row_brush(self) -> QBrush:
+        # Subtle high-contrast tint so text remains comfortably >= 4.5:1 in both Light and Dark themes
+        return QBrush(QColor("#2c2510" if self.is_dark_mode else "#fef9c3"))
+
+    def _rebuild_comparison(self) -> None:
+        scans = self._selected_compare_scans()
+        self._comparison = build_metadata_comparison(scans)
+        table = self.table_compare
+        table.setUpdatesEnabled(False)
+        try:
+            headers = ["Category", "Parameter", *self._comparison.scan_headers]
+            table.setColumnCount(len(headers))
+            table.setHorizontalHeaderLabels(headers)
+            table.setRowCount(len(self._comparison.rows))
+            diff_brush = self._diff_row_brush()
+            for r_idx, row in enumerate(self._comparison.rows):
+                cells = (row.category, row.parameter, *row.values)
+                for c_idx, text in enumerate(cells):
+                    item = QTableWidgetItem(text)
+                    if c_idx == 1 and row.differs:
+                        font = item.font()
+                        font.setBold(True)
+                        item.setFont(font)
+                    if row.differs:
+                        item.setBackground(diff_brush)
+                    table.setItem(r_idx, c_idx, item)
+            table.resizeColumnsToContents()
+            for c_idx in range(table.columnCount()):
+                width = table.columnWidth(c_idx)
+                table.setColumnWidth(c_idx, min(max(width + 16, 84), 260))
+        finally:
+            table.setUpdatesEnabled(True)
+        self._apply_compare_filters()
+
+    def _restyle_compare_rows(self) -> None:
+        diff_brush = self._diff_row_brush()
+        clear_brush = QBrush()
+        table = self.table_compare
+        for r_idx, row in enumerate(self._comparison.rows):
+            if r_idx >= table.rowCount():
+                break
+            brush = diff_brush if row.differs else clear_brush
+            for c_idx in range(table.columnCount()):
+                item = table.item(r_idx, c_idx)
+                if item is not None:
+                    item.setBackground(brush)
+
+    def _visible_comparison_rows(self) -> list[ComparisonRow]:
+        rows: list[ComparisonRow] = []
+        for r_idx, row in enumerate(self._comparison.rows):
+            if r_idx < self.table_compare.rowCount() and not self.table_compare.isRowHidden(r_idx):
+                rows.append(row)
+        return rows
+
+    def _apply_compare_filters(self) -> None:
+        query = self.filter_compare.text().strip().lower()
+        diff_only = self.chk_diff_only.isChecked()
+        visible_count = 0
+        diff_count = 0
+        for r_idx, row in enumerate(self._comparison.rows):
+            if row.differs:
+                diff_count += 1
+            matches_diff = (not diff_only) or row.differs
+            matches_text = (
+                not query
+                or query in row.category.lower()
+                or query in row.parameter.lower()
+                or any(query in v.lower() for v in row.values)
+            )
+            show = matches_diff and matches_text
+            self.table_compare.setRowHidden(r_idx, not show)
+            if show:
+                visible_count += 1
+
+        n_scans = len(self._comparison.scan_headers)
+        has_rows = visible_count > 0 and n_scans > 0
+        self.btn_copy_compare.setEnabled(has_rows)
+        self.btn_export_compare.setEnabled(has_rows)
+        if n_scans == 0:
+            self.lbl_compare_status.setText("Load scans to compare metadata and motors.")
+        else:
+            scope_note = ""
+            if (self.combo_compare_scope.currentData() == "checked") and not [
+                k for k in self._checked_keys if k in self._loaded_scans
+            ]:
+                scope_note = " (no scans checked — showing all loaded)"
+            self.lbl_compare_status.setText(
+                f"Comparing {n_scans} scan(s){scope_note}: showing {visible_count} of {len(self._comparison.rows)} "
+                f"parameters ({diff_count} differing)."
+            )
+
+    def _source_paths(self) -> list[str]:
+        if self.session_source_paths is not None:
+            return list(self.session_source_paths())
+        return [p for p in self._comparison.scan_paths if p]
+
+    def copy_comparison_tsv(self) -> bool:
+        """Copy visible comparison rows to the clipboard as tab-separated text."""
+        visible = self._visible_comparison_rows()
+        if not visible or not self._comparison.scan_headers:
+            return False
+        text = self._comparison.to_tsv_text(visible)
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        self.lbl_compare_status.setText(f"Copied {len(visible)} comparison rows ({len(self._comparison.scan_headers)} scans) to clipboard.")
+        return True
+
+    def export_comparison_tsv(self) -> Path | None:
+        """Export visible comparison rows to a guarded tab-delimited text file."""
+        visible = self._visible_comparison_rows()
+        if not visible or not self._comparison.scan_headers:
+            QMessageBox.information(self, "No Data", "No comparison rows available to export.")
+            return None
+        try:
+            target = ask_output_path(
+                self,
+                "Export Metadata Comparison",
+                "metadata_comparison.txt",
+                "Tab-delimited Text (*.txt *.tsv);;All Files (*.*)",
+                self._source_paths(),
+            )
+            if target is None:
+                return None
+            header, columns, rows = self._comparison.to_tsv_parts(visible)
+            count = write_table(target, header, columns, rows, self._source_paths())
+        except Exception as error:  # noqa: BLE001
+            QMessageBox.critical(self, "Export Failed", f"Failed to export comparison:\n{error}")
+            return None
+        QMessageBox.information(self, "Export Succeeded", f"Exported {count} comparison rows to {target.name}.")
+        return target
+
     def focus_search(self) -> None:
-        """Focus and select the motor/parameter search box (Ctrl+F)."""
-        self.filter_motor.setFocus(Qt.FocusReason.ShortcutFocusReason)
-        self.filter_motor.selectAll()
+        """Focus and select the active search box (Ctrl+F)."""
+        target = self.filter_compare if self.mode_stack.currentIndex() == 1 else self.filter_motor
+        target.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        target.selectAll()
 
     def set_data(self, scan_data: ScanData | None) -> None:
         """Assign scan data and render metadata cards and motor / reduction parameter table."""
@@ -345,5 +717,5 @@ class MetadataView(QWidget):
 
         for r in range(self.table_motors.rowCount()):
             item = self.table_motors.item(r, 0)
-            matches = query in item.text().lower() if item else False
-            self.table_motors.setRowHidden(r, not matches)
+            name = item.text().lower() if item else ""
+            self.table_motors.setRowHidden(r, query not in name)

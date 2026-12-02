@@ -164,6 +164,7 @@ SHORTCUT_ENTRIES: tuple[tuple[str, str], ...] = (
     ("Ctrl+W / Delete", "Unload active scan (Delete in Loaded Scans list)"),
     ("F5", "Reload active scan from disk"),
     ("Ctrl+Shift+E", "Export reflectivity data (tab-delimited TSV)"),
+    ("Ctrl+Alt+E", "Batch export checked scans (Export All…)"),
     ("Ctrl+,", "Open Preferences"),
     ("Ctrl+Q", "Exit pySAview"),
     # Global — View & Help
