@@ -684,6 +684,26 @@ class DetectorView(QWidget):
         if self._frame_dirty:
             self._ensure_frame_loaded()
 
+    def hideEvent(self, event) -> None:
+        if self._play_timer.isActive():
+            self._play_timer.stop()
+            self.btn_play.setIcon(icons.get_icon("play", is_dark=self.is_dark_mode))
+        self._slider_coalesce_timer.stop()
+        self._pending_slider_pos = None
+        if self._bkg_emit_timer.isActive():
+            self._flush_bkg_roi_changed()
+        super().hideEvent(event)
+
+    def shutdown(self) -> None:
+        """Stop all timers and release cached reader reference on window close."""
+        self._play_timer.stop()
+        self._slider_coalesce_timer.stop()
+        self._pending_slider_pos = None
+        self._bkg_emit_timer.stop()
+        self._copy_x_reset_timer.stop()
+        self._copy_y_reset_timer.stop()
+        self.reader = None
+
     def _is_text_or_input_focused(self) -> bool:
         focus = QApplication.focusWidget()
         return isinstance(focus, (QAbstractSpinBox, QLineEdit, QComboBox, QSlider, QTextEdit, QPlainTextEdit))
@@ -871,6 +891,10 @@ class DetectorView(QWidget):
         """Assign reader and scan data to detector view."""
         if reader is not self.reader:
             self._frame_cache.clear()
+        if self._play_timer.isActive():
+            self._play_timer.stop()
+            self.btn_play.setIcon(icons.get_icon("play", is_dark=self.is_dark_mode))
+        self._bkg_emit_timer.stop()
         self._slider_coalesce_timer.stop()
         self._pending_slider_pos = None
         self.reader = reader
@@ -1082,7 +1106,6 @@ class DetectorView(QWidget):
         flipper2 = self.scan_data.variables.get("Flipper2")
         f1_data = np.asarray(flipper.data, dtype=float)[:self._total_frames] if flipper is not None else None
         f2_data = np.asarray(flipper2.data, dtype=float)[:self._total_frames] if flipper2 is not None else None
-        is_4ch = has_four_channel_flippers(f1_data, f2_data)
         written = getattr(self.scan_data, "written_frames", None)
         if written is None and self.reader is not None and self.scan_data.detector_path:
             det_root = self.reader.root
@@ -1093,6 +1116,7 @@ class DetectorView(QWidget):
             written_ok = np.asarray(written, dtype=bool)
         else:
             written_ok = None
+        is_4ch = has_four_channel_flippers(f1_data, f2_data, written=written_ok)
 
         if mode in ("sum", "sum_sf") and f1_data is not None:
             pair_kind = "sf" if mode == "sum_sf" else "nsf"
@@ -2199,10 +2223,13 @@ class DetectorView(QWidget):
                 self._updating_roi_internally = False
             self._sync_spinboxes_from_bounds(pos_x, pos_x + size_x, pos_y, pos_y + size_y)
 
-        # Update metadata banner
-        th_val = self.scan_data.variables["th"].data[frame_idx] if "th" in self.scan_data.variables else 0.0
-        tth_val = self.scan_data.variables["tth"].data[frame_idx] if "tth" in self.scan_data.variables else 0.0
-        flip_val = self.scan_data.variables["Flipper1"].data[frame_idx] if "Flipper1" in self.scan_data.variables else np.nan
+        # Update metadata banner (bounds-checked against variable array lengths)
+        th_var = self.scan_data.variables.get("th")
+        tth_var = self.scan_data.variables.get("tth")
+        f1_var = self.scan_data.variables.get("Flipper1")
+        th_val = float(th_var.data[frame_idx]) if (th_var is not None and frame_idx < len(th_var.data)) else 0.0
+        tth_val = float(tth_var.data[frame_idx]) if (tth_var is not None and frame_idx < len(tth_var.data)) else 0.0
+        flip_val = float(f1_var.data[frame_idx]) if (f1_var is not None and frame_idx < len(f1_var.data)) else np.nan
         pol_mode = detect_scan_polarization_mode(self.scan_data)
         is_4ch = pol_mode == "4ch"
 
@@ -2216,7 +2243,8 @@ class DetectorView(QWidget):
             if pol_mode == "nr":
                 spin_str = "NR (unpolarized)"
             elif is_4ch:
-                f2_val = self.scan_data.variables["Flipper2"].data[frame_idx]
+                f2_var = self.scan_data.variables.get("Flipper2")
+                f2_val = float(f2_var.data[frame_idx]) if (f2_var is not None and frame_idx < len(f2_var.data)) else np.nan
                 key_4ch = (
                     (int(round(float(flip_val))), int(round(float(f2_val))))
                     if np.isfinite(flip_val) and np.isfinite(f2_val)

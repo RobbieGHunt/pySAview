@@ -183,17 +183,27 @@ def detect_scan_polarization_mode(scan) -> str:
     return "nr"
 
 
+def _finite_motor_float(motor) -> float | None:
+    if motor is None or motor.value is None:
+        return None
+    try:
+        val = float(motor.value)
+    except (TypeError, ValueError):
+        return None
+    return val if np.isfinite(val) else None
+
+
 def describe_scan_polarization(scan) -> str:
     """Return a concise human-readable polarization summary including polarizer/analyzer motor hints."""
     mode = detect_scan_polarization_mode(scan)
     motors = getattr(scan, "motors", None) or {}
     hints: list[str] = []
-    pol_tr = motors.get("pol_tr")
-    if pol_tr is not None and pol_tr.value is not None and np.isfinite(pol_tr.value):
-        hints.append(f"pol_tr={float(pol_tr.value):.4g} mm")
-    ana_tr = motors.get("ana_tr")
-    if ana_tr is not None and ana_tr.value is not None and np.isfinite(ana_tr.value):
-        hints.append(f"ana_tr={float(ana_tr.value):.4g} mm")
+    pol_val = _finite_motor_float(motors.get("pol_tr"))
+    if pol_val is not None:
+        hints.append(f"pol_tr={pol_val:.4g} mm")
+    ana_val = _finite_motor_float(motors.get("ana_tr"))
+    if ana_val is not None:
+        hints.append(f"ana_tr={ana_val:.4g} mm")
     hint_str = f" ({', '.join(hints)})" if hints else ""
     if mode == "4ch":
         return f"4-channel PNR (uu, ud, dd, du){hint_str}"
@@ -269,7 +279,7 @@ def select_frames(
     f2_slice: np.ndarray | None = None
     if flipper2 is not None:
         f2_arr = np.asarray(flipper2, dtype=float)[:n]
-        if f2_arr.size == n and has_four_channel_flippers(f1, f2_arr):
+        if f2_arr.size == n and has_four_channel_flippers(f1, f2_arr, written=u):
             f2_slice = f2_arr
 
     if f2_slice is not None:
@@ -422,14 +432,6 @@ def pair_spin_frames(
     f1 = np.asarray(flipper, dtype=float)
     n = min(th.size, tth.size, f1.size)
 
-    f2_active: np.ndarray | None = None
-    if flipper2 is not None:
-        f2_arr = np.asarray(flipper2, dtype=float)
-        n_eff = min(n, f2_arr.size)
-        if n_eff > 0 and has_four_channel_flippers(f1[:n_eff], f2_arr[:n_eff]):
-            n = n_eff
-            f2_active = f2_arr[:n]
-
     usable = np.isfinite(th[:n]) & np.isfinite(tth[:n])
     if written is not None:
         w = np.asarray(written, dtype=bool)
@@ -437,6 +439,15 @@ def pair_spin_frames(
         w_mask = np.zeros(n, dtype=bool)
         w_mask[:nw] = w[:nw]
         usable &= w_mask
+
+    f2_active: np.ndarray | None = None
+    if flipper2 is not None:
+        f2_arr = np.asarray(flipper2, dtype=float)
+        n_eff = min(n, f2_arr.size)
+        if n_eff > 0 and has_four_channel_flippers(f1[:n_eff], f2_arr[:n_eff], written=usable[:n_eff]):
+            n = n_eff
+            usable = usable[:n]
+            f2_active = f2_arr[:n]
 
     if f2_active is not None:
         if pair_key == "nsf":

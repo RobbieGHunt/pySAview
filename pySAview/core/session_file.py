@@ -709,6 +709,7 @@ def save_session(
     tmp_path = Path(tmp_name)
 
     new_scan_groups: dict[str, str] = {}
+    new_scan_group_by_id: dict[int, str] = {}
     try:
         with h5py.File(tmp_path, "w") as out_f:
             out_f.attrs["pysaview_session_version"] = int(SESSION_VERSION)
@@ -769,7 +770,9 @@ def save_session(
                         if owned_reader is not None:
                             owned_reader.close()
 
-                    new_scan_groups[scan.file_path] = f"/scans/{scan_id}/nexus"
+                    group_path = f"/scans/{scan_id}/nexus"
+                    new_scan_groups.setdefault(scan.file_path, group_path)
+                    new_scan_group_by_id[id(scan)] = group_path
 
                     has_custom_roi = (
                         scan.working_detector_roi is not None
@@ -804,11 +807,12 @@ def save_session(
             for _, reader, _, _ in closed_readers:
                 reader.close()
 
-        # Track scans backed by target so their nexus_root_group stays synced
-        # even if their order changed during in-place save.
-        target_backed_scans = [
+        # Track session-backed scans so Save / Save As keeps nexus_source_path & nexus_root_group synced.
+        session_backed_scans = [
             s for s in scans
-            if not s.is_reduced and s.nexus_source_path and _same_file(Path(s.nexus_source_path), target)
+            if not s.is_reduced and s.nexus_source_path and (
+                _same_file(Path(s.nexus_source_path), target) or is_session_extension(s.nexus_source_path)
+            )
         ]
 
         try:
@@ -823,18 +827,36 @@ def save_session(
             raise
 
         resolved_target = target.resolve()
+
+        def _lookup_new_group(key: str) -> str | None:
+            ng = new_scan_groups.get(key)
+            if ng is not None:
+                return ng
+            norm_k = _norm_key(key)
+            for sk, grp in new_scan_groups.items():
+                if _norm_key(sk) == norm_k:
+                    return grp
+            return None
+
+        rebound_reader_ids: set[int] = set()
         for rkey, reader, _, _ in closed_readers:
-            new_group = new_scan_groups.get(rkey)
-            if new_group is None:
-                norm_rk = _norm_key(rkey)
-                for sk, ng in new_scan_groups.items():
-                    if _norm_key(sk) == norm_rk:
-                        new_group = ng
-                        break
+            new_group = _lookup_new_group(rkey)
             if new_group is not None:
                 reader.reopen(resolved_target, root_group=new_group)
-        for s in target_backed_scans:
-            ng = new_scan_groups.get(s.file_path)
+                rebound_reader_ids.add(id(reader))
+        # On Save Session As, also rebind live readers that were backed by a previous session file
+        # so the old session file handle is released cleanly.
+        if readers:
+            for rkey, reader in list(readers.items()):
+                if reader is None or id(reader) in rebound_reader_ids:
+                    continue
+                if is_session_extension(reader.path):
+                    new_group = _lookup_new_group(rkey)
+                    if new_group is not None:
+                        reader.reopen(resolved_target, root_group=new_group)
+                        rebound_reader_ids.add(id(reader))
+        for s in session_backed_scans:
+            ng = new_scan_group_by_id.get(id(s)) or _lookup_new_group(s.file_path)
             if ng is not None:
                 s.nexus_source_path = str(resolved_target)
                 s.nexus_root_group = ng

@@ -24,6 +24,9 @@ def validate_output_path(destination, source_paths=(), *, allow_session: bool = 
     if not allow_this_h5 and target.suffix.lower() in _MEASUREMENT_SUFFIXES:
         raise ValueError("Measurement files are read-only. Choose a separate output file with the appropriate export extension.")
     resolved = target.resolve()
+    allow_resolved_h5 = bool(allow_session and is_session_extension(resolved))
+    if not allow_resolved_h5 and resolved.suffix.lower() in _MEASUREMENT_SUFFIXES:
+        raise ValueError("Measurement files are read-only. Choose a separate output file with the appropriate export extension.")
     for source in source_paths:
         if not source:
             continue

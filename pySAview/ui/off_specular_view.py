@@ -1869,8 +1869,15 @@ class OffSpecularView(QWidget):
                        self.spin_dpp, self.spin_distance_mm, self.spin_det_width_mm, self.spin_x0,
                        self.chk_af_increases, self.btn_fit_transmitted_beam, self.chk_show_ref_lines, self.spin_wavelength,
                        self.spin_curvature, self.slider_curvature, self.btn_reset_curvature,
-                       self.chk_smooth_map):
+                       self.chk_smooth_map, self.chk_show_roi):
             widget.setEnabled(enabled)
+        asym = self._asym_mode()
+        self.chk_log.setEnabled(enabled and not asym)
+        self.combo_cmap.setEnabled(enabled and not asym)
+        if not enabled:
+            self.spin_min_counts.setVisible(False)
+        else:
+            self.spin_min_counts.setVisible(asym)
         self.spin_smooth_sigma.setEnabled(enabled and self.chk_smooth_map.isChecked())
 
     # Backward-compatible widget aliases for older callers/tests referencing previous names.
@@ -1902,6 +1909,8 @@ class OffSpecularView(QWidget):
     # -------------------------------------------------------------- public API
     def set_data(self, scan_data: ScanData | None) -> None:
         """Show the active scan; the map is computed lazily when the tab is visible."""
+        self._row_timer.stop()
+        self._curv_slider_timer.stop()
         self._cancel_jobs()
         self.scan_data = scan_data
         self._map = None
@@ -1985,6 +1994,7 @@ class OffSpecularView(QWidget):
     def shutdown(self) -> None:
         """Cancel and wait for background integration (window closing)."""
         self._row_timer.stop()
+        self._curv_slider_timer.stop()
         self._copy_cuts_reset_timer.stop()
         for item in self._alpha_items:
             timer = getattr(item, "_detail_timer", None)
@@ -1999,6 +2009,12 @@ class OffSpecularView(QWidget):
         super().showEvent(event)
         if self._dirty:
             self._request_compute()
+
+    def hideEvent(self, event) -> None:
+        self._row_timer.stop()
+        if self._curv_slider_timer.isActive():
+            self._flush_curvature_slider()
+        super().hideEvent(event)
 
     # ------------------------------------------------------------- helpers
     def _scan_roi_bounds(self) -> list[tuple[float, float, float, float]]:
@@ -2255,7 +2271,8 @@ class OffSpecularView(QWidget):
             monitor=None if monitor is None else np.asarray(monitor.data, dtype=float),
             monitor_variance=None if monitor is None else monitor.variance,
         )
-        is_4ch = has_four_channel_flippers(flipper, flipper2)
+        written = self._map.written if self._map is not None else None
+        is_4ch = has_four_channel_flippers(flipper, flipper2, written=written)
         f2_eff = flipper2 if is_4ch else None
         if spin in ("asym", "asym_sf", "sum", "sum_sf"):
             is_sf = spin in ("asym_sf", "sum_sf")

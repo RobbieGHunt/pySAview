@@ -219,21 +219,29 @@ def estimate_plateau_scale(
 
     slope, intercept = _theil_sen_log(qw, yw)
     span_q = float(qw[-1] - qw[0])
-    rel_drift = float(np.expm1(slope * span_q)) if span_q > 0 else 0.0
-    fitted = np.exp(intercept + slope * qw)
-    scatter = float(np.median(np.abs(yw / fitted - 1.0)) * 1.4826) if yw.size >= 2 else 0.0
+    log_drift = float(np.clip(slope * span_q, -50.0, 50.0)) if span_q > 0 else 0.0
+    rel_drift = float(np.expm1(log_drift)) if span_q > 0 else 0.0
+    fitted = np.exp(np.clip(intercept + slope * qw, -700.0, 700.0))
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        ratios = np.abs(yw / fitted - 1.0)
+    finite_ratios = ratios[np.isfinite(ratios)]
+    scatter = float(np.median(finite_ratios) * 1.4826) if finite_ratios.size >= 2 else 0.0
 
     is_sloped = abs(rel_drift) > float(slope_tolerance)
     if is_sloped and qw.size >= 3:
         # Anchor near the upper-Q side of the pre-edge window (80% across [q_lo, q_hi]),
         # where c0 is largest and overillumination error is smallest.
         q_anchor = float(qw[0] + 0.80 * span_q)
-        raw_est = float(np.exp(intercept + slope * q_anchor))
+        raw_est = float(np.exp(np.clip(intercept + slope * q_anchor, -700.0, 700.0)))
         scale = float(np.clip(raw_est, float(np.min(yw)), float(np.max(yw))))
-        sign_str = "+" if rel_drift >= 0 else ""
+        if abs(rel_drift) > 10.0:
+            drift_str = ">+1000%" if rel_drift >= 0 else "<-1000%"
+        else:
+            sign_str = "+" if rel_drift >= 0 else ""
+            drift_str = f"{sign_str}{rel_drift * 100:.0f}%"
         note = (
             f"Plateau: {scale:.4g} (Q {qw[0]:.4f}–{qw[-1]:.4f} Å⁻¹, {yw.size} pts; "
-            f"sloped {sign_str}{rel_drift * 100:.0f}% — check overillumination)"
+            f"sloped {drift_str} — check overillumination)"
         )
     else:
         scale = float(np.median(yw))

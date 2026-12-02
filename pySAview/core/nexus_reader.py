@@ -531,10 +531,10 @@ class NexusReader:
         if det is None:
             return None
         try:
-            x0 = float(det["roi_x0"][()][0])
-            x1 = float(det["roi_x1"][()][0])
-            y0 = float(det["roi_y0"][()][0])
-            y1 = float(det["roi_y1"][()][0])
+            x0 = float(np.asarray(det["roi_x0"][()]).reshape(-1)[0])
+            x1 = float(np.asarray(det["roi_x1"][()]).reshape(-1)[0])
+            y0 = float(np.asarray(det["roi_y0"][()]).reshape(-1)[0])
+            y1 = float(np.asarray(det["roi_y1"][()]).reshape(-1)[0])
             return (x0, x1, y0, y1)
         except Exception:
             return None
@@ -673,9 +673,37 @@ class NexusReader:
         def _get_scalar(group: h5py.Group, key: str, default: Any = None) -> Any:
             return _read_ds_scalar(group.get(key), default)
 
-        run_num = _get_scalar(entry, "run_number")
-        if isinstance(run_num, (list, np.ndarray)) and len(run_num) > 0:
-            run_num = run_num[0]
+        def _first_item(val: Any) -> Any:
+            if isinstance(val, np.ndarray):
+                flat = val.reshape(-1)
+                return flat[0] if flat.size > 0 else None
+            if isinstance(val, (list, tuple)):
+                return val[0] if len(val) > 0 else None
+            return val
+
+        def _safe_float(val: Any, default: float = 0.0) -> float:
+            item = _first_item(val)
+            if item is None:
+                return default
+            try:
+                return float(item)
+            except (TypeError, ValueError):
+                return default
+
+        def _coerce_motor_val(val: Any) -> Any:
+            item = _first_item(val)
+            if item is None:
+                return None
+            if isinstance(item, (bool, np.bool_)):
+                return item
+            if isinstance(item, (int, float, np.integer, np.floating)):
+                return float(item)
+            try:
+                return float(item)
+            except (TypeError, ValueError):
+                return item
+
+        run_num = _first_item(_get_scalar(entry, "run_number"))
         try:
             run_num_int = int(run_num) if run_num is not None else None
         except Exception:
@@ -691,10 +719,10 @@ class NexusReader:
             run_number=run_num_int,
             title=str(_get_scalar(entry, "title", "")),
             subtitle=subtitle_val,
-            duration=float(_get_scalar(entry, "duration", 0.0) or 0.0),
+            duration=_safe_float(_get_scalar(entry, "duration", 0.0), 0.0),
             mode=str(_get_scalar(entry, "modestring", "")),
-            preset=float(_get_scalar(entry, "preset", 0.0) or 0.0),
-            reactor_power=float(_get_scalar(entry, "reactor_power", 0.0) or 0.0),
+            preset=_safe_float(_get_scalar(entry, "preset", 0.0), 0.0),
+            reactor_power=_safe_float(_get_scalar(entry, "reactor_power", 0.0), 0.0),
             start_time=str(_get_scalar(entry, "start_time", "")),
             end_time=str(_get_scalar(entry, "end_time", "")),
         )
@@ -724,7 +752,9 @@ class NexusReader:
                         for k, sub_item in sub.items():
                             if isinstance(sub_item, h5py.Dataset):
                                 try:
-                                    meta.environment_variables[f"{env_name}/{k}"] = float(sub_item[()][0])
+                                    meta.environment_variables[f"{env_name}/{k}"] = float(
+                                        np.asarray(sub_item[()]).reshape(-1)[0]
+                                    )
                                 except Exception:
                                     pass
 
@@ -807,9 +837,9 @@ class NexusReader:
                             units_val = decode_attr_str(units_attr)
                     motors[m_name] = MotorInfo(
                         name=m_name,
-                        value=float(val[0]) if isinstance(val, (list, np.ndarray)) and len(val) > 0 else (float(val) if isinstance(val, (int, float)) else val),
-                        target_value=float(tgt[0]) if isinstance(tgt, (list, np.ndarray)) and len(tgt) > 0 else (float(tgt) if isinstance(tgt, (int, float)) else tgt),
-                        offset_value=float(off[0]) if isinstance(off, (list, np.ndarray)) and len(off) > 0 else (float(off) if isinstance(off, (int, float)) else off),
+                        value=_coerce_motor_val(val),
+                        target_value=_coerce_motor_val(tgt),
+                        offset_value=_coerce_motor_val(off),
                         units=units_val,
                     )
 

@@ -159,13 +159,26 @@ def apply_curvature_by_spin(
     n_frames = arr.shape[0]
     usable = np.ones(n_frames, dtype=bool)
     if written is not None:
-        usable &= np.asarray(written, dtype=bool)[:n_frames]
+        w = np.asarray(written, dtype=bool)
+        nw = min(n_frames, w.size)
+        w_mask = np.zeros(n_frames, dtype=bool)
+        w_mask[:nw] = w[:nw]
+        usable &= w_mask
 
     if flipper is None:
         groups = [np.flatnonzero(usable)]
     else:
-        f1 = np.asarray(flipper, dtype=float)[:n_frames]
-        f2 = np.asarray(flipper2, dtype=float)[:n_frames] if flipper2 is not None and len(flipper2) >= n_frames else None
+        f1_raw = np.asarray(flipper, dtype=float)
+        f1 = np.full(n_frames, np.nan, dtype=float)
+        nf1 = min(n_frames, f1_raw.size)
+        f1[:nf1] = f1_raw[:nf1]
+        f2 = None
+        if flipper2 is not None:
+            f2_raw = np.asarray(flipper2, dtype=float)
+            if f2_raw.size > 0:
+                f2 = np.full(n_frames, np.nan, dtype=float)
+                nf2 = min(n_frames, f2_raw.size)
+                f2[:nf2] = f2_raw[:nf2]
         is_four_ch = (
             f2 is not None
             and np.any(usable & (f1 == 0))

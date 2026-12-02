@@ -189,10 +189,10 @@ def _get_app_version() -> str:
 
     try:
         return importlib_metadata.version("pysaview")
-    except importlib_metadata.PackageNotFoundError:
-        return "0.1.0"
     except Exception:
-        return "0.1.0"
+        from pySAview import __version__
+
+        return __version__
 
 
 def main() -> int:

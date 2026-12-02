@@ -1456,8 +1456,39 @@ def apply_plot_theme(
             ax.update()
     plot_item.showGrid(x=True, y=True, alpha=grid_alpha)
 
+    # Restyle any ColorBarItem embedded in this PlotItem (Detector Image / 2D Map)
+    # so live dark/light switching and light-background PNG/SVG exports stay legible.
+    seen_cb: set[int] = set()
+    cb_candidates = list(plot_item.childItems())
+    layout = getattr(plot_item, "layout", None)
+    if layout is not None and hasattr(layout, "count"):
+        for idx in range(layout.count()):
+            item = layout.itemAt(idx)
+            if item is not None:
+                cb_candidates.append(item)
+    for child in cb_candidates:
+        if isinstance(child, pg.ColorBarItem) and id(child) not in seen_cb:
+            seen_cb.add(id(child))
+            cb_axis = getattr(child, "axis", None)
+            if cb_axis is not None:
+                cb_axis.setPen(pg.mkPen(axis_color, width=1))
+                cb_axis.setTextPen(pg.mkPen(axis_color))
+                if tick_font is not None:
+                    cb_axis.setTickFont(tick_font)
+                cb_axis.enableAutoSIPrefix(False)
+                if hasattr(cb_axis, "labelText") and cb_axis.labelText:
+                    cb_units = getattr(cb_axis, "labelUnits", None) or ""
+                    cb_axis.setLabel(cb_axis.labelText, units=cb_units, color=text_color, **label_style)
+                cb_axis.picture = None
+                cb_axis.update()
+
     if plot_item.legend is not None:
         plot_item.legend.setLabelTextColor(text_color)
+        # PyQtGraph 0.14.0 setLabelTextColor mutates label opts without regenerating HTML;
+        # force each LabelItem to re-render its HTML with the new text color.
+        for _sample, lbl in getattr(plot_item.legend, "items", ()):
+            lbl.setText(lbl.text)
         legend_bg = QColor(11, 17, 32, 220) if is_dark else QColor(255, 255, 255, 220)
         plot_item.legend.setBrush(pg.mkBrush(legend_bg))
         plot_item.legend.setPen(pg.mkPen(axis_color, width=1))
+        plot_item.legend.updateSize()

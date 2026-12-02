@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 from typing import Any
 
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import QSignalBlocker, Qt, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication,
@@ -40,7 +40,11 @@ from pySAview.core.export_tables import (
 )
 from pySAview.core.metadata_comparison import build_metadata_comparison
 from pySAview.core.models import ScanData
-from pySAview.core.reduction.polarization import canonical_pol_tag, detect_scan_polarization_mode
+from pySAview.core.reduction.polarization import (
+    canonical_pol_tag,
+    detect_scan_polarization_mode,
+    select_reduced_channels,
+)
 from pySAview.core.roi_record import ROIRecord, save_roi
 from pySAview.core.source_safety import validate_output_path
 from pySAview.core.waterfall import waterfall_order
@@ -121,21 +125,58 @@ def _scan_output_dir(config: BatchExportConfig, stem: str) -> Path:
     return config.output_dir / stem if config.subfolder_per_scan else config.output_dir
 
 
-def _expected_pysared_filenames(scan: ScanData, stem: str, curves: Sequence[Any] | None = None) -> list[str]:
+def _expected_pysared_filenames(
+    scan: ScanData,
+    stem: str,
+    curves: Sequence[Any] | None = None,
+    *,
+    spin_mode: str = "split",
+) -> list[str]:
     """Predict canonical pySAred .dat + summary filenames for a single scan."""
     names: list[str] = []
     pol_tags: list[str | None] = []
     if curves:
         for c in curves:
             pol_tags.append(canonical_pol_tag(getattr(c, "spin", None), getattr(c, "label", "")))
+    elif scan.is_reduced and scan.reduced_info is not None:
+        avail = list(scan.reduced_info.channels.keys())
+        kept = select_reduced_channels(avail, spin_mode)
+        if not kept:
+            return []
+        pol_tags = [canonical_pol_tag(ch) for ch in kept]
     else:
         mode = detect_scan_polarization_mode(scan)
-        if mode == "4ch":
-            pol_tags = ["uu", "ud", "dd", "du"]
-        elif mode == "2ch":
-            pol_tags = ["uu", "dd"]
-        else:
+        if mode == "nr" or spin_mode == "all":
             pol_tags = [None]
+        elif mode == "4ch":
+            all_4 = ["uu", "ud", "dd", "du"]
+            allowed_map = {
+                "split": all_4,
+                "nsf": ["uu", "dd"],
+                "sf": ["ud", "du"],
+                "flipper1": ["uu"],
+                "uu": ["uu"],
+                "flipper0": ["dd"],
+                "dd": ["dd"],
+                "ud": ["ud"],
+                "du": ["du"],
+            }
+            pol_tags = list(allowed_map.get(spin_mode, all_4))
+        else:
+            allowed_2 = {
+                "split": ["uu", "dd"],
+                "nsf": ["uu", "dd"],
+                "flipper1": ["uu"],
+                "uu": ["uu"],
+                "flipper0": ["dd"],
+                "dd": ["dd"],
+                "sf": [],
+                "ud": [],
+                "du": [],
+            }
+            pol_tags = list(allowed_2.get(spin_mode, ["uu", "dd"]))
+            if not pol_tags:
+                return []
 
     used: set[str] = set()
     for idx, tag in enumerate(pol_tags):
@@ -166,6 +207,7 @@ def plan_batch_export_paths(
     *,
     curves_by_key: Mapping[str, Sequence[Any]] | None = None,
     offspec_axis_suffix: str = "",
+    spin_mode: str = "split",
 ) -> list[Path]:
     """Compute every target file path that ``execute_batch_export`` will write."""
     selected = [k for k in config.selected_keys if k in scans]
@@ -189,7 +231,7 @@ def plan_batch_export_paths(
         scan_curves = curves_by_key.get(key) if curves_by_key else None
 
         if config.export_pysared_dat:
-            for fname in _expected_pysared_filenames(scan, stem, scan_curves):
+            for fname in _expected_pysared_filenames(scan, stem, scan_curves, spin_mode=spin_mode):
                 planned.append(sdir / fname)
         if config.export_reflectivity_tsv and config.tsv_mode in ("per_scan", "both"):
             planned.append(sdir / f"{stem}_reflectivity.txt")
@@ -230,16 +272,50 @@ def _build_scan_roi_record(scan: ScanData) -> ROIRecord | None:
     )
 
 
-def _wait_offspec_ready(view_offspec, timeout_s: float = 30.0) -> bool:
+def _wait_offspec_ready(
+    view_offspec,
+    timeout_s: float = 30.0,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> tuple[bool, str]:
+    """Wait for active OffSpecularView background compute jobs; exits immediately on failure/cancel."""
     app = QApplication.instance()
+    if app is not None:
+        app.processEvents()
     deadline = time.monotonic() + timeout_s
-    while (view_offspec._jobs or view_offspec._map is None) and time.monotonic() < deadline:
+    while view_offspec._jobs and time.monotonic() < deadline:
+        if is_cancelled is not None and is_cancelled():
+            return False, "Export cancelled while computing 2D off-specular map."
         if app is not None:
             app.processEvents()
         time.sleep(0.015)
     if app is not None:
         app.processEvents()
-    return view_offspec.has_export_data()
+    if is_cancelled is not None and is_cancelled():
+        return False, "Export cancelled while computing 2D off-specular map."
+    if view_offspec._jobs:
+        return False, "Timed out computing 2D off-specular map."
+    if view_offspec.has_export_data():
+        return True, ""
+    status_lbl = getattr(view_offspec, "lbl_status", None)
+    hint = status_lbl.text().strip() if status_lbl is not None else ""
+    if hint:
+        return False, f"2D off-specular map unavailable ({hint})."
+    return False, "2D off-specular map could not be computed for this scan."
+
+
+def _collect_all_source_paths(
+    source_paths: Sequence[str],
+    loaded_scans: Mapping[str, ScanData],
+) -> list[str]:
+    sources: list[str] = [str(p) for p in source_paths if p]
+    for scan in loaded_scans.values():
+        if hasattr(scan, "all_source_paths"):
+            for sp in scan.all_source_paths():
+                if sp and sp not in sources:
+                    sources.append(str(sp))
+        elif getattr(scan, "file_path", None) and scan.file_path not in sources:
+            sources.append(str(scan.file_path))
+    return sources
 
 
 def execute_batch_export(
@@ -259,27 +335,44 @@ def execute_batch_export(
         result.warnings.append("No scans selected for export.")
         return result
 
-    sources = [p for p in source_paths if p]
+    sources = _collect_all_source_paths(source_paths, loaded_scans)
     stems = build_scan_stems(selected, loaded_scans)
     ext = "svg" if str(config.image_format).lower() == "svg" else "png"
     axis_suffix = _offspec_axis_suffix(view_offspec)
+    spin_mode = str(view_charts.combo_spin.currentData() or "split")
 
     # Pre-validate all planned paths up front against source measurement files
     planned_paths = plan_batch_export_paths(
         config,
         loaded_scans,
         offspec_axis_suffix=axis_suffix,
+        spin_mode=spin_mode,
     )
     for target in planned_paths:
         validate_output_path(target, sources)
 
-    config.output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        config.output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as err:
+        result.errors.append(f"Could not create output folder '{config.output_dir}': {err}")
+        return result
 
-    # Snapshot ScanPlotView state so we restore the exact user view on exit
+    # Snapshot ScanPlotView, OffSpecularView & MainWindow dirty-tracking state
     orig_overlay_keys = list(getattr(view_charts, "_overlay_keys", []))
     orig_has_explicit = bool(getattr(view_charts, "_has_explicit_overlay_keys", False))
     orig_waterfall = bool(view_charts.chk_waterfall.isChecked())
+    orig_log_y = bool(view_charts.chk_log_y.isChecked())
     orig_offspec_scan = getattr(view_offspec, "scan_data", None) if view_offspec is not None else None
+    orig_offspec_spin = (
+        view_offspec.combo_spin.currentData()
+        if (view_offspec is not None and hasattr(view_offspec, "combo_spin"))
+        else None
+    )
+    win = view_charts.window() if hasattr(view_charts, "window") else None
+    has_dirty_guard = win is not None and hasattr(win, "_suppress_dirty_tracking")
+    orig_suppress_dirty = bool(getattr(win, "_suppress_dirty_tracking", False)) if has_dirty_guard else False
+    if has_dirty_guard:
+        win._suppress_dirty_tracking = True
 
     total_steps = max(1, len(selected) + 3)
     step = 0
@@ -300,53 +393,70 @@ def execute_batch_export(
         return False
 
     try:
-        # 1. Combined-overlay pass (computes curves for all selected scans + optional combined outputs)
-        view_charts.set_overlay_keys(selected)
-        combined_curves = list(view_charts._current_curves)
-        axis_labels = getattr(view_charts, "_axis_labels", ("X", "Y"))
-        processing_status = view_charts.processing_status
-        processing_warnings = list(getattr(view_charts, "_processing_warnings", []))
+        # 1. Combined-overlay pass (only needed when combined chart image or combined TSV is requested)
+        need_combined_pass = bool(
+            (config.export_chart_image and config.chart_combined)
+            or (config.export_reflectivity_tsv and config.tsv_mode in ("combined", "both"))
+        )
+        if need_combined_pass and not cancelled():
+            view_charts.set_overlay_keys(selected)
+            combined_curves = list(view_charts._current_curves)
+            axis_labels = getattr(view_charts, "_axis_labels", ("X", "Y"))
+            processing_status = view_charts.processing_status
+            processing_warnings = list(getattr(view_charts, "_processing_warnings", []))
 
-        curves_by_source: dict[str, list[Any]] = {}
-        for c in combined_curves:
-            curves_by_source.setdefault(c.source_path, []).append(c)
+            if config.export_chart_image and config.chart_combined and not cancelled():
+                report("Exporting combined chart image…")
+                if combined_curves:
+                    try:
+                        img_target = validate_output_path(config.output_dir / f"reflectivity_overlay.{ext}", sources)
+                        save_plot_image(view_charts.plot_widget.plotItem, img_target)
+                        result.written_files.append(img_target)
+                    except Exception as err:  # noqa: BLE001
+                        result.errors.append(f"Combined chart image: {err}")
+                else:
+                    result.warnings.append("Combined chart image skipped: no plottable curves.")
 
-        if config.export_chart_image and config.chart_combined and not cancelled():
-            report("Exporting combined chart image…")
-            if combined_curves:
-                img_target = validate_output_path(config.output_dir / f"reflectivity_overlay.{ext}", sources)
-                save_plot_image(view_charts.plot_widget.plotItem, img_target)
-                result.written_files.append(img_target)
-            else:
-                result.warnings.append("Combined chart image skipped: no plottable curves.")
-
-        if config.export_reflectivity_tsv and config.tsv_mode in ("combined", "both") and not cancelled():
-            report("Exporting combined reflectivity TSV…")
-            if combined_curves:
-                tsv_target = validate_output_path(config.output_dir / "reflectivity_combined.txt", sources)
-                header, cols, rows = reflectivity_table(
-                    combined_curves, *axis_labels, processing_status, processing_warnings
-                )
-                write_table(tsv_target, header, cols, rows, sources)
-                result.written_files.append(tsv_target)
-            else:
-                result.warnings.append("Combined reflectivity TSV skipped: no plottable curves.")
+            if config.export_reflectivity_tsv and config.tsv_mode in ("combined", "both") and not cancelled():
+                report("Exporting combined reflectivity TSV…")
+                if combined_curves:
+                    try:
+                        tsv_target = validate_output_path(config.output_dir / "reflectivity_combined.txt", sources)
+                        header, cols, rows = reflectivity_table(
+                            combined_curves, *axis_labels, processing_status, processing_warnings
+                        )
+                        write_table(tsv_target, header, cols, rows, sources)
+                        result.written_files.append(tsv_target)
+                    except Exception as err:  # noqa: BLE001
+                        result.errors.append(f"Combined reflectivity TSV: {err}")
+                else:
+                    result.warnings.append("Combined reflectivity TSV skipped: no plottable curves.")
 
         if config.export_metadata_tsv and not cancelled():
             report("Exporting metadata comparison TSV…")
-            comp = build_metadata_comparison([loaded_scans[k] for k in selected])
-            if comp.rows:
-                meta_target = validate_output_path(config.output_dir / "metadata_comparison.txt", sources)
-                header, cols, rows = comp.to_tsv_parts()
-                write_table(meta_target, header, cols, rows, sources)
-                result.written_files.append(meta_target)
+            try:
+                comp = build_metadata_comparison([loaded_scans[k] for k in selected])
+                if comp.rows:
+                    meta_target = validate_output_path(config.output_dir / "metadata_comparison.txt", sources)
+                    header, cols, rows = comp.to_tsv_parts()
+                    write_table(meta_target, header, cols, rows, sources)
+                    result.written_files.append(meta_target)
+            except Exception as err:  # noqa: BLE001
+                result.errors.append(f"Metadata comparison TSV: {err}")
 
         # 2. Per-scan exports (pySAred .dat + summary, per-scan TSV, ROI JSON, per-scan chart image)
         lam = float(view_charts.spin_wavelength.value())
         norm_mode = str(view_charts.combo_norm.currentData() or "raw")
+        need_per_scan_curves = bool(
+            config.export_pysared_dat
+            or (config.export_reflectivity_tsv and config.tsv_mode in ("per_scan", "both"))
+            or (config.export_chart_image and config.chart_per_scan)
+        )
 
-        if config.export_chart_image and config.chart_per_scan and orig_waterfall:
-            view_charts.chk_waterfall.setChecked(False)
+        # Temporarily suppress waterfall offsets during per-scan evaluation without touching chk_log_y
+        if need_per_scan_curves and orig_waterfall:
+            with QSignalBlocker(view_charts.chk_waterfall):
+                view_charts.chk_waterfall.setChecked(False)
 
         for key in selected:
             if cancelled():
@@ -354,13 +464,26 @@ def execute_batch_export(
             scan = loaded_scans[key]
             stem = stems[key]
             sdir = _scan_output_dir(config, stem)
-            sdir.mkdir(parents=True, exist_ok=True)
+            try:
+                sdir.mkdir(parents=True, exist_ok=True)
+            except OSError as err:
+                result.errors.append(f"{stem}: could not create folder '{sdir}': {err}")
+                continue
             report(f"Exporting {stem}…")
 
-            scan_curves = curves_by_source.get(scan.file_path, [])
+            scan_curves: list[Any] = []
+            scan_axis_labels = getattr(view_charts, "_axis_labels", ("X", "Y"))
+            scan_proc_status = ""
+            scan_proc_warnings: list[str] = []
+            if need_per_scan_curves:
+                view_charts.set_overlay_keys([key])
+                scan_curves = list(view_charts._current_curves)
+                scan_axis_labels = getattr(view_charts, "_axis_labels", ("X", "Y"))
+                scan_proc_status = view_charts.processing_status
+                scan_proc_warnings = list(getattr(view_charts, "_processing_warnings", []))
 
             # Per-scan pySAred .dat + summary
-            if config.export_pysared_dat:
+            if config.export_pysared_dat and not cancelled():
                 if scan_curves:
                     try:
                         prepared = view_charts.prepare_pysared_curves(
@@ -407,12 +530,12 @@ def execute_batch_export(
                     result.warnings.append(f"{stem}: skipped pySAred .dat (no plottable curves).")
 
             # Per-scan Reflectivity TSV
-            if config.export_reflectivity_tsv and config.tsv_mode in ("per_scan", "both"):
+            if config.export_reflectivity_tsv and config.tsv_mode in ("per_scan", "both") and not cancelled():
                 if scan_curves:
                     try:
                         tsv_target = validate_output_path(sdir / f"{stem}_reflectivity.txt", sources)
                         header, cols, rows = reflectivity_table(
-                            scan_curves, *axis_labels, processing_status, processing_warnings
+                            scan_curves, *scan_axis_labels, scan_proc_status, scan_proc_warnings
                         )
                         write_table(tsv_target, header, cols, rows, sources)
                         result.written_files.append(tsv_target)
@@ -421,11 +544,10 @@ def execute_batch_export(
                 else:
                     result.warnings.append(f"{stem}: skipped reflectivity TSV (no plottable curves).")
 
-            # Per-scan Chart Image
-            if config.export_chart_image and config.chart_per_scan:
+            # Per-scan Chart Image (already plotted for [key] above)
+            if config.export_chart_image and config.chart_per_scan and not cancelled():
                 if scan_curves:
                     try:
-                        view_charts.set_overlay_keys([key])
                         img_target = validate_output_path(sdir / f"{stem}_reflectivity.{ext}", sources)
                         save_plot_image(view_charts.plot_widget.plotItem, img_target)
                         result.written_files.append(img_target)
@@ -435,7 +557,7 @@ def execute_batch_export(
                     result.warnings.append(f"{stem}: skipped chart image (no plottable curves).")
 
             # Signal ROI JSON
-            if config.export_roi_json and scan.has_detector_2d:
+            if config.export_roi_json and scan.has_detector_2d and not cancelled():
                 try:
                     rec = _build_scan_roi_record(scan)
                     if rec is not None:
@@ -448,23 +570,37 @@ def execute_batch_export(
                     result.errors.append(f"{stem} (ROI JSON): {err}")
 
             # 2D Off-Specular Map (image and/or TSV)
-            if (config.export_offspec_image or config.export_offspec_tsv) and view_offspec is not None:
+            if (config.export_offspec_image or config.export_offspec_tsv) and view_offspec is not None and not cancelled():
                 if not scan.has_detector_2d:
                     result.warnings.append(f"{stem}: skipped 2D Map (no 2D detector data).")
                 else:
                     try:
-                        if view_offspec.scan_data is not scan or not view_offspec.has_export_data():
+                        need_reload = view_offspec.scan_data is not scan or not view_offspec.has_export_data()
+                        if need_reload:
                             view_offspec.set_data(scan)
+                        # Restore user's intended spin mode across mixed NR/PNR batches
+                        if orig_offspec_spin is not None and hasattr(view_offspec, "combo_spin"):
+                            spin_idx = view_offspec.combo_spin.findData(orig_offspec_spin)
+                            if spin_idx >= 0 and view_offspec.combo_spin.currentIndex() != spin_idx:
+                                with QSignalBlocker(view_offspec.combo_spin):
+                                    view_offspec.combo_spin.setCurrentIndex(spin_idx)
+                                need_reload = True
+                        if need_reload or not view_offspec.has_export_data():
                             view_offspec._request_compute()
-                            if not _wait_offspec_ready(view_offspec):
-                                raise RuntimeError("Timed out computing 2D off-specular map.")
-                        if config.export_offspec_image:
+                            ready, fail_reason = _wait_offspec_ready(
+                                view_offspec, is_cancelled=cancelled
+                            )
+                            if not ready:
+                                if result.cancelled:
+                                    break
+                                raise RuntimeError(fail_reason)
+                        if config.export_offspec_image and not cancelled():
                             map_img = validate_output_path(
                                 sdir / f"{stem}_offspecular{axis_suffix}.{ext}", sources
                             )
                             save_plot_image(view_offspec.plot.getPlotItem(), map_img)
                             result.written_files.append(map_img)
-                        if config.export_offspec_tsv:
+                        if config.export_offspec_tsv and not cancelled():
                             map_tsv = validate_output_path(
                                 sdir / f"{stem}_offspecular{axis_suffix}.txt", sources
                             )
@@ -473,14 +609,28 @@ def execute_batch_export(
                     except Exception as err:  # noqa: BLE001
                         result.errors.append(f"{stem} (2D Map): {err}")
     finally:
-        # Restore exact original ScanPlotView & OffSpecularView state
-        if view_charts.chk_waterfall.isChecked() != orig_waterfall:
+        # Restore exact original ScanPlotView, OffSpecularView & dirty-tracking state
+        with QSignalBlocker(view_charts.chk_waterfall):
             view_charts.chk_waterfall.setChecked(orig_waterfall)
-        view_charts._has_explicit_overlay_keys = orig_has_explicit
-        view_charts.set_overlay_keys(orig_overlay_keys)
+        with QSignalBlocker(view_charts.chk_log_y):
+            view_charts.chk_log_y.setChecked(orig_log_y)
+        view_charts.combo_waterfall_mode.setEnabled(orig_waterfall)
+        view_charts.spin_waterfall_spacing.setEnabled(orig_waterfall)
+        if orig_has_explicit:
+            view_charts.set_overlay_keys(orig_overlay_keys)
+        else:
+            view_charts._has_explicit_overlay_keys = False
+            view_charts._overlay_keys = orig_overlay_keys
+            view_charts._update_plot()
         if view_offspec is not None and (config.export_offspec_image or config.export_offspec_tsv):
             if view_offspec.scan_data is not orig_offspec_scan:
                 view_offspec.set_data(orig_offspec_scan)
+            if orig_offspec_spin is not None and hasattr(view_offspec, "combo_spin"):
+                spin_idx = view_offspec.combo_spin.findData(orig_offspec_spin)
+                if spin_idx >= 0 and view_offspec.combo_spin.currentIndex() != spin_idx:
+                    view_offspec.combo_spin.setCurrentIndex(spin_idx)
+        if has_dirty_guard:
+            win._suppress_dirty_tracking = orig_suppress_dirty
 
     return result
 
@@ -504,9 +654,10 @@ class BatchExportDialog(QDialog):
         self._checked_keys = list(checked_keys)
         self._view_charts = view_charts
         self._view_offspec = view_offspec
-        self._source_paths = list(source_paths)
+        self._source_paths = _collect_all_source_paths(source_paths, self._loaded_scans)
         self._is_dark = bool(is_dark)
         self._cancel_requested = False
+        self._exporting = False
         self.last_result: BatchExportResult | None = None
 
         self.setWindowTitle("Batch Export Checked Scans (Export All)")
@@ -785,10 +936,12 @@ class BatchExportDialog(QDialog):
         selected = self.selected_scan_keys()
         self.lbl_scans_count.setText(f"{len(selected)} of {self.list_scans.count()} scans selected")
         cfg = self.build_config()
+        spin_mode = str(self._view_charts.combo_spin.currentData() or "split")
         planned = plan_batch_export_paths(
             cfg,
             self._loaded_scans,
             offspec_axis_suffix=_offspec_axis_suffix(self._view_offspec),
+            spin_mode=spin_mode,
         )
         has_dir = bool(self.edit_dir.text().strip())
         can_export = bool(selected) and bool(planned) and has_dir
@@ -807,7 +960,17 @@ class BatchExportDialog(QDialog):
 
     def _on_cancel(self) -> None:
         self._cancel_requested = True
-        self.reject()
+        if self._exporting:
+            self.btn_cancel.setEnabled(False)
+            self.lbl_preview.setText("Cancelling export…")
+            return
+        super().reject()
+
+    def reject(self) -> None:
+        if self._exporting:
+            self._on_cancel()
+            return
+        super().reject()
 
     def _on_export(self) -> None:
         cfg = self.build_config()
@@ -818,10 +981,12 @@ class BatchExportDialog(QDialog):
             QMessageBox.warning(self, "No Scans Selected", "Select at least one scan to export.")
             return
 
+        spin_mode = str(self._view_charts.combo_spin.currentData() or "split")
         planned = plan_batch_export_paths(
             cfg,
             self._loaded_scans,
             offspec_axis_suffix=_offspec_axis_suffix(self._view_offspec),
+            spin_mode=spin_mode,
         )
         # Guard against overwriting any loaded source measurement file before asking to overwrite anything
         try:
@@ -848,10 +1013,12 @@ class BatchExportDialog(QDialog):
                 return
 
         self._cancel_requested = False
+        self._exporting = True
         self.progress.setVisible(True)
         self.progress.setRange(0, max(1, len(cfg.selected_keys) + 3))
         self.progress.setValue(0)
         self.btn_export.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
 
         def on_progress(val: int, total: int, label: str) -> None:
             self.progress.setMaximum(max(1, total))
@@ -869,17 +1036,33 @@ class BatchExportDialog(QDialog):
                 progress_cb=on_progress,
                 is_cancelled=lambda: self._cancel_requested,
             )
-        finally:
+        except Exception as err:  # noqa: BLE001
             QApplication.restoreOverrideCursor()
+            self._exporting = False
             self.btn_export.setEnabled(True)
+            self.btn_cancel.setEnabled(True)
+            QMessageBox.critical(self, "Batch Export Failed", f"Batch export failed:\n{err}")
+            return
+        finally:
+            if self._exporting:
+                QApplication.restoreOverrideCursor()
+                self._exporting = False
+                self.btn_export.setEnabled(True)
+                self.btn_cancel.setEnabled(True)
 
         self.last_result = res
-        record_export_directory(self.parent(), cfg.output_dir)
+        if res.written_files:
+            record_export_directory(self.parent(), cfg.output_dir)
 
         msg = QMessageBox(self)
-        msg.setWindowTitle("Batch Export Complete" if not res.errors else "Batch Export Completed with Errors")
-        msg.setIcon(QMessageBox.Icon.Warning if res.errors else QMessageBox.Icon.Information)
-        summary = f"Wrote {len(res.written_files)} file(s) to:\n{cfg.output_dir}"
+        if res.cancelled:
+            msg.setWindowTitle("Batch Export Cancelled")
+            msg.setIcon(QMessageBox.Icon.Information)
+            summary = f"Export cancelled after writing {len(res.written_files)} file(s) to:\n{cfg.output_dir}"
+        else:
+            msg.setWindowTitle("Batch Export Complete" if not res.errors else "Batch Export Completed with Errors")
+            msg.setIcon(QMessageBox.Icon.Warning if res.errors else QMessageBox.Icon.Information)
+            summary = f"Wrote {len(res.written_files)} file(s) to:\n{cfg.output_dir}"
         if res.warnings:
             summary += f"\n\n{len(res.warnings)} warning(s)."
         if res.errors:
@@ -900,4 +1083,7 @@ class BatchExportDialog(QDialog):
         if msg.clickedButton() is open_btn:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(cfg.output_dir.resolve())))
 
-        self.accept()
+        if res.cancelled:
+            super().reject()
+        else:
+            self.accept()

@@ -670,6 +670,7 @@ def test_ctrl_tab_switches_only_top_level_tabs_and_import_folder_skips_sessions(
     try:
         # 1. Ctrl+Tab & Ctrl+Shift+Tab from nested Scan Charts & File Hierarchy widgets
         assert any("Ctrl+Tab" in k for k, _ in SHORTCUT_ENTRIES)
+        win.workspace_stack.setCurrentWidget(win.tabs)
         for focus_widget in (
             win.view_charts.combo_norm,
             win.view_charts.control_tabs,

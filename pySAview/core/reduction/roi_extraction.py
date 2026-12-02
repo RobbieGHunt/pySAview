@@ -113,26 +113,32 @@ def find_reflection_peak_center(
     if x_max <= x_min:
         return prev_center
 
-    sub = profile_x[x_min:x_max]
-    if len(sub) == 0:
+    sub = np.asarray(profile_x[x_min:x_max], dtype=float)
+    if sub.size == 0 or not np.any(np.isfinite(sub)):
         return prev_center
 
-    base = float(np.median(sub))
-    peak_val = float(np.max(sub))
+    base = float(np.nanmedian(sub))
+    peak_val = float(np.nanmax(sub))
     net_signal = peak_val - base
 
     # Low intensity or flat profile condition:
     # Keep previous ROI position if net signal is negligible or indistinguishable from Poisson noise
-    if net_signal < min_peak_signal or peak_val <= 1.0 or net_signal <= 2.0 * np.sqrt(max(0.0, base) + 1.0):
+    if (
+        not np.isfinite(net_signal)
+        or net_signal < min_peak_signal
+        or peak_val <= 1.0
+        or net_signal <= 2.0 * np.sqrt(max(0.0, base) + 1.0)
+    ):
         return prev_center
 
-    loc_peak = int(np.argmax(sub))
+    loc_peak = int(np.nanargmax(sub))
     peak_x = x_min + loc_peak
 
     # Sub-pixel centroid refinement around peak +- 3 pixels
     sub_min = max(0, peak_x - 3)
     sub_max = min(nx, peak_x + 4)
-    sub_prof = np.maximum(profile_x[sub_min:sub_max] - base, 0.0)
+    raw_slice = np.asarray(profile_x[sub_min:sub_max], dtype=float)
+    sub_prof = np.where(np.isfinite(raw_slice), np.maximum(raw_slice - base, 0.0), 0.0)
     if np.sum(sub_prof) > 0:
         xs = np.arange(sub_min, sub_max, dtype=float)
         new_center = float(np.sum(xs * sub_prof) / np.sum(sub_prof))
@@ -210,10 +216,13 @@ def auto_fit_scan_rois(
     if total_frames <= 0:
         return [], np.zeros(0, dtype=float)
 
-    # Detect 3D dataset access (duck-typed reader with .file or raw 3D array)
+    # Detect 3D dataset access (duck-typed reader with .root/.file or raw 3D array)
     ds = None
-    if hasattr(frame_provider, "file") and "entry0/data_scan/detector_data/data" in getattr(frame_provider, "file", {}):
-        ds = frame_provider.file["entry0/data_scan/detector_data/data"]
+    container = getattr(frame_provider, "root", None)
+    if container is None:
+        container = getattr(frame_provider, "file", None)
+    if container is not None and "entry0/data_scan/detector_data/data" in container:
+        ds = container["entry0/data_scan/detector_data/data"]
     elif hasattr(frame_provider, "ndim") and frame_provider.ndim == 3:
         ds = frame_provider
 

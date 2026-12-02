@@ -407,12 +407,26 @@ def reset_preferences(window) -> None:
             window.view_charts.chk_include_resolution.setChecked(True)
 
     chart = window.view_charts
+    with QSignalBlocker(chart.combo_legend_param):
+        lp_idx = chart.combo_legend_param.findData("run")
+        if lp_idx >= 0:
+            chart.combo_legend_param.setCurrentIndex(lp_idx)
+    if hasattr(chart, "spin_style_filter_buttons") and "auto" in chart.spin_style_filter_buttons:
+        chart._spin_style_filter_mode = "auto"
+        with QSignalBlocker(chart.spin_style_filter_buttons["auto"]):
+            chart.spin_style_filter_buttons["auto"].setChecked(True)
     chart.combo_waterfall_mode.setEnabled(chart.chk_waterfall.isChecked())
     chart.spin_waterfall_spacing.setEnabled(chart.chk_waterfall.isChecked())
     chart.bottom_tabs.setVisible(chart.chk_show_data_panel.isChecked())
     chart._on_axis_or_setting_changed()
     window.view_detector._on_cmap_changed(window.view_detector.combo_cmap.currentText())
+    if hasattr(window.view_detector, "_refresh_current_frame"):
+        window.view_detector._refresh_current_frame()
     window.view_offspec._on_cmap_changed(window.view_offspec.combo_cmap.currentText())
+    if hasattr(window.view_offspec, "_sync_axis_dependent_controls"):
+        window.view_offspec._sync_axis_dependent_controls()
+    if getattr(window.view_offspec, "_map", None) is not None and hasattr(window.view_offspec, "_render_map"):
+        window.view_offspec._render_map()
 
     window.act_dark_mode.setChecked(False)
     window.is_dark_mode = False

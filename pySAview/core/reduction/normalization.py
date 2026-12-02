@@ -295,7 +295,10 @@ def normalize_map(
         else:
             v_m = safe
             if monitor_variance is not None:
-                v_m = np.asarray(monitor_variance, dtype=float)[idx][:, None]
+                vm_arr = np.asarray(monitor_variance, dtype=float)
+                if vm_arr.shape[0] < (idx.max() + 1 if idx.size else 0):
+                    raise ValueError("monitor_variance has fewer points than the detector has frames")
+                v_m = vm_arr[idx][:, None]
                 bad_var = ~(np.isfinite(v_m) & (v_m >= 0))
                 valid = valid & ~bad_var
                 v_m = np.where(bad_var, np.nan, v_m)

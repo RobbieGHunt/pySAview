@@ -86,7 +86,7 @@ def test_colormap_range_keyboard_accessibility_and_theme(qtbot):
     qtbot.keyClick(widget, Qt.Key.Key_Space)  # back to low
     qtbot.keyClick(widget, Qt.Key.Key_Right)  # low = 0.40
     assert widget.low == pytest.approx(0.40)
-    assert widget.focusNextPrevChild(True) is False  # switches low -> high
+    assert widget.focusNextPrevChild(True) is True  # switches low -> high and stays focused
     qtbot.keyClick(widget, Qt.Key.Key_Left)  # high = 0.85
     assert widget.high == pytest.approx(0.85)
 

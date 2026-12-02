@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import math
 from pathlib import Path
 from typing import Any
@@ -918,8 +919,8 @@ class ScanPlotView(QWidget):
         scale_layout.addWidget(self.chk_scale_factor)
         scale_form = QFormLayout()
         self.spin_scale_factor = QDoubleSpinBox()
-        self.spin_scale_factor.setRange(1e-6, 1e12)
-        self.spin_scale_factor.setDecimals(6)
+        self.spin_scale_factor.setRange(1e-12, 1e12)
+        self.spin_scale_factor.setDecimals(9)
         self.spin_scale_factor.setSingleStep(1.0)
         self.spin_scale_factor.setValue(1.0)
         self.spin_scale_factor.setKeyboardTracking(False)
@@ -1366,11 +1367,13 @@ class ScanPlotView(QWidget):
 
         th_corr = th_raw - float(p.theta_offset_deg)
         q_vals = compute_q(th_corr, self.spin_wavelength.value())
-        valid = result.valid & np.isfinite(q_vals) & np.isfinite(result.values) & (result.values > 0.0)
+        base_valid = result.valid & np.isfinite(q_vals) & np.isfinite(result.values)
         spin_mode = self.combo_spin.currentData() or "split"
         f_var = scan.variables.get("Flipper1")
         f2_var = scan.variables.get("Flipper2")
         wf = getattr(scan, "written_frames", None)
+        if wf is not None and len(wf) == len(raw_y) and np.any(wf):
+            base_valid &= np.asarray(wf, dtype=bool)
         curves: list[tuple[np.ndarray, np.ndarray]] = []
         f_data = (
             np.asarray(f_var.data, dtype=float)
@@ -1382,40 +1385,44 @@ class ScanPlotView(QWidget):
             if (f2_var is not None and len(f2_var.data) == len(raw_y))
             else None
         )
+
+        def _collect_channel(mask: np.ndarray) -> None:
+            if not np.any(mask):
+                return
+            cq = q_vals[mask]
+            cy = result.values[mask]
+            order = np.argsort(cq, kind="stable")
+            cq = cq[order]
+            cy = cy[order]
+            keep = trim_curve_mask(len(cq), cy, skip_left=p.skip_left, skip_right=p.skip_right, remove_zeros=True)
+            cq = cq[keep]
+            cy = cy[keep]
+            pos = cy > 0.0
+            if np.any(pos):
+                curves.append((cq[pos], cy[pos]))
+
         is_4ch = has_four_channel_flippers(f_data, f2_data, written=wf)
         is_2ch = has_two_channel_flipper(f_data, written=wf)
-        if f_data is not None and spin_mode != "all" and (is_4ch or is_2ch):
-            if is_4ch:
-                # Only NSF channels (uu, dd) exhibit the R = 1 total-reflection plateau
-                nsf_masks = []
-                if spin_mode in ("split", "nsf", "flipper1", "uu"):
-                    nsf_masks.append(valid & (f_data == 1) & (f2_data == 1))
-                if spin_mode in ("split", "nsf", "flipper0", "dd"):
-                    nsf_masks.append(valid & (f_data == 0) & (f2_data == 0))
-                for m in nsf_masks:
-                    if np.any(m):
-                        cq, cy = q_vals[m], result.values[m]
-                        keep = trim_curve_mask(len(cq), cy, skip_left=p.skip_left, skip_right=p.skip_right, remove_zeros=True)
-                        if np.any(keep):
-                            curves.append((cq[keep], cy[keep]))
-            else:
-                states = (
-                    (0, 1)
-                    if spin_mode in ("split", "nsf")
-                    else ((0,) if spin_mode in ("flipper0", "dd") else ((1,) if spin_mode in ("flipper1", "uu") else ()))
-                )
-                for st in states:
-                    m = valid & (f_data == st)
-                    if np.any(m):
-                        cq, cy = q_vals[m], result.values[m]
-                        keep = trim_curve_mask(len(cq), cy, skip_left=p.skip_left, skip_right=p.skip_right, remove_zeros=True)
-                        if np.any(keep):
-                            curves.append((cq[keep], cy[keep]))
-        elif np.any(valid):
-            cq, cy = q_vals[valid], result.values[valid]
-            keep = trim_curve_mask(len(cq), cy, skip_left=p.skip_left, skip_right=p.skip_right, remove_zeros=True)
-            if np.any(keep):
-                curves.append((cq[keep], cy[keep]))
+        if f_data is not None and is_4ch:
+            # Only NSF channels (uu, dd) exhibit the R = 1 total-reflection plateau,
+            # even when spin_mode == "all" so weak SF channels never drag down R = 1.
+            nsf_masks = []
+            if spin_mode in ("all", "split", "nsf", "flipper1", "uu"):
+                nsf_masks.append(base_valid & (f_data == 1) & (f2_data == 1))
+            if spin_mode in ("all", "split", "nsf", "flipper0", "dd"):
+                nsf_masks.append(base_valid & (f_data == 0) & (f2_data == 0))
+            for m in nsf_masks:
+                _collect_channel(m)
+        elif f_data is not None and spin_mode != "all" and is_2ch:
+            states = (
+                (0, 1)
+                if spin_mode in ("split", "nsf")
+                else ((0,) if spin_mode in ("flipper0", "dd") else ((1,) if spin_mode in ("flipper1", "uu") else ()))
+            )
+            for st in states:
+                _collect_channel(base_valid & (f_data == st))
+        else:
+            _collect_channel(base_valid)
 
         try:
             est = estimate_multi_curve_plateau_scale(curves)
@@ -1534,10 +1541,11 @@ class ScanPlotView(QWidget):
 
         sx0, sx1, sy0, sy1 = pixel_bounds(roi, nx, ny)
         bx0, bx1, by0, by1 = resolve_bkg_roi(roi, p.bkg_roi_bounds, p.bkg_x_bounds, nx, ny)
-        if p.bkg_x_bounds is None:
-            p.bkg_x_bounds = (float(bx0), float(bx1))
-        if p.bkg_roi_bounds is None:
-            p.bkg_roi_bounds = (float(bx0), float(bx1), float(by0), float(by1))
+        if p.subtract_background:
+            if p.bkg_x_bounds is None:
+                p.bkg_x_bounds = (float(bx0), float(bx1))
+            if p.bkg_roi_bounds is None:
+                p.bkg_roi_bounds = (float(bx0), float(bx1), float(by0), float(by1))
         area_ratio = roi_area_ratio(roi, (bx0, bx1, by0, by1), nx, ny) if p.subtract_background else 1.0
         same_y = (by0 == sy0 and by1 == sy1)
         x_disjoint = (bx1 <= sx0 or sx1 <= bx0)
@@ -2421,8 +2429,10 @@ class ScanPlotView(QWidget):
             spin_text = self._strip_dataset_prefix(curve.label)
             base = f"[{tag}] {spin_text}" if tag else curve.label
         if waterfall:
-            return base + f" [offset {rank * spacing:g} {'dec' if offset_mode == 'log' else 'Y'}]"
-        return base
+            text = base + f" [offset {rank * spacing:g} {'dec' if offset_mode == 'log' else 'Y'}]"
+        else:
+            text = base
+        return html.escape(text, quote=False)
 
     def _apply_chart_display(self, *_args, force: bool = False) -> None:
         self._update_data_panel_toggle()
@@ -2446,6 +2456,8 @@ class ScanPlotView(QWidget):
                           **{"font-size": f"{size:g}pt"})
         if self.legend is not None:
             self.legend.setLabelTextSize(f"{legend_size:g}pt")
+            for _sample, lbl in getattr(self.legend, "items", ()):
+                lbl.setText(lbl.text)
             self.legend.updateSize()
 
     def _update_plot(self) -> None:
@@ -2541,10 +2553,11 @@ class ScanPlotView(QWidget):
         if waterfall:
             # In waterfall mode, spread the colormap evenly across the checked scans
             # so a checked subset of a larger folder never collapses into one shade.
-            palette_order = waterfall_order([s.file_path for _, s in checked_scans])
+            palette_order = waterfall_order([k for k, _ in checked_scans])
         else:
-            palette_order = waterfall_order([s.file_path for s in self.loaded_scans.values()])
+            palette_order = waterfall_order(list(self.loaded_scans.keys()))
         palette_count = max(1, len(palette_order))
+        curve_scan_keys: dict[int, str] = {}
 
         for idx, (k, scan) in enumerate(checked_scans):
             name = scan.display_name or Path(scan.file_path).name
@@ -2556,7 +2569,7 @@ class ScanPlotView(QWidget):
                         y_key=y_key,
                         spin_mode=spin_mode,
                         is_multi=is_multi,
-                        palette_index=palette_order.index(scan.file_path),
+                        palette_index=palette_order.index(k),
                         palette_count=palette_count,
                         warnings=warnings,
                     )
@@ -2572,6 +2585,8 @@ class ScanPlotView(QWidget):
                         elif not y_units:
                             y_label, y_units = cur_y_lbl, cur_y_u
                         methods.add(red_method)
+                        for rc in red_curves:
+                            curve_scan_keys[id(rc)] = k
                         all_curves.extend(red_curves)
                     continue
 
@@ -2678,7 +2693,7 @@ class ScanPlotView(QWidget):
                         raise ValueError("Flipper1 length differs from the scan")
                     if f2_var is not None and len(f2_var.data) == len(raw_y):
                         f2_cand = np.asarray(f2_var.data, dtype=float)
-                        if has_four_channel_flippers(f_data, f2_cand):
+                        if has_four_channel_flippers(f_data, f2_cand, written=wf):
                             f2_data = f2_cand
                     if spin_mode != "all":
                         valid &= np.isin(f_data, [0, 1])
@@ -2707,7 +2722,7 @@ class ScanPlotView(QWidget):
                     x_data[valid], result.values[valid],
                     result.sigma[valid] if result.sigma is not None else None,
                     f_data[valid], spin_mode=effective_spin,
-                    palette_index=palette_order.index(scan.file_path),
+                    palette_index=palette_order.index(k),
                     dataset_count=palette_count,
                     down_colormap=self.combo_down_colormap.currentText(),
                     up_colormap=self.combo_up_colormap.currentText(),
@@ -2765,6 +2780,7 @@ class ScanPlotView(QWidget):
                     curve.theta_offset_deg = float(params.theta_offset_deg)
                     curve.reduction_summary = params.summary()
                     curve.show_overillumination_curve = bool(params.show_overillumination_curve)
+                    curve_scan_keys[id(curve)] = k
                     all_curves.append(curve)
             except ValueError as error:
                 warnings.append(f"{name}: skipped — {error}")
@@ -2820,10 +2836,27 @@ class ScanPlotView(QWidget):
             status += " " + " ".join(notes)
         offset_mode = self.combo_waterfall_mode.currentData()
         spacing = self.spin_waterfall_spacing.value()
-        visible_paths = {c.source_path for c in all_curves}
-        ordered_paths = waterfall_order([scan.file_path for scan in self.loaded_scans.values()
-                                         if scan.file_path in visible_paths])
-        ranks = {path: rank for rank, path in enumerate(ordered_paths)}
+        visible_keys = {curve_scan_keys.get(id(c), c.source_path) for c in all_curves}
+        ordered_keys = waterfall_order([key for key in self.loaded_scans.keys() if key in visible_keys])
+        ranks = {key: rank for rank, key in enumerate(ordered_keys)}
+        if waterfall and ordered_keys and len(ordered_keys) != len(palette_order):
+            n_vis = len(ordered_keys)
+            family_to_pal_key = {"u": "up", "d": "down", "ud": "ud", "du": "du", "nr": "nr"}
+            for curve in all_curves:
+                ck = curve_scan_keys.get(id(curve), curve.source_path)
+                pal = spin_palette(
+                    ranks.get(ck, 0),
+                    n_vis,
+                    down=self.combo_down_colormap.currentText(),
+                    up=self.combo_up_colormap.currentText(),
+                    ud=self.combo_ud_colormap.currentText(),
+                    du=self.combo_du_colormap.currentText(),
+                    nr=self.combo_nr_colormap.currentText(),
+                    shade_range=self.shade_range,
+                    dark=self.is_dark_mode,
+                )
+                fam = spin_style_family(curve.spin)
+                curve.color = pal[family_to_pal_key.get(fam, "nr")]
         if waterfall:
             units = "decades" if offset_mode == "log" else "Y units"
             status += f" Waterfall display: {spacing:g} {units} per scan, ascending scan number then unnumbered load order; spins share offsets. Table/export values are unshifted."
@@ -2868,7 +2901,8 @@ class ScanPlotView(QWidget):
         ovl_drawn: set[str] = set()
         for curve in all_curves:
             px = curve.x
-            rank = ranks.get(curve.source_path, 0) if waterfall else 0
+            ck = curve_scan_keys.get(id(curve), curve.source_path)
+            rank = ranks.get(ck, 0) if waterfall else 0
             py = display_values(curve.y, rank, spacing, offset_mode) if waterfall else curve.y
             lower_display = display_values(curve.y_lower, rank, spacing, offset_mode) if waterfall else curve.y_lower
             upper_display = display_values(curve.y_upper, rank, spacing, offset_mode) if waterfall else curve.y_upper
@@ -2914,21 +2948,30 @@ class ScanPlotView(QWidget):
 
             # Optional footprint factor c0 overlay (once per scan, matching pySAred "Show Overillumination")
             if (curve.show_overillumination_curve and curve.overill_coeff is not None
-                    and curve.source_path not in ovl_drawn):
+                    and ck not in ovl_drawn):
                 ovl_y = curve.overill_coeff
                 ovl_ok = np.isfinite(px) & np.isfinite(ovl_y) & (ovl_y > 0)
                 if log_x:
                     ovl_ok &= (px > 0)
                 if np.any(ovl_ok):
-                    prefix = f"[{curve.dataset_name}] " if curve.dataset_name else ""
+                    param_key = str(self.combo_legend_param.currentData() or "run")
+                    ovl_tag = (
+                        self._format_legend_scan_tag(self.loaded_scans.get(ck), param_key)
+                        if param_key != "run"
+                        else None
+                    )
+                    if ovl_tag:
+                        prefix = f"[{ovl_tag}] "
+                    else:
+                        prefix = f"[{curve.dataset_name}] " if curve.dataset_name else ""
                     ovl_color = semantic_colors(self.is_dark_mode)["overillumination"]
                     self.plot_widget.plot(
                         px[ovl_ok],
                         ovl_y[ovl_ok],
                         pen=pg.mkPen(ovl_color, width=1.6, style=Qt.PenStyle.DashLine),
-                        name=f"{prefix}Overillumination c₀",
+                        name=html.escape(f"{prefix}Overillumination c₀", quote=False),
                     )
-                    ovl_drawn.add(curve.source_path)
+                    ovl_drawn.add(ck)
 
             if show_errors and curve.y_lower is not None and len(cx) > 0:
                 lower = lower_display[valid]
@@ -3559,7 +3602,11 @@ class ScanPlotView(QWidget):
                 self.chk_show_legend.setChecked(state["show_legend"])
             _set_spin(self.spin_legend_font_size, state.get("legend_font_size"))
             self._refresh_legend_param_combo()
-            _set_combo_data(self.combo_legend_param, state.get("legend_param"))
+            legend_param_val = state.get("legend_param")
+            if legend_param_val is None or self.combo_legend_param.findData(legend_param_val) < 0:
+                _set_combo_data(self.combo_legend_param, "run")
+            else:
+                _set_combo_data(self.combo_legend_param, legend_param_val)
             if type(state.get("show_data_panel")) is bool:
                 self.chk_show_data_panel.setChecked(state["show_data_panel"])
 
@@ -3584,11 +3631,12 @@ class ScanPlotView(QWidget):
             _set_combo_data(self.combo_symbol_mode, state.get("symbol_mode"))
 
             ch_filter = state.get("channel_style_filter")
-            if isinstance(ch_filter, str) and ch_filter in self.spin_style_filter_buttons:
-                self._spin_style_filter_mode = ch_filter
-                btn = self.spin_style_filter_buttons[ch_filter]
-                with QSignalBlocker(btn):
-                    btn.setChecked(True)
+            if not (isinstance(ch_filter, str) and ch_filter in self.spin_style_filter_buttons):
+                ch_filter = "auto"
+            self._spin_style_filter_mode = ch_filter
+            btn = self.spin_style_filter_buttons[ch_filter]
+            with QSignalBlocker(btn):
+                btn.setChecked(True)
 
             spin_styles = state.get("spin_styles")
             if isinstance(spin_styles, dict):

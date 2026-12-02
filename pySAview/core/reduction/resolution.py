@@ -106,12 +106,23 @@ def compute_resolution_pysared(
     d_lam = float(wavelength_resolution)
 
     if mode == "sared":
+        valid = np.isfinite(th) & np.isfinite(s1) & np.isfinite(s2) & (s1 > 0.0) & (s2 > 0.0)
         qz = 2.0 * k0 * np.sin(th_rad)
         res_fwhm = np.sqrt(
             (k0 ** 2) * (np.cos(th_rad) ** 2) * (0.68 ** 2) * ((s1 ** 2) + (s2 ** 2)) / (d_slit ** 2)
             + (d_lam ** 2) * (qz ** 2)
         )
+        res_fwhm = np.where(valid, res_fwhm, np.nan)
     else:
+        valid = (
+            np.isfinite(th)
+            & np.isfinite(s1)
+            & np.isfinite(s2)
+            & np.isfinite(fp)
+            & (s1 > 0.0)
+            & (s2 > 0.0)
+            & (fp >= 0.0)
+        )
         d_alpha = np.arctan((s1 + fp) / (d_slit * 2.0))
         if angle_unit == "Qz":
             res_fwhm = np.sqrt(
@@ -121,5 +132,6 @@ def compute_resolution_pysared(
             res_fwhm = d_alpha
         else:
             res_fwhm = np.degrees(d_alpha)
+        res_fwhm = np.where(valid, res_fwhm, np.nan)
 
     return res_fwhm * FWHM_TO_SIGMA

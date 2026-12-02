@@ -38,6 +38,8 @@ def format_scientific_tick(value: float, *, is_log_exponent: bool = False) -> st
         nearest = round(value)
         if abs(value - nearest) < 1e-6:
             return f"10{str(int(nearest)).translate(_SUPERSCRIPT_MAP)}"
+        if abs(value) > 308.0:
+            return ""
         actual = 10.0 ** value
         if not math.isfinite(actual) or actual <= 0.0:
             return ""
@@ -314,7 +316,9 @@ def save_plot_image(
             rect = plot_item.sceneBoundingRect()
             if scale > 1 and rect.width() > 0:
                 exporter.parameters()["width"] = max(1, int(round(rect.width() * scale)))
-            exporter.export(str(target))
+            ok = exporter.export(str(target))
+            if ok is False or not Path(target).is_file():
+                raise OSError(f"Could not write PNG output: {target}")
             return
         if suffix != ".svg":
             raise ValueError("Choose a .png or .svg output file")

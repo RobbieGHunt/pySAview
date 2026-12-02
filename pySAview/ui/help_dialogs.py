@@ -27,13 +27,13 @@ DOCS_BASE_URL = f"{REPO_URL}/blob/main/docs"
 
 
 def get_app_version() -> str:
-    """Return the installed ``pysaview`` package version (fallback ``'0.1.0'``)."""
+    """Return the installed ``pysaview`` package version (falling back to ``pySAview.__version__``)."""
     try:
         return importlib_metadata.version("pysaview")
-    except importlib_metadata.PackageNotFoundError:
-        return "0.1.0"
     except Exception:
-        return "0.1.0"
+        from pySAview import __version__
+
+        return __version__
 
 
 def _quick_guide_html(is_dark: bool) -> str:
@@ -151,6 +151,10 @@ class QuickGuideDialog(QDialog):
         btn_row.addWidget(self.btn_close)
         layout.addLayout(btn_row)
 
+    def set_theme(self, is_dark: bool) -> None:
+        self._is_dark = bool(is_dark)
+        self.browser.setHtml(_quick_guide_html(self._is_dark))
+
 
 SHORTCUT_ENTRIES: tuple[tuple[str, str], ...] = (
     # Global — File & Session
@@ -164,7 +168,7 @@ SHORTCUT_ENTRIES: tuple[tuple[str, str], ...] = (
     ("Ctrl+W / Delete", "Unload active scan (Delete in Loaded Scans list)"),
     ("F5", "Reload active scan from disk"),
     ("Ctrl+Shift+E", "Export reflectivity data (tab-delimited TSV)"),
-    ("Ctrl+Alt+E", "Batch export checked scans (Export All…)"),
+    ("Ctrl+Shift+B", "Batch export checked scans (Export All…)"),
     ("Ctrl+,", "Open Preferences"),
     ("Ctrl+Q", "Exit pySAview"),
     # Global — View & Help
@@ -253,6 +257,13 @@ class ShortcutsDialog(QDialog):
         self.btn_close.clicked.connect(self.accept)
         btn_row.addWidget(self.btn_close)
         layout.addLayout(btn_row)
+
+    def set_theme(self, is_dark: bool) -> None:
+        self._is_dark = bool(is_dark)
+        set_semantic_role(self.lbl_intro, "muted", is_dark=self._is_dark)
+        self.lbl_intro.setStyleSheet(
+            f"color: {semantic_colors(self._is_dark)['muted']}; background-color: transparent;"
+        )
 
 
 def build_about_html(is_dark: bool = False) -> str:

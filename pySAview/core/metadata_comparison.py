@@ -78,16 +78,32 @@ def _scan_column_headers(scans: Sequence[ScanData]) -> tuple[str, ...]:
     counts: dict[str, int] = {}
     for lbl in raw_labels:
         counts[lbl] = counts.get(lbl, 0) + 1
-    seen: dict[str, int] = {}
+    name_counts: dict[tuple[str, str], int] = {}
+    for s, lbl in zip(scans, raw_labels):
+        fname = Path(s.file_path).name if s.file_path else ""
+        name_counts[(lbl, fname)] = name_counts.get((lbl, fname), 0) + 1
+    used_headers: dict[str, int] = {}
     headers: list[str] = []
     for s, lbl in zip(scans, raw_labels):
         if counts[lbl] <= 1:
-            headers.append(lbl)
+            cand = lbl
         else:
-            suffix = Path(s.file_path).name if s.file_path else ""
-            n = seen.get(lbl, 0) + 1
-            seen[lbl] = n
-            headers.append(f"{lbl} ({suffix})" if suffix and suffix != lbl else f"{lbl} ({n})")
+            p = Path(s.file_path) if s.file_path else None
+            fname = p.name if p is not None else ""
+            if fname and fname != lbl and name_counts[(lbl, fname)] == 1:
+                cand = f"{lbl} ({fname})"
+            elif p is not None and p.parent.name:
+                cand = f"{lbl} ({p.parent.name}/{fname})" if fname else f"{lbl} ({p.parent.name})"
+            else:
+                cand = lbl
+            if cand in used_headers:
+                used_headers[cand] += 1
+                cand = f"{cand} ({used_headers[cand]})"
+            else:
+                used_headers[cand] = 1
+                if cand == lbl:
+                    cand = f"{lbl} (1)"
+        headers.append(cand)
     return tuple(headers)
 
 
@@ -103,14 +119,26 @@ def _fmt_num(val: float | int | None, digits: int = 5) -> str:
     return f"{fv:.{digits}g}"
 
 
+def _fmt_fixed(val: float | int | None, decimals: int = 1) -> str:
+    if val is None:
+        return MISSING
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return str(val)
+    if not np.isfinite(fv):
+        return MISSING
+    return f"{fv:.{decimals}f}"
+
+
 def _fmt_range(arr: np.ndarray | None, written: np.ndarray | None = None, digits: int = 4) -> str:
     if arr is None or len(arr) == 0:
         return MISSING
     vals = np.asarray(arr, dtype=float).reshape(-1)
-    if written is not None and len(written) >= vals.size:
-        w = np.asarray(written, dtype=bool)[: vals.size]
-        if np.any(w):
-            vals = vals[w]
+    if written is not None and len(written) > 0:
+        n = min(vals.size, len(written))
+        w = np.asarray(written[:n], dtype=bool)
+        vals = vals[:n][w]
     vals = vals[np.isfinite(vals)]
     if vals.size == 0:
         return MISSING
@@ -231,15 +259,15 @@ def build_metadata_comparison(scans: Sequence[ScanData]) -> ComparisonTable:
     add_if_any(
         "Experiment",
         "Duration (s)",
-        [f"{s.metadata.duration:.1f}" if s.metadata.duration is not None else MISSING for s in ordered_scans],
+        [_fmt_fixed(s.metadata.duration, 1) for s in ordered_scans],
     )
     add_if_any(
         "Experiment",
         "Mode / Preset",
         [
             (
-                f"{s.metadata.mode} ({s.metadata.preset:g})"
-                if (s.metadata.mode and s.metadata.preset is not None)
+                f"{s.metadata.mode} ({_fmt_num(s.metadata.preset, digits=6)})"
+                if (s.metadata.mode and _fmt_num(s.metadata.preset, digits=6) != MISSING)
                 else (s.metadata.mode or MISSING)
             )
             for s in ordered_scans
@@ -249,7 +277,7 @@ def build_metadata_comparison(scans: Sequence[ScanData]) -> ComparisonTable:
     add_if_any(
         "Experiment",
         "Reactor Power (kW)",
-        [f"{s.metadata.reactor_power:.2f}" if s.metadata.reactor_power is not None else MISSING for s in ordered_scans],
+        [_fmt_fixed(s.metadata.reactor_power, 2) for s in ordered_scans],
     )
     add_if_any("Experiment", "Sample ID", [s.metadata.sample_id or MISSING for s in ordered_scans])
     add_if_any("Experiment", "Chemical Formula", [s.metadata.chemical_formula or MISSING for s in ordered_scans])

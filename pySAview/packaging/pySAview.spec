@@ -76,6 +76,36 @@ if os.path.exists(res_dir):
     datas.append((res_dir, 'pySAview/resources'))
 if os.path.exists(example_dir):
     datas.append((example_dir, 'pySAview/example_data'))
+try:
+    from PyInstaller.utils.hooks import copy_metadata
+
+    datas += copy_metadata('pysaview')
+except Exception:
+    pass
+
+
+def _resolve_bundle_version() -> str:
+    try:
+        import tomllib
+
+        pyproject = os.path.join(project_dir, 'pyproject.toml')
+        if os.path.isfile(pyproject):
+            with open(pyproject, 'rb') as fh:
+                ver = tomllib.load(fh).get('project', {}).get('version')
+                if isinstance(ver, str) and ver.strip():
+                    return ver.strip()
+    except Exception:
+        pass
+    try:
+        sys.path.insert(0, project_dir)
+        from pySAview import __version__
+
+        return str(__version__)
+    except Exception:
+        return '1.0.0'
+
+
+bundle_version = _resolve_bundle_version()
 
 a = Analysis(
     [entry_script],
@@ -144,7 +174,7 @@ if sys.platform == 'darwin':
         bundle_identifier='fr.ill.superadam.pysaview',
         info_plist={
             'CFBundleDisplayName': 'pySAview',
-            'CFBundleShortVersionString': '0.1.0',
+            'CFBundleShortVersionString': bundle_version,
             'NSHighResolutionCapable': True,
         },
     )

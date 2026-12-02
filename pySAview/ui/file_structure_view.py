@@ -344,6 +344,10 @@ class FileStructureView(QWidget):
         self._owns_reader = bool(owned and reader is not None)
         self._reduced_previews.clear()
         self._current_node = None
+        if self.search_input.text():
+            self.search_input.blockSignals(True)
+            self.search_input.clear()
+            self.search_input.blockSignals(False)
         self._populate_root()
 
     def set_reduced_scan(self, scan_data) -> None:
@@ -352,6 +356,10 @@ class FileStructureView(QWidget):
         self.tree.clear()
         self._reduced_previews.clear()
         self._current_node = None
+        if self.search_input.text():
+            self.search_input.blockSignals(True)
+            self.search_input.clear()
+            self.search_input.blockSignals(False)
         self.plot_widget.clear()
         self.lbl_stats.setText("")
         self.data_table.clear()

@@ -173,7 +173,7 @@ def is_pysared_summary_path(path: Path | str) -> bool:
         return True
     if p.is_file():
         try:
-            with open(p, "r", encoding="utf-8", errors="replace") as handle:
+            with open(p, "r", encoding="utf-8-sig", errors="replace") as handle:
                 for _ in range(5):
                     line = handle.readline()
                     if not line:
@@ -261,7 +261,7 @@ def parse_pysared_summary(path: Path | str) -> PySAredSummary:
     if not target.is_file():
         raise FileNotFoundError(f"Summary file not found: {target}")
 
-    raw_text = target.read_text(encoding="utf-8", errors="replace")
+    raw_text = target.read_text(encoding="utf-8-sig", errors="replace")
     lines = raw_text.splitlines()
     first_nonempty = next((ln.strip() for ln in lines if ln.strip()), "")
     if not first_nonempty.lower().startswith("pysared data reduction summary"):
@@ -393,6 +393,7 @@ def find_companion_summary(
     folder = target.parent
     info = parsed if parsed is not None else parse_pysared_dat_filename(target)
 
+    target_name_low = target.name.lower()
     candidates: list[Path] = []
     if info.mode == "SFM":
         candidates.append(folder / f"{info.base_name}_SFM_Data_reduction_summary.txt")
@@ -403,10 +404,16 @@ def find_companion_summary(
 
     for cand in candidates:
         if cand.is_file() and is_pysared_summary_path(cand):
-            return cand.resolve()
+            try:
+                summary = parse_pysared_summary(cand)
+            except Exception:
+                continue
+            if not summary.output_files or any(
+                _basename_any_os(out).lower() == target_name_low for out in summary.output_files
+            ):
+                return cand.resolve()
 
     # Fallback: scan summary files in the same folder referencing this filename
-    target_name_low = target.name.lower()
     try:
         for txt_path in sorted(folder.glob("*Data_reduction_summary.txt")):
             if not txt_path.is_file():
@@ -549,7 +556,7 @@ def read_pysared_dat(
     if not np.isfinite(wavelength) or float(wavelength) <= 0.0:
         raise ValueError("Wavelength must be a positive finite number.")
 
-    raw_text = target.read_text(encoding="utf-8", errors="replace")
+    raw_text = target.read_text(encoding="utf-8-sig", errors="replace")
     rows: list[list[float]] = []
     expected_cols: int | None = None
 
@@ -1068,10 +1075,6 @@ def merge_reduced_scans(existing: ScanData, incoming: ScanData) -> ScanData:
     info_a = existing.reduced_info
     info_b = incoming.reduced_info
 
-    merged_channels = dict(info_a.channels)
-    for k, ch in info_b.channels.items():
-        merged_channels[k] = ch
-
     summary = info_b.summary or info_a.summary
     summary_path = info_b.summary_path or info_a.summary_path
     wavelength = info_b.wavelength if info_b.wavelength is not None else info_a.wavelength
@@ -1081,6 +1084,28 @@ def merge_reduced_scans(existing: ScanData, incoming: ScanData) -> ScanData:
         if info_b.angle_mode_source == "pySAred summary"
         else info_a.angle_mode_source
     )
+    eff_wavelength = float(wavelength) if wavelength is not None else float(DEFAULT_REDUCED_WAVELENGTH)
+
+    def _reconcile_channel(ch: ReducedChannelData, src_wavelength: float | None) -> ReducedChannelData:
+        src_eff_lam = float(src_wavelength) if src_wavelength is not None else float(DEFAULT_REDUCED_WAVELENGTH)
+        if ch.angle_mode == angle_mode and abs(src_eff_lam - eff_wavelength) <= 1e-12:
+            return ch
+        qz, theta_deg = _convert_angles(ch.angle, angle_mode, eff_wavelength)
+        return ReducedChannelData(
+            channel=ch.channel,
+            source_path=ch.source_path,
+            angle=ch.angle.copy(),
+            intensity=ch.intensity.copy(),
+            uncertainty=ch.uncertainty.copy(),
+            resolution=None if ch.resolution is None else ch.resolution.copy(),
+            angle_mode=angle_mode,
+            qz=qz,
+            theta_deg=theta_deg,
+        )
+
+    merged_channels = {k: _reconcile_channel(ch, info_a.wavelength) for k, ch in info_a.channels.items()}
+    for k, ch in info_b.channels.items():
+        merged_channels[k] = _reconcile_channel(ch, info_b.wavelength)
 
     merged_info = ReducedScanInfo(
         base_name=info_a.base_name,

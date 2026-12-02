@@ -55,10 +55,14 @@ class OffSpecularMap:
     @property
     def y_bounds(self) -> tuple[int, int]:
         """Common Y window, or the (min start, max stop) envelope when it varies per frame."""
+        if self.row_bounds.shape[0] == 0:
+            return (0, 0)
         return int(self.row_bounds[:, 0].min()), int(self.row_bounds[:, 1].max())
 
     @property
     def y_varies(self) -> bool:
+        if self.row_bounds.shape[0] <= 1:
+            return False
         return bool(np.any(self.row_bounds != self.row_bounds[0]))
 
     @property
@@ -222,6 +226,14 @@ def compute_off_specular_map(dataset, y_range=None, *, cancelled=None, progress=
         raise ValueError("Detector data must be a 3D (frame, x, y) volume")
     n_frames, nx, ny = dataset.shape
     row_bounds = frame_y_bounds(y_range, n_frames, nx, ny)
+    if n_frames == 0:
+        return OffSpecularMap(
+            counts=np.zeros((0, nx), dtype=float),
+            row_bounds=row_bounds,
+            source_path=str(source_path),
+            written=_written_frames(dataset),
+            root_group=norm_root,
+        )
     if parallel and _supports_parallel_gzip(dataset):
         counts = _integrate_gzip_frames_parallel(dataset, row_bounds, cancelled, progress)
         return OffSpecularMap(counts=counts, row_bounds=row_bounds, source_path=str(source_path),

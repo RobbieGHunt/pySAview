@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from datetime import datetime
+import os
 from pathlib import Path
 
 import numpy as np
@@ -64,6 +65,8 @@ def _units(label: str, units: str | None) -> str:
 
 def reflectivity_table(curves, x_label: str, y_label: str, status: str, warnings: Sequence[str]):
     """(header, columns, rows) for the plotted Scan Charts curves (unshifted values)."""
+    if not curves:
+        raise ValueError("No curves available to export.")
     first = curves[0]
     header = [
         "Reflectivity / scan-curve data as plotted in Scan Charts (each scan uses its own ROI).",
@@ -128,9 +131,16 @@ def _curve_export_angle(curve, angle_mode: str, wavelength: float) -> np.ndarray
             return th_deg
         if angle_mode == "Radians":
             return np.radians(th_deg)
-    # Fallback: derive from curve.x assuming Qz if x_units has Å⁻¹ / Angstrom, else degrees
+    # Fallback: derive from curve.x checking explicit degree units before wavelength fallback
     x = np.asarray(curve.x, dtype=float)
-    x_is_q = "Å" in (getattr(curve, "x_units", "") or "") or getattr(curve, "wavelength", None) is not None
+    x_units_str = str(getattr(curve, "x_units", "") or "")
+    x_units_low = x_units_str.lower()
+    if "°" in x_units_str or "deg" in x_units_low:
+        x_is_q = False
+    elif "Å" in x_units_str or "angstrom" in x_units_low or "1/a" in x_units_low or "a^-1" in x_units_low:
+        x_is_q = True
+    else:
+        x_is_q = getattr(curve, "wavelength", None) is not None
     if angle_mode == "Qz":
         return x if x_is_q else (4.0 * np.pi / float(wavelength)) * np.sin(np.radians(x))
     if angle_mode == "Degrees":
@@ -236,10 +246,15 @@ def write_pysared_dat(
     if not base.suffix:
         base = base.with_suffix(".dat")
     sources = [p for p in source_paths if p]
+    for c in curves:
+        c_src = getattr(c, "source_path", None)
+        if c_src:
+            sources.append(str(c_src))
     validate_output_path(base, sources)
     base_stem = _clean_export_stem(base.stem)
     written: list[tuple[Path, int]] = []
-    used_targets: set[Path] = set()
+    used_targets: set[str] = set()
+    used_scan_stems: set[str] = set()
 
     # Group curves by scan so multi-scan overlays produce clean per-scan outputs
     groups: list[tuple[str, list]] = []
@@ -261,30 +276,53 @@ def write_pysared_dat(
         ordered_curves = sorted(scan_curves, key=_pol_sort_key)
         if multi_scan:
             per_scan_name = Path(gkey).stem if gkey else f"scan_{scan_idx + 1}"
-            scan_stem = f"{base_stem}_{_safe_dat_stem(per_scan_name)}"
+            raw_scan_stem = f"{base_stem}_{_safe_dat_stem(per_scan_name)}"
+            scan_stem = raw_scan_stem
+            dup_scan = 2
+            while os.path.normcase(scan_stem) in used_scan_stems:
+                scan_stem = f"{raw_scan_stem}_{dup_scan}"
+                dup_scan += 1
         else:
             scan_stem = base_stem
+        used_scan_stems.add(os.path.normcase(scan_stem))
 
         entries: list[tuple[Path, str | None, object]] = []
         for idx, curve in enumerate(ordered_curves):
             pol_tag = canonical_pol_tag(getattr(curve, "spin", None), getattr(curve, "label", ""))
             if pol_tag is not None:
                 candidate = base.with_name(f"{scan_stem}_{pol_tag} ({db_clean}) SFM{base.suffix}")
-                if candidate in used_targets:
-                    candidate = base.with_name(
-                        f"{scan_stem}_{pol_tag}_{idx + 1} ({db_clean}) SFM{base.suffix}"
-                    )
+                if os.path.normcase(str(candidate)) in used_targets:
+                    dup_n = idx + 1
+                    while True:
+                        candidate = base.with_name(
+                            f"{scan_stem}_{pol_tag}_{dup_n} ({db_clean}) SFM{base.suffix}"
+                        )
+                        if os.path.normcase(str(candidate)) not in used_targets:
+                            break
+                        dup_n += 1
             elif len(ordered_curves) == 1 and not multi_scan:
                 candidate = base
             elif len(ordered_curves) == 1:
                 candidate = base.with_name(f"{scan_stem}{base.suffix}")
+                if os.path.normcase(str(candidate)) in used_targets:
+                    dup_n = 2
+                    while True:
+                        candidate = base.with_name(f"{scan_stem}_{dup_n}{base.suffix}")
+                        if os.path.normcase(str(candidate)) not in used_targets:
+                            break
+                        dup_n += 1
             else:
                 tag = _safe_dat_stem(curve.label)
                 candidate = base.with_name(f"{scan_stem}_{tag}{base.suffix}")
-                if candidate in used_targets:
-                    candidate = base.with_name(f"{scan_stem}_{tag}_{idx + 1}{base.suffix}")
+                if os.path.normcase(str(candidate)) in used_targets:
+                    dup_n = idx + 1
+                    while True:
+                        candidate = base.with_name(f"{scan_stem}_{tag}_{dup_n}{base.suffix}")
+                        if os.path.normcase(str(candidate)) not in used_targets:
+                            break
+                        dup_n += 1
 
-            used_targets.add(candidate)
+            used_targets.add(os.path.normcase(str(candidate)))
             target = validate_output_path(candidate, sources)
             entries.append((target, pol_tag, curve))
         planned.append((gkey, scan_stem, entries))
@@ -300,7 +338,12 @@ def write_pysared_dat(
             ys = np.asarray(curve.y, dtype=float)
             errs = np.asarray(curve.y_err, dtype=float) if curve.y_err is not None else np.zeros_like(ys)
             res = getattr(curve, "resolution", None)
-            write_res = bool(include_resolution and res is not None and len(res) == len(ys))
+            res_arr = (
+                np.asarray(res, dtype=float)
+                if (include_resolution and res is not None and len(res) == len(ys))
+                else None
+            )
+            write_res = bool(res_arr is not None and np.any(np.isfinite(res_arr)))
 
             lines: list[str] = []
             skipped_reasons: list[tuple[int, str]] = []
@@ -310,7 +353,7 @@ def write_pysared_dat(
                 ang = float(angles[i])
                 val = float(ys[i])
                 err = float(errs[i])
-                r_val = float(res[i]) if write_res else 0.0
+                r_val = float(res_arr[i]) if write_res else 0.0
                 if not (np.isfinite(ang) and np.isfinite(val) and np.isfinite(err)):
                     skipped_reasons.append((orig_idx, "non-finite output value"))
                     continue
@@ -391,6 +434,12 @@ def write_pysared_summary(
     opening so no loaded source file can ever be overwritten.
     """
     sources = [p for p in source_paths if p]
+    if input_file:
+        sources.append(str(input_file))
+    if scan is not None and hasattr(scan, "all_source_paths"):
+        sources.extend(str(p) for p in scan.all_source_paths() if p)
+    elif scan is not None and getattr(scan, "file_path", None):
+        sources.append(str(scan.file_path))
     target = validate_output_path(summary_path, sources)
 
     pol_order = [c["pol"] for c in components if c.get("is_polarized")]

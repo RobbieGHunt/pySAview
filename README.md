@@ -95,7 +95,7 @@ All outputs live under **File ▸ Export** (or plot context menus / cut toolbars
 | `Ctrl+E` | Open Example Scans (`5572` & `5594`) |
 | `Ctrl+Shift+I` / `Shift+F5` | Set Import Folder… / Refresh Import Folder |
 | `F5` / `Ctrl+W` | Reload Active File / Unload Active File |
-| `Ctrl+Shift+E` / `Ctrl+Alt+E` | Export Reflectivity Data (TSV) / Batch Export Checked Scans (`Export All…`) |
+| `Ctrl+Shift+E` / `Ctrl+Shift+B` | Export Reflectivity Data (TSV) / Batch Export Checked Scans (`Export All…`) |
 | `Ctrl+,` / `Ctrl+B` / `Ctrl+D` / `F1` / `F2` | Preferences / Toggle Sidebar / Dark Mode / Quick Guide / Keyboard & Plot Shortcuts |
 | `Ctrl+1` – `Ctrl+5` | Switch tabs (Hierarchy, Charts, Detector, 2D Map, Metadata) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous top-level tab |

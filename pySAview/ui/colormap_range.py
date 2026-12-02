@@ -118,12 +118,12 @@ class ColormapRange(QWidget):
             self._active_handle = "high"
             self._tooltip()
             self.update()
-            return False
+            return True
         if (not next_child) and self._active_handle == "high":
             self._active_handle = "low"
             self._tooltip()
             self.update()
-            return False
+            return True
         return super().focusNextPrevChild(next_child)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:

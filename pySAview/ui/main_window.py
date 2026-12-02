@@ -360,8 +360,9 @@ class MainWindow(QMainWindow):
         menu_file.addSeparator()
 
         self.act_unload_file = QAction("&Unload Active File", self)
-        self.act_unload_file.setShortcut(QKeySequence.StandardKey.Close)
-        self.act_unload_file.setToolTip("Unload the active scan from the session")
+        close_keys = [QKeySequence("Ctrl+W"), *QKeySequence.keyBindings(QKeySequence.StandardKey.Close)]
+        self.act_unload_file.setShortcuts(list(dict.fromkeys(close_keys)))
+        self.act_unload_file.setToolTip("Unload the active scan from the session (Ctrl+W)")
         self.act_unload_file.triggered.connect(self.unload_active_file)
         menu_file.addAction(self.act_unload_file)
         # Backward-compatible alias for older code/tests referencing the former "Close" name.
@@ -391,7 +392,9 @@ class MainWindow(QMainWindow):
         menu_file.addSeparator()
 
         self.act_exit = QAction("E&xit", self)
-        self.act_exit.setShortcut(QKeySequence.StandardKey.Quit)
+        quit_keys = [QKeySequence("Ctrl+Q"), *QKeySequence.keyBindings(QKeySequence.StandardKey.Quit)]
+        self.act_exit.setShortcuts(list(dict.fromkeys(quit_keys)))
+        self.act_exit.setToolTip("Exit pySAview (Ctrl+Q)")
         self.act_exit.triggered.connect(self.close)
         menu_file.addAction(self.act_exit)
 
@@ -417,27 +420,27 @@ class MainWindow(QMainWindow):
 
         act_tab0 = QAction("File Hierarchy Tab", self)
         act_tab0.setShortcut(QKeySequence("Ctrl+1"))
-        act_tab0.triggered.connect(lambda: self.tabs.setCurrentIndex(0))
+        act_tab0.triggered.connect(lambda: self._select_top_level_tab(0))
         menu_view.addAction(act_tab0)
 
         act_tab1 = QAction("Scan Charts Tab", self)
         act_tab1.setShortcut(QKeySequence("Ctrl+2"))
-        act_tab1.triggered.connect(lambda: self.tabs.setCurrentIndex(1))
+        act_tab1.triggered.connect(lambda: self._select_top_level_tab(1))
         menu_view.addAction(act_tab1)
 
         act_tab2 = QAction("Detector Image Tab", self)
         act_tab2.setShortcut(QKeySequence("Ctrl+3"))
-        act_tab2.triggered.connect(lambda: self.tabs.setCurrentIndex(2))
+        act_tab2.triggered.connect(lambda: self._select_top_level_tab(2))
         menu_view.addAction(act_tab2)
 
         act_tab3 = QAction("2D Map Tab", self)
         act_tab3.setShortcut(QKeySequence("Ctrl+4"))
-        act_tab3.triggered.connect(lambda: self.tabs.setCurrentIndex(3))
+        act_tab3.triggered.connect(lambda: self._select_top_level_tab(3))
         menu_view.addAction(act_tab3)
 
         act_tab4 = QAction("Metadata & Motors Tab", self)
         act_tab4.setShortcut(QKeySequence("Ctrl+5"))
-        act_tab4.triggered.connect(lambda: self.tabs.setCurrentIndex(4))
+        act_tab4.triggered.connect(lambda: self._select_top_level_tab(4))
         menu_view.addAction(act_tab4)
 
         menu_view.addSeparator()
@@ -497,7 +500,15 @@ class MainWindow(QMainWindow):
         self.tabs.installEventFilter(self._tab_cycle_filter)
         self.installEventFilter(self._tab_cycle_filter)
 
+    def _select_top_level_tab(self, index: int) -> None:
+        if hasattr(self, "workspace_stack") and self.workspace_stack.currentWidget() is not self.tabs:
+            return
+        if 0 <= index < self.tabs.count():
+            self.tabs.setCurrentIndex(index)
+
     def _cycle_top_level_tab(self, delta: int) -> None:
+        if hasattr(self, "workspace_stack") and self.workspace_stack.currentWidget() is not self.tabs:
+            return
         count = self.tabs.count()
         if count <= 1:
             return
@@ -521,9 +532,9 @@ class MainWindow(QMainWindow):
         self.menu_export.setIcon(icons.get_icon("download", is_dark=self.is_dark_mode))
 
         self.act_batch_export = QAction("Export &All (Batch Export Checked Scans)…", self)
-        self.act_batch_export.setShortcut(QKeySequence("Ctrl+Alt+E"))
+        self.act_batch_export.setShortcut(QKeySequence("Ctrl+Shift+B"))
         self.act_batch_export.setToolTip(
-            "Batch export checked scans to a folder (pySAred .dat, TSV tables, PNG/SVG charts, 2D maps, metadata, and ROIs)"
+            "Batch export checked scans to a folder (pySAred .dat, TSV tables, PNG/SVG charts, 2D maps, metadata, and ROIs) (Ctrl+Shift+B)"
         )
         self.act_batch_export.triggered.connect(lambda _checked=False: self.open_batch_export_dialog())
 
@@ -680,6 +691,10 @@ class MainWindow(QMainWindow):
         self.view_detector.set_theme(is_d)
         self.view_offspec.set_theme(is_d)
         self.view_metadata.set_theme(is_d)
+        if self._quick_guide_dialog is not None:
+            self._quick_guide_dialog.set_theme(is_d)
+        if self._shortcuts_dialog is not None:
+            self._shortcuts_dialog.set_theme(is_d)
         refresh_combo_popups(self)
 
     def _on_chart_axis_font_changed(self, value: float) -> None:
@@ -810,6 +825,8 @@ class MainWindow(QMainWindow):
             charts.spin_waterfall_spacing,
             charts.combo_symbol_mode,
         ]
+        if hasattr(charts, "spin_style_filter_buttons"):
+            chart_widgets.extend(charts.spin_style_filter_buttons.values())
         for controls in charts.spin_style_controls.values():
             chart_widgets.extend([
                 controls["colormap"],
@@ -1644,7 +1661,16 @@ class MainWindow(QMainWindow):
                 self._file_snapshots.pop(normalize_path_key(p), None)
             if not scan.is_reduced and key not in self.loaded_readers and Path(key).is_file():
                 try:
-                    self.loaded_readers[key] = NexusReader(key)
+                    reader = NexusReader(key)
+                    self.loaded_readers[key] = reader
+                    active_key = self._active_scan_key or (
+                        str(self.active_file_path) if self.active_file_path else None
+                    )
+                    if active_key and normalize_path_key(active_key) == normalize_path_key(key):
+                        if self.view_hierarchy.reader is None:
+                            self.view_hierarchy.set_reader(reader, owned=False)
+                        if self.view_detector.reader is None:
+                            self.view_detector.set_data(reader, scan)
                 except Exception:
                     pass
 
@@ -1956,6 +1982,7 @@ class MainWindow(QMainWindow):
             if self.tabs.currentIndex() == 0:
                 self.tabs.setCurrentIndex(1)
             self.set_active_file(accepted[0])
+        self._update_window_title()
 
         if not prev_defer:
             self.view_charts._refresh_axis_combos()
@@ -2057,7 +2084,8 @@ class MainWindow(QMainWindow):
         self.view_offspec.set_data(None)
         self.view_hierarchy.clear_view()
         self.view_metadata.set_data(ScanData("", ScanMetadata(), {}))
-        self._sync_workspace_visibility()
+        self._update_file_combo()
+        self._update_window_title()
 
     @pyqtSlot(int, object)
     def _on_scan_parsed(self, token, scan):
@@ -2094,6 +2122,13 @@ class MainWindow(QMainWindow):
         job = self.sender()
         self._load_jobs.pop(job.token, None)
         if self._closing:
+            if job.token == self._load_token and self._load_dialog is not None:
+                self._load_dialog.close()
+                self._load_dialog.deleteLater()
+                self._load_dialog = None
+            if not self._load_jobs:
+                self.view_charts._defer_plot = False
+            self._recover_unreloaded_readers(getattr(job, "reloaded_keys", []), job.accepted)
             job.deleteLater()
             if not self._load_jobs:
                 QTimer.singleShot(0, self.close)
@@ -2126,6 +2161,7 @@ class MainWindow(QMainWindow):
                     self.set_active_file(job.accepted[0])
                 elif self.active_file_path in job.accepted:
                     self.set_active_file(self.active_file_path)
+            self._update_window_title()
             self.view_charts._refresh_axis_combos()
             self.view_charts._update_plot()
             if refresh_ctx is not None and not job.cancelled.is_set():
@@ -2191,6 +2227,7 @@ class MainWindow(QMainWindow):
 
             if make_active or self.active_file_path is None or (was_existing and was_active):
                 self.set_active_file(target)
+            self._update_window_title()
         finally:
             self.view_charts._defer_plot = prev_defer
 
@@ -2446,6 +2483,7 @@ class MainWindow(QMainWindow):
         cur_path = self._active_scan_key or (str(self.active_file_path) if self.active_file_path else None)
         self.view_charts.update_roi_counts(roi_counts, roi_bounds, file_path=cur_path)
         self.view_offspec.refresh_roi()
+        self._sync_workspace_visibility()
         self._mark_session_dirty(analysis_edit=True)
         x0, x1, y0, y1 = roi_bounds
         self.status_bar.showMessage(
@@ -2537,6 +2575,7 @@ class MainWindow(QMainWindow):
         if self._shortcuts_dialog is not None:
             self._shortcuts_dialog.close()
         save_preferences(self)
+        self.view_detector.shutdown()
         self.view_offspec.shutdown()
         for reader in self.loaded_readers.values():
             try:

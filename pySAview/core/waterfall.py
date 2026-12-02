@@ -10,9 +10,9 @@ def waterfall_order(paths):
         index, path = item
         name = Path(path).name
         match = (
-            re.fullmatch(r"([0-9]+)\.nxs", name, re.IGNORECASE)
+            re.fullmatch(r"([0-9]+)\.(?:nxs|nexus|h5|hdf5|hdf)", name, re.IGNORECASE)
             or re.match(
-                r"^([0-9]+)(?:_(?:uu|dd|ud|du|psd|u|d|SFM_Data_reduction_summary|Data_reduction_summary)\b|\s*\([^)]*\)\s*SFM\.dat$|\.dat$)",
+                r"^([0-9]+)(?:_(?:psd(?:_(?:uu|dd|ud|du|u|d))?|u_off|d_on|uu|dd|ud|du|u|d|SFM_Data_reduction_summary|Data_reduction_summary)\b|\s*\([^)]*\)\s*SFM\.dat$|\.dat$)",
                 name,
                 re.IGNORECASE,
             )
