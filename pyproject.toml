@@ -1,6 +1,6 @@
 [project]
 name = "pysaview"
-version = "0.1.0"
+version = "0.95.0"
 description = "Desktop viewer, pySAred 1.5.3 data reduction suite, and off-specular 2D map explorer for ILL SuperADAM neutron reflectometry"
 readme = "README.md"
 license = {file = "LICENSE"}
