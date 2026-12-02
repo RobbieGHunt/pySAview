@@ -15,7 +15,7 @@ This guide walks through the main workflows in **pySAview** so you can go from r
    - **Y Axis:** Choose **`ROI_Counts`** (detector counts integrated over each scan's Signal ROI).
    - **Normalization:** Select **Counts / Monitor1** (recommended for reflectometry; **Time** or **Monitor norm. cps** are also available).
    - **Wavelength `λ (Å)`:** Confirm the neutron wavelength (default `5.21 Å`; example `005560` uses `5.183 Å`).
-   - **Spin:** Leave on **Split** to separate polarized channels (`u`/`d` for 2-channel scans; `uu`/`ud`/`dd`/`du` for 4-channel `Flipper2` scans), or filter to a single state, **NSF** (`uu`/`dd`), or **SF** (`ud`/`du`).
+   - **Spin:** Leave on **Split** to separate polarized channels (`u`/`d` for 2-channel scans; `uu`/`ud`/`dd`/`du` for 4-channel `Flipper2` scans), or filter to a single state, **NSF** (`uu`/`dd`), **SF** (`ud`/`du`), or **Combined / Unpolarized (NR)**. Pure unpolarized NR scans (where `Flipper1` stays constant across written frames, such as `003526.nxs`) are detected automatically, plotted as `NR (unpolarized)`, and exported as a single unpolarized `.dat` file without `_uu`/`_dd` suffixes.
    - **Display:** Toggle **Log Y** (`L`), **Log X** (`Shift+L`), **Error Bars** (`1σ` default; adjustable `1σ`–`6σ`), and press **`F`** to fit the axes.
 
 ---
@@ -26,16 +26,17 @@ This guide walks through the main workflows in **pySAview** so you can go from r
 2. **Include pre-reduced pySAred scans:** Open any pySAred / pySAred_EH `.dat` file(s) or companion `*_Data_reduction_summary.txt` (try **File ▸ Open Example pySAred Reduced Scan (5560)**). Sibling spin channels (`uu`, `dd`, `ud`, `du`) merge automatically into one logical scan and plot **as-is** right alongside live-reduced `.nxs` scans without being double-normalized.
 3. **Control overlays:** Use the checkboxes in **Loaded Scans** to show/hide scans on the chart; click a scan's row to make it the **active scan** for Detector, 2D Map, and Reduction controls.
 4. **Keep overlaid curves legible (`Chart Display Options`):**
-   - **Symbols:** Each spin family has a distinct default marker (`u`/`uu` ●, `d`/`dd` ■, `ud` ▲, `du` ◆) and its own **Symbol** dropdown. Switch **Vary symbols by** between **Spin state** (default) and **Scan** (one marker per file).
-   - **Colormaps & shade range:** Pick a colormap per spin family and adjust the shared shade slider (default **`0.35–0.90`** so overlaid scans never sample near-white or near-black; keyboard-accessible with `Space`, `Left`/`Right`, `Home`/`End`).
-   - **Waterfall:** Enable **Waterfall** (log decades or linear offset) to separate overlapping curves visually. Waterfall offsets are **display-only** — the data table and exported files remain unshifted.
+   - **Channel style filter (`Auto | NR | 2 | 4 | All`):** Starts in **`Auto`**, showing only the colormap/style groups used by the curves currently being plotted (e.g. just `NR` for unpolarized/combined plots, `d`+`u` for 2-ch PNR, or `d`+`u`+`ud`+`du` for 4-ch PNR). Click **`NR`**, **`2`**, **`4`**, or **`All`** to inspect or edit any channel group on demand without altering plotted curves or saved styles.
+   - **Symbols:** Each channel family has a distinct default marker (`NR` ●, `u`/`uu` ●, `d`/`dd` ■, `ud` ▲, `du` ◆) and its own **Symbol** dropdown. Switch **Vary symbols by** between **Spin state** (default) and **Scan** (one marker per file).
+   - **Colormaps & shade range:** Pick a colormap per channel family (including **`NR — Unpolarized / Combined`**) and adjust the shared shade slider (default **`0.35–0.90`** so overlaid scans never sample near-white or near-black; keyboard-accessible with `Space`, `Left`/`Right`, `Home`/`End`).
+   - **Waterfall:** Enable **Waterfall** (log decades or linear offset) to separate overlapping curves visually. In Waterfall mode, the colormap spans evenly across the currently **checked** scans in scan-number order. Waterfall offsets are **display-only** — the data table and exported files remain unshifted.
 
 ---
 
 ## 3. Inspecting Detector Frames & Setting Signal + Background ROIs
 
 1. **Open Detector Image (`Ctrl+3`)** for the active raw `.nxs` scan.
-2. **Browse frames:** Drag the frame slider or press **`Left` / `Right`** to step frames. Use the **Spin** filter (`All`, `u`/`d`, 4-channel `uu`/`ud`/`dd`/`du`, or pooled sum) to inspect individual spin states.
+2. **Browse frames:** Drag the frame slider or press **`Left` / `Right`** to step frames. Use the **Spin** filter (`All`, `u`/`d`, 4-channel `uu`/`ud`/`dd`/`du`, or pooled sum) to inspect individual spin states (on pure unpolarized NR scans the spin filter disables automatically on `All Frames` and labels frames `NR (unpolarized)`).
 3. **Control intensity scaling:** The linked colorbar defaults to **`viridis`**. Tick **Lock Levels** to freeze the intensity range while scrubbing frames (avoiding frame-to-frame flashing), or click **Auto Levels** to re-scale to the current frame.
 4. **Set the Signal ROI (yellow box):**
    - Drag or resize the yellow box on the detector (or enter exact pixel bounds in **X/Y Min/Max**), **or** click **Auto-Fit ROI** to track a drifting reflection peak frame by frame.
@@ -75,11 +76,12 @@ For full mathematical formulas and verification notes, see [Data Reduction (pySA
 1. **Open 2D Map (`Ctrl+4`)** for the active raw `.nxs` scan.
 2. **Choose Y integration & normalization:** Integrate detector frames across the **Full detector**, the **Scan ROI Y rows**, or **Custom Y rows**, and normalize by **Raw**, **Time**, or **Counts / Monitor1**.
 3. **Choose Spin mode:**
+   - On pure unpolarized NR scans (non-switching `Flipper1`), the spin selector locks to **All Frames** (`NR`) and renders `X pixel vs θ`, `α_i vs α_f`, and `Qx vs Qz` directly.
    - On polarized scans, **All frames** is only allowed in `X pixel vs point`. For angle- and `θ`-mapped views, select a single spin state (`u`/`d`, or 4-channel `uu`/`ud`/`dd`/`du`), a pooled sum (`u + d`, or NSF `uu + dd` / SF `ud + du`), or **Spin asymmetry** (`(I_u − I_d)/(I_u + I_d)` / NSF / SF).
    - For **Spin asymmetry**, **Counts / Monitor1** is recommended to correct for u/d monitor drift; adjust the low-count blanking threshold (display-only; exported tables are unblanked).
 4. **Choose Axes & Angle Calibration:**
    - **`X pixel vs θ`** (default, exact `θ` strips) or **`X pixel vs point`**.
-   - **`α_i vs α_f`** or **`Qx vs Qz`**: calibrated automatically per scan from the transmitted beam (**Transmitted-beam fit**, default — check the fit summary in the Calibration panel and confirm the dotted magenta transmitted-beam line and dash-dot specular line match the data). To match classic pySAred flat-detector geometry instead, switch to **pySAred geometry** and enter manual sample-to-detector distance `L` (default `2500 mm`) and detector width `W` (`300 mm`).
+   - **`α_i vs α_f`** or **`Qx vs Qz`**: calibrated automatically per scan from the transmitted beam (**Transmitted-beam fit**, default — automatically searches both sides of specular and includes a low-2θ analyzer fallback for 4-channel scans; check the fit summary in the Calibration panel and confirm the dotted magenta transmitted-beam line and dash-dot specular line match the data). To match classic pySAred flat-detector geometry instead, switch to **pySAred geometry** and enter manual sample-to-detector distance `L` (default `2500 mm`) and detector width `W` (`300 mm`).
 5. **Display options:**
    - Default colormap is **`viridis`** (`RdBu_r` diverging in Spin Asymmetry mode). Toggle **Log Scale** for intensity maps.
    - In `α_i vs α_f` and `Qx vs Qz`, tick **Smooth** (radius `σ = 0.0–4.0 px`) for display-only inverse-bilinear re-binning with edge-preserving bilateral denoising (eliminates flat-quad boxing without modifying numerical cuts or TSV exports).
@@ -105,6 +107,7 @@ For calibration algorithms, kinematics, and smoothing details, see [Off-Specular
 
 | Term | Meaning in pySAview |
 | --- | --- |
+| **Unpolarized NR** | Detected automatically when `Flipper1` is absent or stays constant across written frames (e.g. `pol_tr` translated out of the beam). Plotted with the `NR` style group and exported without `_uu`/`_dd` suffixes. |
 | **`Flipper1`** | Incident-beam spin flipper: **`0` = ON = `d` (`dd`)**, **`1` = OFF = `u` (`uu`)**. |
 | **`Flipper2`** | Reflected-beam polarization analyzer flipper (4-channel PNR): `(F1, F2) = (1,1) → uu`, `(1,0) → ud`, `(0,0) → dd`, `(0,1) → du`. |
 | **NSF vs SF** | **Non-Spin-Flip** (`uu`, `dd`; neutron spin preserved) vs **Spin-Flip** (`ud`, `du`; neutron spin flipped by in-plane magnetization perpendicular to the guide field). |
@@ -125,7 +128,7 @@ For calibration algorithms, kinematics, and smoothing details, see [Off-Specular
 - **Why does pySAview say Sample Curvature was skipped?**
   Curvature shearing operates across a **fixed** ROI column window. If you ran **Auto-Fit ROI** (which creates a per-frame **tracked** ROI), curvature is safely skipped with a notice. Click **Reset to File ROI** or drag/apply a fixed Signal ROI to use curvature correction.
 - **What is the difference between Preferences (`Ctrl+,`) and Sessions (`.pysaview.h5`)?**
-  **Preferences** remember your personal UI defaults across launches (theme, UI/plot font sizes, HiDPI scale, default colormaps/symbols, auto-refresh, export defaults) and never store scan data or ROIs. **Sessions** save a complete, portable analysis workspace (embedded scans, per-scan ROIs, reduction parameters, calibrations, and view state).
+  **Preferences** remember your personal UI defaults across launches (theme, UI/plot font sizes, HiDPI scale, default colormaps/symbols, auto-refresh, export defaults, and last-used open/save/export/ROI/session directories) and never store scan data or ROIs. **Sessions** save a complete, portable analysis workspace (embedded scans, per-scan ROIs, reduction parameters, calibrations, and view state).
 - **How do I read exported TSV files in Python or Excel?**
   All tab-delimited exports start with `#` metadata comment lines followed by a tab-separated header row at full floating-point precision (unshifted and linear — waterfall offsets, log scales, smoothing, and asymmetry blanking are never baked into numerical exports):
   ```python

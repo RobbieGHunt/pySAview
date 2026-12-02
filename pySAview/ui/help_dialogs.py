@@ -91,7 +91,7 @@ def _quick_guide_html(is_dark: bool) -> str:
 
       <div class="card">
         <h3>2. Multi-Scan &amp; Pre-Reduced pySAred <code>.dat</code> Comparison</h3>
-        <p>Use <b>Open / Add File(s)…</b> (<code>Ctrl+O</code>) to append scans or <b>Set Import Folder…</b> (<code>Ctrl+Shift+I</code>, <code>Shift+F5</code>) for live beamtime refresh. Pre-reduced pySAred <code>.dat</code> / summary files plot as-is alongside raw scans. Toggle overlays in <b>Loaded Scans</b> and use <b>Chart Display Options</b> for spin symbols, colormaps, safe shades (<code>0.35–0.90</code>), or display-only <b>Waterfall</b>.</p>
+        <p>Use <b>Open / Add File(s)…</b> (<code>Ctrl+O</code>) to append scans or <b>Set Import Folder…</b> (<code>Ctrl+Shift+I</code>, <code>Shift+F5</code>) for live beamtime refresh. Pre-reduced pySAred <code>.dat</code> / summary files plot as-is alongside raw scans. Pure unpolarized NR scans are auto-detected. Toggle overlays in <b>Loaded Scans</b> and use <b>Chart Display Options</b> (<code>Auto | NR | 2 | 4 | All</code> channel filter, spin symbols, colormaps, safe shades <code>0.35–0.90</code>, and display-only <b>Waterfall</b>).</p>
       </div>
 
       <div class="card">
